@@ -91,6 +91,7 @@ impl AgentView {
             // at the level, so its pack must not serve there.
             if self.toggled_cards.contains(&section.entry)
                 || self.toggled_diffs.contains(&section.entry)
+                || self.toggled_assistant_meta.contains(&section.entry)
             {
                 continue;
             }

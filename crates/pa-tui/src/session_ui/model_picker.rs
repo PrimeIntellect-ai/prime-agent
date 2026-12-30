@@ -446,9 +446,41 @@ impl SessionUi {
                 },
             )
             .await;
-        if state.is_ok_and(|data| apply_state_model_label(view, &data, /*fallback*/ None)) {
-            self.update_model_eligibility_filters(view);
-            self.dirty = true;
+        if let Ok(data) = state {
+            if apply_state_model_label(view, &data, /*fallback*/ None) {
+                self.sync_context_window(Some(&data), view);
+                self.update_model_eligibility_filters(view);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Refresh the cached active model context window from a `get_state`
+    /// payload (falling back to the local model catalog), rescaling any
+    /// currently displayed tray context gauge to the new model's window.
+    fn sync_context_window(&mut self, state: Option<&Value>, view: &mut AgentView) {
+        let window = state
+            .and_then(|data| {
+                data.get("contextUsage")
+                    .and_then(crate::chrome::ContextUsage::window_from_wire)
+                    .or_else(|| {
+                        data.get("model")
+                            .and_then(|model| model.get("contextWindow"))
+                            .and_then(Value::as_u64)
+                            .filter(|&w| w > 0)
+                    })
+            })
+            .or_else(|| {
+                self.current_model_entry(view)
+                    .map(|model| model.context_window)
+                    .filter(|&w| w > 0)
+            });
+        if let Some(window) = window {
+            self.context_window = Some(window);
+            if let Some(context) = self.context.as_mut() {
+                context.context_window = window;
+                view.chrome.context = Some(*context);
+            }
         }
     }
 
@@ -492,6 +524,7 @@ impl SessionUi {
                 self.model_selection.model = Some(model_id.to_string());
                 let status = format!("Model: {provider}/{model_id}");
                 apply_state_model_label(view, &data, None);
+                self.sync_context_window(Some(&data), view);
                 self.note(&status, view);
             }
             Err(error) => {
@@ -613,6 +646,7 @@ impl SessionUi {
             view.chrome.model_provider = Some(picked_provider.to_string());
             view.chrome.thinking_suffix = None;
         }
+        self.sync_context_window(state, view);
         self.dirty = true;
     }
 }

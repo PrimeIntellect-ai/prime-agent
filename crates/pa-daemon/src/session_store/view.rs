@@ -247,6 +247,31 @@ impl SessionFile {
         self.window.as_ref()?.boundary_model.clone()
     }
 
+    /// The thinking level active at `position` on the active branch: the
+    /// nearest ancestor (or self) `thinking_level_change` entry's payload,
+    /// falling back to the windowed-store boundary level when the
+    /// retained window has no such ancestor. Returns `None` when the
+    /// resolved level is absent or literally `"off"` (the TUI omits the
+    /// `:effort` suffix for `off`, so projecting it would just add noise).
+    pub(super) fn thinking_level_at(&self, position: usize) -> Option<&str> {
+        let level = self
+            .chain
+            .get(position)
+            .and_then(|link| link.thinking_entry())
+            .and_then(|entry_position| {
+                let entry = &self.entries[entry_position];
+                (entry.type_ == "thinking_level_change")
+                    .then(|| entry.fields.get("thinkingLevel").and_then(Value::as_str))
+                    .flatten()
+            })
+            .or_else(|| {
+                self.window
+                    .as_ref()
+                    .and_then(|window| window.boundary_thinking_level.as_deref())
+            })?;
+        (!level.is_empty() && level != "off").then_some(level)
+    }
+
     pub(crate) fn restored_settings(&self) -> pa_core::session::SessionContext {
         if let Some(window) = &self.window {
             let mut context = pa_core::session::SessionContext {
@@ -363,23 +388,26 @@ impl SessionFile {
 
     /// The branch's conversation, compacted view first: a `compactionSummary`
     /// message, the retained messages from `firstKeptEntryId`, then everything
-    /// appended after; without a compaction, the plain message list.
+    /// appended after; without a compaction, the plain message list. Assistant
+    /// rows carry the per-message `thinkingLevel` the ancestor chain resolved.
     #[must_use]
     pub fn messages(&self) -> Vec<Value> {
         let mut messages = Vec::new();
-        self.walk_message_values(|message| {
-            messages.push(message.into_owned());
+        self.walk_message_values(|position, message| {
+            messages.push(self.project_thinking_level(position, message).into_owned());
             true
         });
         messages
     }
 
     /// The summary scalars — the newest message timestamp and the window's message
-    /// count — without materializing the transcript: one borrowed walk.
+    /// count — without materializing the transcript: one borrowed walk. Skips the
+    /// `thinkingLevel` projection (the scalars never read it; allocating here would
+    /// turn the zero-copy fold into an owning one).
     #[must_use]
     pub fn scan_message_scalars(&self) -> MessageWindowScalars {
         let mut scalars = MessageWindowScalars::default();
-        self.walk_message_values(|message| {
+        self.walk_message_values(|_position, message| {
             scalars.message_count += 1;
             if let Some(timestamp) = crate::types::message_timestamp_ms(&message) {
                 scalars.last_timestamp_ms = Some(timestamp);
@@ -391,18 +419,25 @@ impl SessionFile {
 
     /// The model-context message sequence behind [`Self::messages`] (`custom_message`
     /// rows rejoin as their wire form, `role: "custom"`; a compaction window
-    /// prepends its summary message).
+    /// prepends its summary message). The `position` argument is `None` for the
+    /// compaction's synthetic `compactionSummary` row, and the entry's file
+    /// position otherwise.
     fn walk_message_values<'a>(
         &'a self,
-        mut visit: impl FnMut(std::borrow::Cow<'a, Value>) -> bool,
+        mut visit: impl FnMut(Option<usize>, std::borrow::Cow<'a, Value>) -> bool,
     ) {
-        let branch = self.branch();
+        let mut branch_positions: Vec<usize> = self.walk_back(self.branch_leaf()).collect();
+        branch_positions.reverse();
+        let branch: Vec<&SessionEntry> = branch_positions
+            .iter()
+            .map(|&position| &self.entries[position])
+            .collect();
         let Some(compaction_position) =
             branch.iter().rposition(|entry| entry.type_ == "compaction")
         else {
-            for entry in &branch {
+            for (entry, &position) in branch.iter().zip(&branch_positions) {
                 if let Some(message) = entry_message(entry) {
-                    if !visit(message) {
+                    if !visit(Some(position), message) {
                         return;
                     }
                 }
@@ -433,34 +468,73 @@ impl SessionFile {
         }
         let summary =
             std::borrow::Cow::Owned(compaction_summary_message(compaction, Some(retained_count)));
-        if !visit(summary) {
+        if !visit(None, summary) {
             return;
         }
         let mut keeping = false;
-        for entry in &branch[..compaction_position] {
+        for (entry, &position) in branch[..compaction_position]
+            .iter()
+            .zip(&branch_positions[..compaction_position])
+        {
             // The durable cut can name bookkeeping, not just a message row.
             if !keeping && entry.id == first_kept_entry_id {
                 keeping = true;
             }
             if keeping {
                 if let Some(message) = entry_message(entry) {
-                    if !visit(message) {
+                    if !visit(Some(position), message) {
                         return;
                     }
                 }
             }
         }
-        for entry in &branch[compaction_position + 1..] {
+        for (entry, &position) in branch[compaction_position + 1..]
+            .iter()
+            .zip(&branch_positions[compaction_position + 1..])
+        {
             if let Some(message) = entry_message(entry) {
-                if !visit(message) {
+                if !visit(Some(position), message) {
                     return;
                 }
             }
         }
     }
 
+    /// Attach `thinkingLevel` onto a projected assistant message `Value`
+    /// when the ancestor chain resolved one and the wire message does not
+    /// already carry one. `position` is `None` for the compaction summary
+    /// row (no projection), a regular file position otherwise. Non-assistant
+    /// roles pass through unchanged.
+    fn project_thinking_level<'a>(
+        &self,
+        position: Option<usize>,
+        message: std::borrow::Cow<'a, Value>,
+    ) -> std::borrow::Cow<'a, Value> {
+        let Some(position) = position else {
+            return message;
+        };
+        if message_role(&message) != Some("assistant") {
+            return message;
+        }
+        if message.get("thinkingLevel").is_some() {
+            return message;
+        }
+        let Some(level) = self.thinking_level_at(position) else {
+            return message;
+        };
+        let mut owned = message.into_owned();
+        if let Some(object) = owned.as_object_mut() {
+            object.insert(
+                "thinkingLevel".to_string(),
+                Value::String(level.to_string()),
+            );
+        }
+        std::borrow::Cow::Owned(owned)
+    }
+
     /// One display-transcript row: a message-bearing entry, or a compaction as its summary
-    /// row in place, so every entry shows once.
+    /// row in place, so every entry shows once. Assistant rows carry the per-message
+    /// `thinkingLevel` the ancestor chain resolved.
     fn display_row(&self, position: usize) -> Option<DisplayRow<'_>> {
         let entry = &self.entries[position];
         let message = if entry.type_ == "compaction" {
@@ -468,6 +542,7 @@ impl SessionFile {
         } else {
             entry_message(entry)?
         };
+        let message = self.project_thinking_level(Some(position), message);
         Some((entry.id.as_str(), message))
     }
 

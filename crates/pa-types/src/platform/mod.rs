@@ -7,6 +7,7 @@ pub mod dirs;
 pub mod identity;
 pub mod process;
 pub mod terminal;
+pub mod time;
 pub mod transport;
 pub mod windows_console;
 #[cfg(windows)]

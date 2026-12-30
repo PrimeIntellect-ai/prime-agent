@@ -76,6 +76,11 @@ pub(crate) struct ChainLink {
     parent: usize,
     depth: usize,
     jump: usize,
+    /// The nearest ancestor (or self) on the active chain whose entry is a
+    /// `thinking_level_change`, inherited from the parent's link so the
+    /// lookup is O(1) and branches never cross — a sibling branch's
+    /// `thinking_level_change` never reaches an entry it does not sit above.
+    thinking_entry: Option<usize>,
 }
 
 impl ChainLink {
@@ -85,6 +90,10 @@ impl ChainLink {
 
     pub(super) fn depth(self) -> usize {
         self.depth
+    }
+
+    pub(crate) fn thinking_entry(self) -> Option<usize> {
+        self.thinking_entry
     }
 }
 
@@ -112,6 +121,20 @@ impl SessionFile {
     /// (strict [`Self::branch`] stops at a missing parent too).
     pub(crate) fn index_entry(&mut self, entry: SessionEntry) {
         let position = self.entries.len();
+        // The parent's `thinking_entry` carries the nearest ancestor
+        // `thinking_level_change` (or `None` when no such ancestor
+        // exists); a `thinking_level_change` entry points at itself. A
+        // chain root (no parent on this store) has no ancestor.
+        let parent_thinking_entry = entry
+            .parent_id
+            .as_deref()
+            .and_then(|id| self.by_id.get(id).copied())
+            .and_then(|parent| self.chain[parent].thinking_entry);
+        let thinking_entry = if entry.type_ == "thinking_level_change" {
+            Some(position)
+        } else {
+            parent_thinking_entry
+        };
         let link = match entry
             .parent_id
             .as_deref()
@@ -130,12 +153,14 @@ impl SessionFile {
                     parent,
                     depth: up.depth + 1,
                     jump,
+                    thinking_entry,
                 }
             }
             None => ChainLink {
                 parent: position,
                 depth: 0,
                 jump: position,
+                thinking_entry,
             },
         };
         self.chain.push(link);

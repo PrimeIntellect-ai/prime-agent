@@ -204,101 +204,117 @@ pub fn serialize_conversation(messages: &[AgentMessage]) -> String {
         std::collections::HashMap::new();
     let mut tool_call_index: usize = 0;
     for message in messages {
-        match message {
-            AgentMessage::User(user) => {
-                let content = user_text(&user.content);
-                if !content.is_empty() {
-                    parts.push(format!("[User]: {content}"));
-                }
-            }
-            AgentMessage::Assistant(assistant) => {
-                let mut text_parts: Vec<String> = Vec::new();
-                let mut thinking_parts: Vec<String> = Vec::new();
-                let mut tool_calls: Vec<String> = Vec::new();
-                for block in &assistant.content {
-                    match block {
-                        pa_types::ai::AssistantContentBlock::Text(text) => {
-                            text_parts.push(text.text.clone());
-                        }
-                        pa_types::ai::AssistantContentBlock::Thinking(thinking) => {
-                            thinking_parts.push(thinking.thinking.clone());
-                        }
-                        pa_types::ai::AssistantContentBlock::ToolCall(call) => {
-                            let args = call
-                                .arguments
-                                .iter()
-                                .map(|(key, value)| {
-                                    format!(
-                                        "{key}={}",
-                                        serde_json::to_value(value).unwrap_or_default()
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            tool_call_index += 1;
-                            tool_call_indices.insert(call.id.clone(), tool_call_index);
-                            tool_calls.push(format!("#{tool_call_index} {}({args})", call.name));
-                        }
-                    }
-                }
-                if !thinking_parts.is_empty() {
-                    parts.push(format!(
-                        "[Assistant thinking]: {}",
-                        thinking_parts.join("\n")
-                    ));
-                }
-                if !text_parts.is_empty() {
-                    parts.push(format!("[Assistant]: {}", text_parts.join("\n")));
-                }
-                if !tool_calls.is_empty() {
-                    parts.push(format!("[Assistant tool calls]: {}", tool_calls.join("; ")));
-                }
-            }
-            AgentMessage::ToolResult(result) => {
-                let content: String = result
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        pa_types::ai::UserContentBlock::Text(text) => Some(text.text.clone()),
-                        _ => None,
-                    })
-                    .collect::<String>();
-                if !content.is_empty() {
-                    // Results whose call is not part of the input fall
-                    // back to the name-only label.
-                    let index_suffix = tool_call_indices
-                        .get(&result.tool_call_id)
-                        .map(|index| format!(" #{index}"))
-                        .unwrap_or_default();
-                    let label = if result.is_error {
-                        format!("[Tool result ({}, error){index_suffix}]", result.tool_name)
-                    } else {
-                        format!("[Tool result ({}){index_suffix}]", result.tool_name)
-                    };
-                    parts.push(format!(
-                        "{label}: {}",
-                        truncate_for_summary(&content, TOOL_RESULT_MAX_CHARS)
-                    ));
-                }
-            }
-            AgentMessage::Custom(custom) => {
-                let content = user_text(&custom.content);
-                if !content.is_empty() {
-                    parts.push(format!("[Custom]: {content}"));
-                }
-            }
-            AgentMessage::BashExecution(bash) => {
-                parts.push(format!("[Bash execution]: {}", bash.command));
-            }
-            AgentMessage::BranchSummary(summary) => {
-                parts.push(format!("[Branch summary]: {}", summary.summary));
-            }
-            AgentMessage::CompactionSummary(summary) => {
-                parts.push(format!("[Compaction summary]: {}", summary.summary));
-            }
-        }
+        append_message_parts(
+            message,
+            &mut parts,
+            &mut tool_call_indices,
+            &mut tool_call_index,
+        );
     }
     parts.join("\n\n")
+}
+
+/// Append one message's serialized parts to `parts` and update the running
+/// tool-call indices, matching `serialize_conversation`'s per-message output.
+/// Tail-capped callers in `refinement::executor::conversation_text` reuse
+/// this helper to serialize only the trailing messages they need, without
+/// walking the whole conversation.
+pub fn append_message_parts<S: std::hash::BuildHasher>(
+    message: &AgentMessage,
+    parts: &mut Vec<String>,
+    tool_call_indices: &mut std::collections::HashMap<String, usize, S>,
+    tool_call_index: &mut usize,
+) {
+    match message {
+        AgentMessage::User(user) => {
+            let content = user_text(&user.content);
+            if !content.is_empty() {
+                parts.push(format!("[User]: {content}"));
+            }
+        }
+        AgentMessage::Assistant(assistant) => {
+            let mut text_parts: Vec<String> = Vec::new();
+            let mut thinking_parts: Vec<String> = Vec::new();
+            let mut tool_calls: Vec<String> = Vec::new();
+            for block in &assistant.content {
+                match block {
+                    pa_types::ai::AssistantContentBlock::Text(text) => {
+                        text_parts.push(text.text.clone());
+                    }
+                    pa_types::ai::AssistantContentBlock::Thinking(thinking) => {
+                        thinking_parts.push(thinking.thinking.clone());
+                    }
+                    pa_types::ai::AssistantContentBlock::ToolCall(call) => {
+                        let args = call
+                            .arguments
+                            .iter()
+                            .map(|(key, value)| {
+                                format!("{key}={}", serde_json::to_value(value).unwrap_or_default())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        *tool_call_index += 1;
+                        tool_call_indices.insert(call.id.clone(), *tool_call_index);
+                        tool_calls.push(format!("#{} {}({args})", *tool_call_index, call.name));
+                    }
+                }
+            }
+            if !thinking_parts.is_empty() {
+                parts.push(format!(
+                    "[Assistant thinking]: {}",
+                    thinking_parts.join("\n")
+                ));
+            }
+            if !text_parts.is_empty() {
+                parts.push(format!("[Assistant]: {}", text_parts.join("\n")));
+            }
+            if !tool_calls.is_empty() {
+                parts.push(format!("[Assistant tool calls]: {}", tool_calls.join("; ")));
+            }
+        }
+        AgentMessage::ToolResult(result) => {
+            let content: String = result
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    pa_types::ai::UserContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect::<String>();
+            if !content.is_empty() {
+                // Results whose call is not part of the input fall
+                // back to the name-only label.
+                let index_suffix = tool_call_indices
+                    .get(&result.tool_call_id)
+                    .map(|index| format!(" #{index}"))
+                    .unwrap_or_default();
+                let label = if result.is_error {
+                    format!("[Tool result ({}, error){index_suffix}]", result.tool_name)
+                } else {
+                    format!("[Tool result ({}){index_suffix}]", result.tool_name)
+                };
+                parts.push(format!(
+                    "{label}: {}",
+                    truncate_for_summary(&content, TOOL_RESULT_MAX_CHARS)
+                ));
+            }
+        }
+        AgentMessage::Custom(custom) => {
+            let content = user_text(&custom.content);
+            if !content.is_empty() {
+                parts.push(format!("[Custom]: {content}"));
+            }
+        }
+        AgentMessage::BashExecution(bash) => {
+            parts.push(format!("[Bash execution]: {}", bash.command));
+        }
+        AgentMessage::BranchSummary(summary) => {
+            parts.push(format!("[Branch summary]: {}", summary.summary));
+        }
+        AgentMessage::CompactionSummary(summary) => {
+            parts.push(format!("[Compaction summary]: {}", summary.summary));
+        }
+    }
 }
 
 /// The summarizer's system prompt.

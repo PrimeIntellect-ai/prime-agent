@@ -3,6 +3,7 @@
 //! working loader line. Tool-call cards live in `crate::tool_card`.
 
 mod geometry;
+pub(crate) mod metadata;
 #[cfg(test)]
 pub(crate) use geometry::assistant_row_count;
 pub(crate) use geometry::{assistant_row_count_with_style, user_block_row_count};
@@ -150,7 +151,7 @@ pub use crate::compaction_row::{
 };
 
 /// An assistant message's visible content (tool calls move to cards).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AssistantMessage {
     pub blocks: Vec<MessageBlock>,
     /// `toolUse` when the message carried tool calls (drives spacers).
@@ -162,6 +163,15 @@ pub struct AssistantMessage {
     pub error: Option<String>,
     /// `stopReason: "aborted"` (drives the tool-call trailing spacer).
     pub aborted: bool,
+    /// Wall-clock timestamp (unix ms) of the wire message. Populated on
+    /// the final frame (live) and from the stored message (replay) —
+    /// the metadata line shows this time.
+    pub timestamp_ms: Option<i64>,
+    /// Context tokens used at this message (wire `usage.totalTokens`,
+    /// or the summed usage buckets when the total is absent).
+    pub context_tokens: Option<u64>,
+    /// Model label formatted like the agents view (`<bare-id>` or `<bare-id>:<effort>`).
+    pub model: Option<String>,
 }
 
 impl AssistantMessage {
@@ -382,6 +392,8 @@ pub(crate) fn render_user_block_with_style(
 
 /// One assistant message: a leading spacer when a visible body exists, markdown
 /// blocks separated by spacers, and a trailing spacer before its tool calls.
+// Carries the caller's render context (detail, theme, indent, cache, and metadata toggle).
+#[allow(clippy::too_many_arguments)]
 pub fn render_assistant(
     message: &AssistantMessage,
     detail: Detail,
@@ -390,6 +402,8 @@ pub fn render_assistant(
     width: usize,
     preceded_by_tool_activity: bool,
     cache: &mut crate::markdown::MarkdownBlockCache,
+    show_metadata: bool,
+    context_window: Option<u64>,
 ) -> Vec<Line> {
     let mut md = crate::markdown::MarkdownStyle::from_theme(theme);
     md.code_block_indent = code_block_indent.to_string();
@@ -401,10 +415,14 @@ pub fn render_assistant(
         width,
         preceded_by_tool_activity,
         cache,
+        show_metadata,
+        context_window,
     )
 }
 
 /// Render with the owning view's session-local Markdown context.
+// Carries the view's pre-built MarkdownStyle, block cache, and metadata toggle context.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_assistant_with_style(
     message: &AssistantMessage,
     detail: Detail,
@@ -413,6 +431,8 @@ pub(crate) fn render_assistant_with_style(
     width: usize,
     preceded_by_tool_activity: bool,
     cache: &mut crate::markdown::MarkdownBlockCache,
+    show_metadata: bool,
+    context_window: Option<u64>,
 ) -> Vec<Line> {
     let visible_blocks = geometry::visible_blocks(message, detail);
     let has_visible_content = !visible_blocks.is_empty();
@@ -448,16 +468,28 @@ pub(crate) fn render_assistant_with_style(
             width,
         ));
     }
+    // The zone-end anchor is the newest row carrying message text (the
+    // body or, when present, the error row): the metadata gutter sits
+    // BELOW the reply, so terminal integrations find the reply's close
+    // where the message body actually ends.
+    let body_end = out.len();
+    if show_metadata && metadata::eligible(message) {
+        if let Some(text) = metadata::metadata_text(message, context_window) {
+            out.extend(render_metadata_rows(&text, theme, width));
+        }
+    }
     if geometry::trailing_space(message, has_visible_content, preceded_by_tool_activity) {
         out.push(spacer());
     }
     // Zone markers on message bodies without tool calls (TS `AssistantMessageComponent.render`:
-    // tool-call messages return unmarked).
+    // tool-call messages return unmarked). The end marker lands on the
+    // last body row, before the metadata gutter.
     if !message.has_tool_calls {
         if let Some(first) = out.first_mut() {
             crate::osc133::mark_start(first);
         }
-        if let Some(last) = out.last_mut() {
+        let end_index = body_end.saturating_sub(1).min(out.len().saturating_sub(1));
+        if let Some(last) = out.get_mut(end_index) {
             crate::osc133::mark_end(last);
         }
     }
@@ -484,6 +516,32 @@ pub(crate) fn render_markdown_block(
         out.push(pad_to(row, width, Style::default()));
     }
     out
+}
+
+/// The static metadata strip (muted, hanging off a dim `╰─ ` gutter) that
+/// renders below a finished visible assistant message's body when the detail
+/// level or an explicit toggle asks for it.
+fn render_metadata_rows(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
+    let style = theme.fg_style(ThemeColor::Dim);
+    let content_width = crate::branch::branch_content_width(width);
+    let styled: Vec<Line> = crate::width::wrap_text(text, content_width)
+        .into_iter()
+        .map(|line| {
+            line.into_iter()
+                .map(|span| Span::styled(span.content, style))
+                .collect()
+        })
+        .collect();
+    crate::branch::branch_rows(styled, theme)
+        .into_iter()
+        .map(|row| {
+            pad_to(
+                crate::width::truncate_line(&row, width, ""),
+                width,
+                Style::default(),
+            )
+        })
+        .collect()
 }
 
 /// The thinking block: markdown with every style collapsed to `dim`.

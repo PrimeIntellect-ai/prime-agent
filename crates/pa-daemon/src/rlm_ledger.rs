@@ -388,6 +388,49 @@ fn index_children_by_parent(state: &mut ReplayState) {
     }
 }
 
+/// Pure in-memory descendant-count index built once per saved-catalog listing.
+/// Walks recorded non-deleted, non-refine edges by session stem with zero
+/// child-file filesystem calls.
+#[derive(Default)]
+pub(crate) struct DescendantCountIndex {
+    children_by_parent: HashMap<String, Vec<(String, bool)>>,
+}
+
+impl DescendantCountIndex {
+    #[must_use]
+    pub(crate) fn count_for(&self, root: &Path) -> usize {
+        let canonical = canonical_session_path(root);
+        let Some(root_stem) = canonical
+            .file_stem()
+            .or_else(|| root.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+        else {
+            return 0;
+        };
+        if !self.children_by_parent.contains_key(&root_stem) {
+            return 0;
+        }
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(root_stem.as_str());
+        let mut queue: Vec<&str> = vec![root_stem.as_str()];
+        let mut count = 0usize;
+        while let Some(parent) = queue.pop() {
+            let Some(children) = self.children_by_parent.get(parent) else {
+                continue;
+            };
+            for (child, decision_child) in children {
+                if visited.insert(child.as_str()) {
+                    if !decision_child {
+                        count += 1;
+                    }
+                    queue.push(child.as_str());
+                }
+            }
+        }
+        count
+    }
+}
+
 impl RlmSpawnLedger {
     /// Ledger over one sessions dir, with a caller-supplied log sink for
     /// degraded reads and seed skips.
@@ -704,6 +747,35 @@ impl RlmSpawnLedger {
             .filter(|edge| !edge.refine_child && (include_deleted || edge.deleted.is_none()))
             .cloned()
             .collect())
+    }
+
+    /// Build a pure in-memory index of visible (non-deleted, non-decision,
+    /// non-refine) descendant counts per root session stem without resolving
+    /// or stating child files on disk.
+    pub(crate) fn visible_descendant_count_index(&self) -> Result<DescendantCountIndex> {
+        self.seed_once()?;
+        let state = self.replay_cached()?;
+        let mut children_by_parent: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+        for edge in &state.edges {
+            if edge.deleted.is_some() || edge.refine_child {
+                continue;
+            }
+            let (Some(parent_stem), Some(child_stem)) = (
+                Path::new(&edge.parent)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned()),
+                Path::new(&edge.child)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned()),
+            ) else {
+                continue;
+            };
+            children_by_parent
+                .entry(parent_stem)
+                .or_default()
+                .push((child_stem, edge.decision_child));
+        }
+        Ok(DescendantCountIndex { children_by_parent })
     }
 
     /// Live edges reconciled by liveness of their recorded endpoints: a dead endpoint drops the

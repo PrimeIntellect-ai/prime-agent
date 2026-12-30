@@ -125,6 +125,26 @@ pub(crate) struct UsageLedger {
     state: Mutex<FoldState>,
 }
 
+/// Stamp the `usage` and `totalUsage` fields on a row from already-folded
+/// summaries: a cached catalog entry carries both, so the catalog-serving
+/// path writes them directly without re-reading the usage-ledger shards.
+pub(crate) fn stamp_summary(
+    row: &mut Map<String, Value>,
+    own: Option<&crate::session_usage::SessionUsageSummary>,
+    total: Option<&crate::session_usage::SessionUsageSummary>,
+) {
+    for (key, summary) in [("usage", own), ("totalUsage", total)] {
+        match summary {
+            Some(summary) => {
+                row.insert(key.to_string(), json!(summary));
+            }
+            None => {
+                row.remove(key);
+            }
+        }
+    }
+}
+
 impl UsageLedger {
     pub(crate) fn new(agent_dir: &Path, spawns: Arc<RlmSpawnLedger>) -> Self {
         Self {
@@ -214,13 +234,28 @@ impl UsageLedger {
     /// `totalUsage` (own plus every descendant's), each absent while zero.
     pub(crate) fn stamp(&self, row: &mut Map<String, Value>, session_file: &Path) {
         let spend = self.spend(session_file);
-        for (key, usage) in [("usage", spend.own), ("totalUsage", spend.total)] {
-            if let Some(summary) = crate::session_usage::session_usage_summary_from(&usage) {
-                row.insert(key.to_string(), json!(summary));
-            } else {
-                row.remove(key);
-            }
-        }
+        stamp_summary(
+            row,
+            crate::session_usage::session_usage_summary_from(&spend.own).as_ref(),
+            crate::session_usage::session_usage_summary_from(&spend.total).as_ref(),
+        );
+    }
+
+    /// The session's cached own + rolled-up family total as display-ready
+    /// summaries. A cold path that already holds the summaries (the catalog
+    /// index) can stamp directly without a shard read.
+    pub(crate) fn spend_summaries(
+        &self,
+        session_file: &Path,
+    ) -> (
+        Option<crate::session_usage::SessionUsageSummary>,
+        Option<crate::session_usage::SessionUsageSummary>,
+    ) {
+        let spend = self.spend(session_file);
+        (
+            crate::session_usage::session_usage_summary_from(&spend.own),
+            crate::session_usage::session_usage_summary_from(&spend.total),
+        )
     }
 
     /// Record one usage row a worker reported. Returns the sessions whose

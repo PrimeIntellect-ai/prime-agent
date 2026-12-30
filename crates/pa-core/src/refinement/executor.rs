@@ -174,14 +174,88 @@ fn kind_value(name: &str) -> RefinementKind {
 }
 
 /// Serialize the conversation for the refine prompt, tail-capped.
+///
+/// A reverse walk serializes only the trailing messages that can fit in
+/// `cap` chars (plus any overrun from the first kept message), then trims
+/// the joined output to the tail's last `cap` chars. The forward pre-scan
+/// resolves per-message tool-call indices so the output matches the
+/// forward `serialize_conversation(messages)` truncated at the same tail.
 fn conversation_text(messages: &[AgentMessage], cap: usize) -> String {
-    let serialized = crate::session_engine::compaction_utils::serialize_conversation(messages);
-    let chars: Vec<char> = serialized.chars().collect();
-    if chars.len() <= cap {
-        serialized
-    } else {
-        chars[chars.len() - cap..].iter().collect()
+    use std::collections::HashMap;
+    // Pre-scan forward to resolve each message's tool-call context so the
+    // reverse serializer reproduces the forward walk's indices locally.
+    let mut prefix_tool_call_count: Vec<usize> = Vec::with_capacity(messages.len() + 1);
+    prefix_tool_call_count.push(0);
+    let mut resolved_result_index: Vec<Option<usize>> = Vec::with_capacity(messages.len());
+    let mut call_id_to_index: HashMap<String, usize> = HashMap::new();
+    let mut running_count: usize = 0;
+    for message in messages {
+        match message {
+            AgentMessage::Assistant(assistant) => {
+                for block in &assistant.content {
+                    if let pa_types::ai::AssistantContentBlock::ToolCall(call) = block {
+                        running_count += 1;
+                        call_id_to_index.insert(call.id.clone(), running_count);
+                    }
+                }
+                resolved_result_index.push(None);
+            }
+            AgentMessage::ToolResult(result) => {
+                resolved_result_index.push(call_id_to_index.get(&result.tool_call_id).copied());
+            }
+            _ => resolved_result_index.push(None),
+        }
+        prefix_tool_call_count.push(running_count);
     }
+    // The pre-built map is no longer needed; drop it before the reverse walk.
+    drop(call_id_to_index);
+
+    // Reverse walk serializing each message's parts into a buffer (newest
+    // first). The accumulated character count stops the walk as soon as
+    // enough tail content has been produced to cover `cap`.
+    let mut tail_parts_reversed: Vec<String> = Vec::new();
+    let mut total_chars: usize = 0;
+    for (index, message) in messages.iter().enumerate().rev() {
+        let mut parts: Vec<String> = Vec::new();
+        let mut local_indices: HashMap<String, usize> = HashMap::new();
+        if let (AgentMessage::ToolResult(result), Some(resolved)) =
+            (message, resolved_result_index[index])
+        {
+            local_indices.insert(result.tool_call_id.clone(), resolved);
+        }
+        let mut local_count = prefix_tool_call_count[index];
+        crate::session_engine::compaction_utils::append_message_parts(
+            message,
+            &mut parts,
+            &mut local_indices,
+            &mut local_count,
+        );
+        for part in parts.into_iter().rev() {
+            if !tail_parts_reversed.is_empty() {
+                total_chars = total_chars.saturating_add(2); // "\n\n"
+            }
+            total_chars = total_chars.saturating_add(part.chars().count());
+            tail_parts_reversed.push(part);
+            if total_chars >= cap {
+                break;
+            }
+        }
+        if total_chars >= cap {
+            break;
+        }
+    }
+    tail_parts_reversed.reverse();
+    let joined = tail_parts_reversed.join("\n\n");
+    let joined_chars = joined.chars().count();
+    if joined_chars <= cap {
+        return joined;
+    }
+    let drop_prefix = joined_chars - cap;
+    let byte_start = joined
+        .char_indices()
+        .nth(drop_prefix)
+        .map_or(joined.len(), |(byte, _)| byte);
+    joined[byte_start..].to_string()
 }
 
 /// Produce a refinement proposal (rollback, or the LLM pass) without mutating
@@ -744,5 +818,124 @@ mod tests {
             headers: None,
             compat: None,
         }
+    }
+
+    fn user_msg(text: &str) -> AgentMessage {
+        AgentMessage::User(pa_types::ai::UserMessage {
+            content: pa_types::ai::UserContent::Text(text.to_string()),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn assistant_with_calls(prose: &str, calls: &[(&str, &str, &str)]) -> AgentMessage {
+        let mut blocks: Vec<pa_types::ai::AssistantContentBlock> = Vec::new();
+        if !prose.is_empty() {
+            blocks.push(pa_types::ai::AssistantContentBlock::Text(
+                pa_types::ai::TextContent {
+                    text: prose.to_string(),
+                    text_signature: None,
+                    rest: serde_json::Map::default(),
+                },
+            ));
+        }
+        for (id, name, arg) in calls {
+            let mut arguments = serde_json::Map::new();
+            arguments.insert("value".to_string(), serde_json::json!(*arg));
+            blocks.push(pa_types::ai::AssistantContentBlock::ToolCall(
+                pa_types::ai::ToolCall {
+                    id: (*id).to_string(),
+                    name: (*name).to_string(),
+                    arguments,
+                    thought_signature: None,
+                    rest: serde_json::Map::default(),
+                },
+            ));
+        }
+        AgentMessage::Assistant(pa_types::ai::AssistantMessage {
+            content: blocks,
+            api: "openai-completions".to_string(),
+            provider: "p".to_string(),
+            model: "m".to_string(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: pa_types::ai::Usage::default(),
+            stop_reason: pa_types::ai::StopReason::ToolUse,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn tool_result_msg(id: &str, name: &str, body: &str) -> AgentMessage {
+        AgentMessage::ToolResult(pa_types::ai::ToolResultMessage {
+            tool_call_id: id.to_string(),
+            tool_name: name.to_string(),
+            content: vec![pa_types::ai::UserContentBlock::Text(
+                pa_types::ai::TextContent {
+                    text: body.to_string(),
+                    text_signature: None,
+                    rest: serde_json::Map::default(),
+                },
+            )],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn baseline(messages: &[AgentMessage], cap: usize) -> String {
+        let serialized = crate::session_engine::compaction_utils::serialize_conversation(messages);
+        let chars: Vec<char> = serialized.chars().collect();
+        if chars.len() <= cap {
+            serialized
+        } else {
+            chars[chars.len() - cap..].iter().collect()
+        }
+    }
+
+    #[test]
+    fn conversation_text_matches_the_full_serializer_byte_for_byte() {
+        // A conversation whose tail crosses tool-call boundaries and whose
+        // kept window spans multiple message types, so the reverse walk
+        // must line up tool-call indices with the forward walk's output.
+        let mut messages: Vec<AgentMessage> = Vec::new();
+        for turn in 0..30 {
+            messages.push(user_msg(&format!("question {turn}")));
+            let call_id = format!("tc{turn}");
+            messages.push(assistant_with_calls(
+                &format!("thinking about {turn}"),
+                &[(&call_id, "edit", "payload")],
+            ));
+            messages.push(tool_result_msg(&call_id, "edit", &format!("result {turn}")));
+        }
+        for cap in [0_usize, 10, 80, 400, 2_000, 1_000_000] {
+            let expected = baseline(&messages, cap);
+            let actual = conversation_text(&messages, cap);
+            assert_eq!(
+                actual.chars().count(),
+                expected.chars().count(),
+                "cap={cap}: char length mismatch",
+            );
+            assert_eq!(actual, expected, "cap={cap}");
+        }
+    }
+
+    #[test]
+    fn conversation_text_handles_unresolved_tool_results() {
+        // A tool result whose call id was never emitted must fall back to
+        // the name-only label, both in the forward and reverse walks.
+        let messages = vec![
+            user_msg("start"),
+            tool_result_msg("dangling", "edit", "lonely result"),
+            assistant_with_calls("mid", &[("tc1", "edit", "arg")]),
+            tool_result_msg("tc1", "edit", "paired result"),
+        ];
+        let expected = baseline(&messages, 1_000);
+        let actual = conversation_text(&messages, 1_000);
+        assert_eq!(actual, expected);
     }
 }

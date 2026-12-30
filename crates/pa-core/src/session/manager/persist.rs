@@ -76,6 +76,7 @@ impl SessionManager {
             std::fs::create_dir_all(parent)?;
         }
         atomic_write(session_file, &content)?;
+        self.unpersisted_ids.clear();
         self.notify_persist_listeners();
         Ok(())
     }

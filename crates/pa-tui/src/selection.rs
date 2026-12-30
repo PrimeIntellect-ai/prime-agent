@@ -1190,6 +1190,7 @@ mod tests {
                 streaming: true,
                 error: None,
                 aborted: false,
+                ..Default::default()
             },
         )));
         for index in 0..100 {
@@ -1261,6 +1262,7 @@ mod tests {
                 streaming: true,
                 error: None,
                 aborted: false,
+                ..Default::default()
             },
         )));
         let frame = v.render_frame(80, 20);

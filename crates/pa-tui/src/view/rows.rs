@@ -176,6 +176,8 @@ impl AgentView {
                 md.message_streaming = message.streaming;
                 // The per-entry block cache (TS's per-component `blockCache`): a streaming
                 // message's settled blocks replay per frame; a settled message drops the copy.
+                let show_metadata = self.entry_assistant_metadata_shown(index);
+                let context_window = self.chrome.context.map(|c| c.context_window);
                 if message.streaming {
                     let mut caches = self.md_caches.borrow_mut();
                     let cache = caches.entry(index).or_default();
@@ -187,6 +189,8 @@ impl AgentView {
                         width,
                         preceded_by_tool_activity,
                         cache,
+                        show_metadata,
+                        context_window,
                     )
                 } else {
                     self.md_caches.borrow_mut().remove(&index);
@@ -199,6 +203,8 @@ impl AgentView {
                         width,
                         preceded_by_tool_activity,
                         &mut settled,
+                        show_metadata,
+                        context_window,
                     )
                 }
             }
