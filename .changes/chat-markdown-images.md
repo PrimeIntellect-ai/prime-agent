@@ -1,10 +1,1 @@
-- Render standalone local Markdown images (`![alt](path)`) inline in chat via Kitty graphics and iTerm2 inline images on supported terminals, falling back to a one-line metadata placeholder on unsupported terminals or when `showImages` is disabled.
-- Round-2 review fixes for inline Markdown images:
-  - Resize now deletes existing Kitty graphics before clearing the painted-placements cache so a cell-pixel-size-only resize never leaves stale pixels.
-  - `placement_for` renders a 1-row image + caption when the viewport can hold both; the metadata-row fallback is reserved for a 0-row budget.
-  - `parse_image_line` handles balanced/escaped brackets in alt text, CommonMark whitespace inside `(...)` around the destination and before `)`, and backslash-escaped parens in bare destinations (`![plot](plot\(1\).png)` → `plot(1).png`).
-  - `prime-agent prompt` honours an explicit forwarded `PA_CLIENT_IMAGE_PROTOCOL=none` instead of falling through to host detection.
-  - `read_image_base64_cached` opens the file once and reads through a bounded `take(MAX_BYTES + 1)` so a file growing between stat and read cannot allocate above 16 MiB.
-  - Pixel placements are collected before the action-toast overlay rewrites covered rows, and any placement overlapping an active toast rect is dropped so pixels never paint over the toast.
-  - `refresh_image_fingerprints` early-returns when `show_images` is off, caches a per-entry "has image syntax" flag so only entries with a resolvable local image pay the `str::contains` + stat work on later redraws, and folds image-driven height changes into a paused sparse window via `sparse_tail_delta`.
-  - The layout preparation now seeds the pending handoff before refreshing fingerprints so a changed on-disk image invalidates any restored packed rows on the same frame.
+- Render standalone local Markdown images (`![alt](path)`) inline in chat via Kitty graphics (with upload-once GPU caching and atomic row-by-row scroll cropping) and iTerm2 inline images on supported terminals, gated in the dynamic system prompt on actual client terminal support and falling back to a one-line metadata placeholder elsewhere.

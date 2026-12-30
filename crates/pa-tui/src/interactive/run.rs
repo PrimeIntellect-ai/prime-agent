@@ -1309,8 +1309,10 @@ async fn run_interactive_surface(
                             // so a stat-equal placements vector (including an empty one after a
                             // resize that leaves no images visible) would otherwise skip the
                             // delete and leave stale graphics on the new geometry.
-                            let _ =
-                                crate::terminal_image::clear_image_placements(view.image_protocol);
+                            let _ = crate::terminal_image::clear_image_placements(
+                                view.image_protocol,
+                                &mut view.kitty_image_cache,
+                            );
                             // The resize redraw rewrites every cell in the new
                             // geometry; drop the cached list so the next paint
                             // re-emits every placement instead of diffing
