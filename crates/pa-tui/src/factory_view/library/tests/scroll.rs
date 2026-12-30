@@ -240,46 +240,54 @@ fn diagram_page_keys_move_and_reverse_without_changing_node_selection() {
 #[test]
 fn list_page_down_counts_visible_identities_not_wrapped_lines() {
     let mut view = LibraryView::new(Vec::new(), Vec::new(), 12);
-    // Long run names + narrow width force every run row to wrap onto multiple
-    // body lines, alongside section/spacer lines, so rendered body lines exceed
-    // the number of selectable identities shown in one viewport.
+    view.apply_machines(vec![machine("m0", "user", "directory")], Vec::new());
+    // One machine row + blank spacer + "runs of stored specs" header + 10 runs
+    // inside a 12-row viewport (header=2, tail=2 -> body_budget=8 lines).
+    // The 8-line body shows only 6 selectable identities (m0, r00..r04) because
+    // 2 lines are non-selectable separator/header lines.
     let overview = json!({
         "runs": (0..10)
             .map(|i| {
                 overview_row(
                     &format!("run-{i:02}"),
-                    &format!("very-long-wrapped-spec-name-for-paging-{i:02}"),
+                    &format!("r{i:02}"),
                     "running",
                     "sess-1",
-                    "session-owner-alpha",
+                    "",
                 )
             })
             .collect::<Vec<_>>()
     });
     view.apply_overview(parse_overview_runs(&overview), Vec::new());
-    let rendered = view.render(&theme(), 34, &kb());
-    let body_budget = rendered.len().saturating_sub(4);
-    let page_rows = view.last_list_page_rows.get();
+    let rendered = view.render(&theme(), 60, &kb());
+    let screen = plain(&rendered);
+    let visible_runs = (0..10)
+        .filter(|i| screen.contains(&format!("r{i:02}")))
+        .count();
     assert!(
-        page_rows < body_budget,
-        "wrapped run rows + headers must yield fewer visible identities ({page_rows}) than body lines ({body_budget})"
+        screen.contains("m0"),
+        "first row must be visible:\n{screen}"
     );
     assert_eq!(
-        view.selected,
-        Some(RowKey::Run {
-            owner: "sess-1".to_string(),
-            run_id: "run-00".to_string(),
-        })
+        visible_runs, 5,
+        "8-line body holds m0 + 2 header/spacer lines + 5 runs (r00..r04):\n{screen}"
     );
+    assert_eq!(
+        view.last_list_page_rows.get(),
+        6,
+        "recorded page step must equal the 6 visible identities, not 8 raw body lines"
+    );
+    assert_eq!(view.selected, Some(RowKey::Machine("m0".to_string())));
 
     assert_eq!(view.handle_key("pageDown", &kb()), LibraryViewAction::None);
-    let expected = format!("run-{page_rows:02}");
+    // Index 0 (m0) + 6 visible identities = index 6 (run-05, right after r04).
+    // Paging by raw body lines (8) would skip run-05 and run-06 and land on run-07.
     assert_eq!(
         view.selected,
         Some(RowKey::Run {
             owner: "sess-1".to_string(),
-            run_id: expected,
+            run_id: "run-05".to_string(),
         }),
-        "PageDown must advance by visible selectable rows, never skipping unseen wrapped rows"
+        "PageDown must land on run-05 (first unseen row), never jumping by 8 raw body lines to run-07"
     );
 }
