@@ -26,10 +26,10 @@ fn list_wheel_and_page_keys_clamp_the_identity_selection() {
         Some("machine-0")
     );
 
-    let body_budget = view.last_list_body_budget.get();
-    assert!(body_budget > 1, "page size must cover multiple rows");
+    let page_rows = view.last_list_page_rows.get();
+    assert!(page_rows > 1, "page size must cover multiple rows");
     assert_eq!(view.handle_key("pageDown", &kb()), LibraryViewAction::None);
-    let page_target = format!("machine-{}", body_budget.min(11));
+    let page_target = format!("machine-{}", page_rows.min(11));
     assert_eq!(
         view.selected_machine().map(|row| row.name.as_str()),
         Some(page_target.as_str())

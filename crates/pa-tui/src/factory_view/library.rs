@@ -340,7 +340,7 @@ pub struct LibraryView {
     /// replies land in — and afterwards every refresh keeps their row
     /// instead (the identity-stable selection).
     cursor_anchored: bool,
-    last_list_body_budget: Cell<usize>,
+    last_list_page_rows: Cell<usize>,
 }
 
 /// One rendered list row: the run or machine's identity key when the
@@ -375,7 +375,7 @@ impl LibraryView {
             row_notice: None,
             viewport_rows,
             cursor_anchored: true,
-            last_list_body_budget: Cell::new(1),
+            last_list_page_rows: Cell::new(1),
         };
         view.selected = view.rows().into_iter().next();
         view
@@ -667,7 +667,7 @@ impl LibraryView {
                 } else if to_bottom {
                     rows.len() - 1
                 } else {
-                    let delta = self.last_list_body_budget.get().max(1) as isize;
+                    let delta = self.last_list_page_rows.get().max(1) as isize;
                     (at as isize + if page_up { -delta } else { delta })
                         .clamp(0, rows.len() as isize - 1) as usize
                 };
@@ -1164,7 +1164,6 @@ impl LibraryView {
         // never paints the selected run's state and progress.
         let budget = self.viewport_rows.max(header.len() + tail.len() + 1);
         let body_budget = budget.saturating_sub(header.len() + tail.len()).max(1);
-        self.last_list_body_budget.set(body_budget);
         let selected_at = body
             .iter()
             .position(|(key, _)| key.is_some() && key.as_ref() == self.selected.as_ref())
@@ -1183,6 +1182,21 @@ impl LibraryView {
         } else {
             0
         };
+        let visible_rows = body
+            .iter()
+            .skip(start)
+            .take(body_budget)
+            .filter_map(|(key, _)| key.as_ref())
+            .fold((None, 0usize), |(prev, count), key| {
+                if prev == Some(key) {
+                    (prev, count)
+                } else {
+                    (Some(key), count + 1)
+                }
+            })
+            .1
+            .max(1);
+        self.last_list_page_rows.set(visible_rows);
         header.extend(
             body.into_iter()
                 .skip(start)
