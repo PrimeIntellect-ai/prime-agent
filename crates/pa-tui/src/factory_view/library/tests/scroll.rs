@@ -1,0 +1,163 @@
+use super::*;
+
+#[test]
+fn list_wheel_and_page_keys_clamp_the_identity_selection() {
+    let mut view = LibraryView::new(Vec::new(), Vec::new(), 12);
+    view.apply_machines(
+        (0..12)
+            .map(|index| machine(&format!("machine-{index}"), "user", "directory"))
+            .collect(),
+        Vec::new(),
+    );
+    let _ = view.render(&theme(), 48, &kb());
+    assert_eq!(
+        view.selected_machine().map(|row| row.name.as_str()),
+        Some("machine-0")
+    );
+
+    view.scroll_by(3);
+    assert_eq!(
+        view.selected_machine().map(|row| row.name.as_str()),
+        Some("machine-3")
+    );
+    view.scroll_by(-3);
+    assert_eq!(
+        view.selected_machine().map(|row| row.name.as_str()),
+        Some("machine-0")
+    );
+
+    assert_eq!(view.handle_key("pageDown", &kb()), LibraryViewAction::None);
+    assert_ne!(
+        view.selected_machine().map(|row| row.name.as_str()),
+        Some("machine-0")
+    );
+    assert_eq!(view.handle_key("end", &kb()), LibraryViewAction::None);
+    assert_eq!(
+        view.selected_machine().map(|row| row.name.as_str()),
+        Some("machine-11")
+    );
+    assert!(plain(&view.render(&theme(), 48, &kb())).contains("machine-11"));
+    view.scroll_by(3);
+    assert_eq!(
+        view.selected_machine().map(|row| row.name.as_str()),
+        Some("machine-11")
+    );
+    assert_eq!(view.handle_key("home", &kb()), LibraryViewAction::None);
+    assert_eq!(
+        view.selected_machine().map(|row| row.name.as_str()),
+        Some("machine-0")
+    );
+    view.scroll_by(-3);
+    assert_eq!(
+        view.selected_machine().map(|row| row.name.as_str()),
+        Some("machine-0")
+    );
+
+    let mut empty = LibraryView::new(Vec::new(), Vec::new(), 4);
+    empty.scroll_by(3);
+    empty.scroll_by(-3);
+    assert!(empty.selected_machine().is_none());
+}
+
+fn file_view(path: &str, content: &str) -> LibraryView {
+    let mut data = detail_with_markdown(content);
+    data["files"] = json!([{"path": path, "text": content}]);
+    data["stateFiles"][0]["paths"] = json!([path]);
+    let mut view = LibraryView::new(Vec::new(), Vec::new(), 10);
+    view.apply_machines(vec![machine("rsi", "user", "directory")], Vec::new());
+    view.apply_detail("rsi", &data);
+    let _ = view.handle_key("enter", &kb());
+    let _ = view.render(&theme(), 32, &kb());
+    view
+}
+
+fn is_markdown(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
+#[test]
+fn prompt_python_and_rubric_documents_scroll_to_both_ends() {
+    for path in [
+        "prompts/design.md",
+        "scripts/design.py",
+        "rubrics/design.toml",
+    ] {
+        let body = if is_markdown(path) {
+            format!(
+                "# START_MARKER\n\n{}\nTAIL_MARKER",
+                "paragraph words wrap across the narrow view.\n\n".repeat(30)
+            )
+        } else {
+            format!(
+                "START_MARKER\n{}\nTAIL_MARKER",
+                "value = 'a rendered source line'\n".repeat(40)
+            )
+        };
+        let mut view = file_view(path, &body);
+        view.scroll_by(-3);
+        assert!(plain(&view.render(&theme(), 32, &kb())).contains("START_MARKER"));
+        assert_eq!(view.handle_key("pageDown", &kb()), LibraryViewAction::None);
+        assert!(plain(&view.render(&theme(), 32, &kb())).contains("value =") || is_markdown(path));
+        assert_eq!(view.handle_key("pageUp", &kb()), LibraryViewAction::None);
+        assert!(plain(&view.render(&theme(), 32, &kb())).contains("START_MARKER"));
+        for _ in 0..200 {
+            view.scroll_by(3);
+            if plain(&view.render(&theme(), 32, &kb())).contains("TAIL_MARKER") {
+                break;
+            }
+        }
+        let tail = plain(&view.render(&theme(), 32, &kb()));
+        assert!(tail.contains("TAIL_MARKER"), "{path}: {tail}");
+        assert_eq!(view.handle_key("home", &kb()), LibraryViewAction::None);
+        assert!(
+            plain(&view.render(&theme(), 32, &kb())).contains("START_MARKER"),
+            "{path}"
+        );
+        assert_eq!(view.handle_key("end", &kb()), LibraryViewAction::None);
+        assert!(
+            plain(&view.render(&theme(), 32, &kb())).contains("TAIL_MARKER"),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn diagram_and_empty_file_scroll_stay_bounded() {
+    let mut data = detail_with_markdown("");
+    let states = (0..20)
+        .map(|index| json!({"id": format!("stage-{index}")}))
+        .collect::<Vec<_>>();
+    let order = (0..20)
+        .map(|index| format!("stage-{index}"))
+        .collect::<Vec<_>>();
+    let transitions = (0..19)
+        .map(
+            |index| json!({"from": format!("stage-{index}"), "to": format!("stage-{}", index + 1)}),
+        )
+        .collect::<Vec<_>>();
+    data["machine"]["states"] = json!(states);
+    data["machine"]["order"] = json!(order);
+    data["machine"]["transitions"] = json!(transitions);
+    data["files"] = json!([]);
+    data["stateFiles"] = json!([]);
+    let mut diagram = LibraryView::new(Vec::new(), Vec::new(), 10);
+    diagram.apply_machines(vec![machine("rsi", "user", "directory")], Vec::new());
+    diagram.apply_detail("rsi", &data);
+    let _ = diagram.render(&theme(), 36, &kb());
+    for _ in 0..500 {
+        diagram.scroll_by(3);
+    }
+    assert!(plain(&diagram.render(&theme(), 36, &kb())).contains("stage-19"));
+    assert_eq!(diagram.handle_key("home", &kb()), LibraryViewAction::None);
+    assert!(plain(&diagram.render(&theme(), 36, &kb())).contains("stage-0"));
+    assert_eq!(diagram.handle_key("end", &kb()), LibraryViewAction::None);
+    assert!(plain(&diagram.render(&theme(), 36, &kb())).contains("stage-19"));
+
+    let mut empty = file_view("prompts/empty.md", "");
+    let before = plain(&empty.render(&theme(), 32, &kb()));
+    empty.scroll_by(30);
+    empty.scroll_by(-30);
+    assert_eq!(plain(&empty.render(&theme(), 32, &kb())), before);
+}

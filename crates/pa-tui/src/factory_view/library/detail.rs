@@ -77,6 +77,12 @@ fn param_label(param: &Value) -> Option<String> {
 }
 
 /// What a key did to the drill-in.
+#[derive(Clone, Copy)]
+enum ScrollEdge {
+    Top,
+    Bottom,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DetailKey {
     Handled,
@@ -171,6 +177,47 @@ impl DetailView {
             .min(total.max(1))
     }
 
+    fn scroll_active(
+        &mut self,
+        delta: isize,
+        edge: Option<ScrollEdge>,
+        viewport_rows: usize,
+        error: bool,
+    ) {
+        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let total = if self.files_open {
+            self.files_document(&theme, self.last_width.get()).len()
+        } else {
+            self.diagram_document(&theme, self.last_width.get()).0.len()
+        };
+        let visible = Self::visible_rows(viewport_rows, error, total);
+        let max_scroll = total.saturating_sub(visible);
+        let current = if self.files_open {
+            &mut self.files_scroll
+        } else {
+            &mut self.diagram_scroll
+        };
+        let start = (*current).min(max_scroll);
+        *current = match edge {
+            Some(ScrollEdge::Top) => 0,
+            Some(ScrollEdge::Bottom) => max_scroll,
+            None => (start as isize + delta).clamp(0, max_scroll as isize) as usize,
+        };
+    }
+
+    pub(super) fn scroll_by(&mut self, delta: isize, viewport_rows: usize, error: bool) {
+        self.scroll_active(delta, None, viewport_rows, error);
+    }
+
+    fn scroll_to_end(&mut self, bottom: bool, viewport_rows: usize, error: bool) {
+        let edge = if bottom {
+            ScrollEdge::Bottom
+        } else {
+            ScrollEdge::Top
+        };
+        self.scroll_active(0, Some(edge), viewport_rows, error);
+    }
+
     /// One key on the drill-in: ↑/↓ walk the nodes (or scroll the open
     /// files), PgUp/PgDn page, Enter/→ open the node's files (the leaf:
     /// nothing opens from them), ←/Esc close the files, then leave.
@@ -186,9 +233,11 @@ impl DetailView {
         let down = kb.matches(key, "tui.select.down");
         let page_up = kb.matches(key, "tui.select.pageUp");
         let page_down = kb.matches(key, "tui.select.pageDown");
+        let to_top = kb.matches(key, "tui.select.top");
+        let to_bottom = kb.matches(key, "tui.select.bottom");
         // The configured moves and confirm keep a rebound arrow before the
         // open and back steps.
-        let moves = up || down || page_up || page_down;
+        let moves = up || down || page_up || page_down || to_top || to_bottom;
         let confirm = kb.matches(key, "tui.select.confirm");
         let opens = !self.files_open && (confirm || (!moves && kb.matches(key, "app.modal.open")));
         if key == "ctrl+c"
@@ -204,6 +253,10 @@ impl DetailView {
         if self.files_open {
             let total = self.files_document(&theme, self.last_width.get()).len();
             let visible = Self::visible_rows(viewport_rows, error, total);
+            if to_top || to_bottom {
+                self.scroll_to_end(to_bottom, viewport_rows, error);
+                return DetailKey::Handled;
+            }
             let step = if page_up || page_down { visible } else { 1 } as isize;
             let delta = if up || page_up {
                 -step
@@ -212,9 +265,7 @@ impl DetailView {
             } else {
                 0
             };
-            self.files_scroll = (self.files_scroll as isize + delta)
-                .clamp(0, total.saturating_sub(visible) as isize)
-                as usize;
+            self.scroll_by(delta, viewport_rows, error);
             return DetailKey::Handled;
         }
         if opens {
@@ -226,14 +277,17 @@ impl DetailView {
         let total = document.len();
         let visible = Self::visible_rows(viewport_rows, error, total);
         let max_scroll = total.saturating_sub(visible);
+        if to_top || to_bottom {
+            self.scroll_to_end(to_bottom, viewport_rows, error);
+            return DetailKey::Handled;
+        }
         if page_up || page_down {
             let delta = if page_up {
                 -(visible as isize)
             } else {
                 visible as isize
             };
-            self.diagram_scroll =
-                (self.diagram_scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
+            self.scroll_by(delta, viewport_rows, error);
             return DetailKey::Handled;
         }
         // ↑/↓ step one layer; Tab/Shift+Tab cycle the layer's parallel
@@ -313,16 +367,21 @@ impl DetailView {
             key("tui.select.pageUp", "PgUp"),
             key("tui.select.pageDown", "PgDn")
         );
+        let edges = format!(
+            "{}/{}",
+            key("tui.select.top", "Home"),
+            key("tui.select.bottom", "End")
+        );
         let (open, back) = super::super::drill_keys(kb);
         if self.files_open {
-            format!("{arrows} scroll · {pages} page · {back} back to the diagram")
+            format!("{arrows} scroll · {pages}/{edges} page/end · {back} back to the diagram")
         } else {
             let branch = if parallel {
                 " · Tab/Shift+Tab branch"
             } else {
                 ""
             };
-            format!("{arrows} node{branch} · {pages} scroll · {open} files · {back} back")
+            format!("{arrows} node{branch} · {pages}/{edges} scroll · {open} files · {back} back")
         }
     }
 }

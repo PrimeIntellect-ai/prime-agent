@@ -369,6 +369,12 @@ impl NodeDocument {
 /// The node view's state: the run + state it inspects, the instance
 /// list, the selected instance's document, the template files, and the
 /// scrolls.
+#[derive(Clone, Copy)]
+enum ScrollEdge {
+    Top,
+    Bottom,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeView {
     pub run_id: String,
@@ -636,17 +642,65 @@ impl NodeView {
         self.files_open
     }
 
+    fn scroll_active(&mut self, delta: isize, edge: Option<ScrollEdge>, viewport_rows: usize) {
+        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let width = self.last_viewport.get().map_or(0, |size| size.0);
+        let (total, has_error, current) = if self.files_open {
+            (
+                self.files_document(&theme, width).len(),
+                self.files_error.is_some(),
+                self.files_scroll,
+            )
+        } else {
+            (
+                self.document_lines(Some(&theme), width.saturating_sub(4).max(1))
+                    .len(),
+                self.error.is_some(),
+                self.scroll,
+            )
+        };
+        let visible = visible_rows(viewport_rows, has_error);
+        let max_scroll = total.saturating_sub(visible);
+        let start = current.min(max_scroll);
+        let next = match edge {
+            Some(ScrollEdge::Top) => 0,
+            Some(ScrollEdge::Bottom) => max_scroll,
+            None => (start as isize + delta).clamp(0, max_scroll as isize) as usize,
+        };
+        if self.files_open {
+            self.files_scroll = next;
+        } else {
+            self.scroll = next;
+        }
+    }
+
+    pub(crate) fn scroll_by(&mut self, delta: isize, viewport_rows: usize) {
+        self.scroll_active(delta, None, viewport_rows);
+    }
+
+    pub(super) fn scroll_to_end(&mut self, bottom: bool, viewport_rows: usize) {
+        let edge = if bottom {
+            ScrollEdge::Bottom
+        } else {
+            ScrollEdge::Top
+        };
+        self.scroll_active(0, Some(edge), viewport_rows);
+    }
+
     /// One key press. Returns `true` when the view handled it.
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager, viewport_rows: usize) -> bool {
         let up = kb.matches(key, "tui.select.up");
         let down = kb.matches(key, "tui.select.down");
         let page_up = kb.matches(key, "tui.select.pageUp");
         let page_down = kb.matches(key, "tui.select.pageDown");
+        let to_top = kb.matches(key, "tui.select.top");
+        let to_bottom = kb.matches(key, "tui.select.bottom");
         if self.files_open {
-            let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
-            let width = self.last_viewport.get().map_or(0, |size| size.0);
-            let total = self.files_document(&theme, width).len();
             let visible = visible_rows(viewport_rows, self.files_error.is_some());
+            if to_top || to_bottom {
+                self.scroll_to_end(to_bottom, viewport_rows);
+                return true;
+            }
             let step = if page_up || page_down { visible } else { 1 };
             let delta = if up || page_up {
                 -(step as isize)
@@ -655,10 +709,11 @@ impl NodeView {
             } else {
                 return false;
             };
-            let max_scroll = total.saturating_sub(visible);
-            self.files_scroll = self.files_scroll.min(max_scroll);
-            self.files_scroll =
-                (self.files_scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
+            self.scroll_by(delta, viewport_rows);
+            return true;
+        }
+        if to_top || to_bottom {
+            self.scroll_to_end(to_bottom, viewport_rows);
             return true;
         }
         if up {
@@ -686,22 +741,15 @@ impl NodeView {
             return true;
         }
         if page_up || page_down {
-            let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
-            let width = self
-                .last_viewport
-                .get()
-                .map_or(0, |size| size.0)
-                .saturating_sub(4)
-                .max(1);
-            let total = self.document_lines(Some(&theme), width).len();
             let visible = visible_rows(viewport_rows, self.error.is_some());
-            let max_scroll = total.saturating_sub(visible);
-            self.scroll = self.scroll.min(max_scroll);
-            self.scroll = if page_up {
-                self.scroll.saturating_sub(visible)
+            let delta = if page_up {
+                -(visible as isize)
+            } else if page_down {
+                visible as isize
             } else {
-                self.scroll.saturating_add(visible).min(max_scroll)
+                0
             };
+            self.scroll_by(delta, viewport_rows);
             return true;
         }
         if key == "f" {
@@ -1018,12 +1066,17 @@ impl NodeView {
             key("tui.select.pageUp", "PgUp"),
             key("tui.select.pageDown", "PgDn")
         );
+        let ends = format!(
+            "{}/{}",
+            key("tui.select.top", "Home"),
+            key("tui.select.bottom", "End")
+        );
         let (open, back) = super::drill_keys(kb);
         if self.files_open {
-            return format!("{arrows}/{pages} scroll · {back} back to node document");
+            return format!("{arrows}/{pages}/{ends} scroll · {back} back to node document");
         }
         format!(
-            "{arrows} instance · {pages} scroll · {open}/o open session · f files · {back} back"
+            "{arrows} instance · {pages}/{ends} scroll · {open}/o open session · f files · {back} back"
         )
     }
 }
@@ -1048,6 +1101,8 @@ fn visible_rows(viewport_rows: usize, has_error: bool) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    mod scroll;
 
     fn reply_with_instances(count: usize) -> Value {
         json!({

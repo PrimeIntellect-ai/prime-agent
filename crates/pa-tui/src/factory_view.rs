@@ -26,6 +26,8 @@
 //! hysteresis (a per-transition repaint never spams: only a
 //! notice-worthy run-shape change flips the repaint signal).
 
+use std::cell::Cell;
+
 use serde_json::Value;
 
 use crate::keybindings::{format_key_text, KeybindingsManager};
@@ -483,6 +485,63 @@ impl FactoryRow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunScroll {
+    FollowSelection,
+    Offset(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RunScrollEvent {
+    Scroll {
+        delta: isize,
+        follow_start: usize,
+        max: usize,
+    },
+    Edge {
+        bottom: bool,
+        max: usize,
+    },
+    SelectionChanged,
+    FocusedRunChanged,
+    Refresh {
+        max: usize,
+    },
+}
+
+impl RunScroll {
+    fn transition(self, event: RunScrollEvent) -> Self {
+        match (self, event) {
+            (
+                Self::FollowSelection,
+                RunScrollEvent::Scroll {
+                    delta,
+                    follow_start,
+                    max,
+                },
+            ) => Self::Offset(bounded_scroll(follow_start, delta, max)),
+            (Self::Offset(current), RunScrollEvent::Scroll { delta, max, .. }) => {
+                Self::Offset(bounded_scroll(current, delta, max))
+            }
+            (_, RunScrollEvent::Edge { bottom, max }) => Self::Offset(if bottom { max } else { 0 }),
+            (_, RunScrollEvent::SelectionChanged | RunScrollEvent::FocusedRunChanged)
+            | (Self::FollowSelection, RunScrollEvent::Refresh { .. }) => Self::FollowSelection,
+            (Self::Offset(current), RunScrollEvent::Refresh { max }) => {
+                Self::Offset(current.min(max))
+            }
+        }
+    }
+}
+
+fn bounded_scroll(current: usize, delta: isize, max: usize) -> usize {
+    let start = current.min(max);
+    if delta < 0 {
+        start.saturating_sub(delta.unsigned_abs())
+    } else {
+        start.saturating_add(delta as usize).min(max)
+    }
+}
+
 /// The `/factory` view's state: the parsed run panels, the selected row,
 /// the armed stop, and the hysteresis bookkeeping.
 #[derive(Debug)]
@@ -496,6 +555,8 @@ pub struct FactoryView {
     armed: Option<(FactoryRow, FactoryViewAction)>,
     error: Option<String>,
     viewport_rows: usize,
+    run_scroll: Cell<RunScroll>,
+    last_width: Cell<usize>,
     /// The open node view (the shared inspection surface): mounted by
     /// Enter/→ on a state row, closed by ←/Esc back to the diagram.
     pub node: Option<node::NodeView>,
@@ -513,6 +574,8 @@ impl FactoryView {
             armed: None,
             error: None,
             viewport_rows,
+            run_scroll: Cell::new(RunScroll::FollowSelection),
+            last_width: Cell::new(0),
             node: None,
         };
         view.selected = view.runs.first().map(|run| FactoryRow::header(&run.run_id));
@@ -521,6 +584,7 @@ impl FactoryView {
 
     pub fn set_viewport_rows(&mut self, rows: usize) {
         self.viewport_rows = rows;
+        self.refresh_run_scroll();
     }
 
     /// The run-level actions the page offers on one run: resume on a
@@ -590,6 +654,7 @@ impl FactoryView {
     /// changed marker retired with the stacked feed; the machines list's
     /// live rows are the signal).
     pub fn apply_runs(&mut self, runs: Vec<FactoryRunSnapshot>) -> bool {
+        let focused_before = self.focused_run().map(|run| run.run_id.clone());
         let mut changed = false;
         for run in &runs {
             let is_new = self
@@ -633,6 +698,15 @@ impl FactoryView {
         {
             self.armed = None;
         }
+        if focused_before == self.focused_run().map(|run| run.run_id.clone()) {
+            self.refresh_run_scroll();
+        } else {
+            self.run_scroll.set(
+                self.run_scroll
+                    .get()
+                    .transition(RunScrollEvent::FocusedRunChanged),
+            );
+        }
         changed
     }
 
@@ -654,6 +728,7 @@ impl FactoryView {
     /// keeps a listed selection).
     pub fn select(&mut self, row: FactoryRow) {
         self.selected = Some(row);
+        self.selection_changed();
     }
 
     /// Record one fetch/error line from the session UI's refresh. The
@@ -662,6 +737,75 @@ impl FactoryView {
     /// drive the terminal.
     pub fn set_error(&mut self, error: Option<String>) {
         self.error = error.map(|text| crate::menu_panel::scrub_controls(&text));
+        self.refresh_run_scroll();
+    }
+
+    fn selection_changed(&self) {
+        self.run_scroll.set(
+            self.run_scroll
+                .get()
+                .transition(RunScrollEvent::SelectionChanged),
+        );
+    }
+
+    fn refresh_run_scroll(&self) {
+        let width = self.last_width.get();
+        if width == 0 {
+            return;
+        }
+        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let (_, _, max, _) = self.run_scroll_geometry(&theme, width);
+        self.run_scroll.set(
+            self.run_scroll
+                .get()
+                .transition(RunScrollEvent::Refresh { max }),
+        );
+    }
+
+    /// Scroll the visible run or node document without changing its selected row.
+    pub(crate) fn scroll_by(&mut self, delta: isize) {
+        if let Some(node) = self.node.as_mut() {
+            let viewport_rows = self
+                .viewport_rows
+                .saturating_sub(usize::from(self.error.is_some()));
+            node.scroll_by(delta, viewport_rows);
+            return;
+        }
+        if self.armed.take().is_some() {
+            return;
+        }
+        let width = self.last_width.get().max(1);
+        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let (_, follow_start, max, _) = self.run_scroll_geometry(&theme, width);
+        self.run_scroll
+            .set(self.run_scroll.get().transition(RunScrollEvent::Scroll {
+                delta,
+                follow_start,
+                max,
+            }));
+    }
+
+    fn scroll_to_edge(&mut self, bottom: bool) {
+        if self.node.is_some() {
+            let viewport_rows = self
+                .viewport_rows
+                .saturating_sub(usize::from(self.error.is_some()));
+            if let Some(node) = self.node.as_mut() {
+                node.scroll_to_end(bottom, viewport_rows);
+            }
+            return;
+        }
+        if self.armed.take().is_some() {
+            return;
+        }
+        let width = self.last_width.get().max(1);
+        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let (_, _, max, _) = self.run_scroll_geometry(&theme, width);
+        self.run_scroll.set(
+            self.run_scroll
+                .get()
+                .transition(RunScrollEvent::Edge { bottom, max }),
+        );
     }
 
     /// One key press. Navigation never acts on a run: the arrows (the
@@ -751,6 +895,26 @@ impl FactoryView {
         if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
             return FactoryViewAction::Close;
         }
+        let page_up = kb.matches(key, "tui.select.pageUp");
+        let page_down = kb.matches(key, "tui.select.pageDown");
+        let to_top = kb.matches(key, "tui.select.top");
+        let to_bottom = kb.matches(key, "tui.select.bottom");
+        if to_top || to_bottom {
+            self.scroll_to_edge(to_bottom);
+            return FactoryViewAction::None;
+        }
+        if page_up || page_down {
+            let width = self.last_width.get().max(1);
+            let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+            let (_, _, _, page) = self.run_scroll_geometry(&theme, width);
+            let delta = if page_up {
+                -(page.max(1) as isize)
+            } else {
+                page.max(1) as isize
+            };
+            self.scroll_by(delta);
+            return FactoryViewAction::None;
+        }
         if kb.matches(key, "tui.select.up") || kb.matches(key, "tui.select.down") {
             self.step_layer(kb.matches(key, "tui.select.down"));
             return FactoryViewAction::None;
@@ -811,6 +975,7 @@ impl FactoryView {
             });
         if target.is_some() {
             self.selected = target;
+            self.selection_changed();
         }
     }
 
@@ -823,6 +988,7 @@ impl FactoryView {
         });
         if target.is_some() {
             self.selected = target;
+            self.selection_changed();
         }
     }
 
@@ -902,11 +1068,66 @@ impl FactoryView {
             })
     }
 
+    fn run_scroll_geometry(&self, theme: &Theme, width: usize) -> (Vec<Line>, usize, usize, usize) {
+        let mut panels = Vec::new();
+        let mut focus = None;
+        if self.runs.is_empty() {
+            panels.push(vec![Span::raw("")]);
+            panels.push(vec![
+                Span::raw("  "),
+                theme.fg_span(ThemeColor::Text, "No live factory runs."),
+            ]);
+            panels.push(vec![
+                Span::raw("  "),
+                theme.fg_span(
+                    ThemeColor::Muted,
+                    "Start one from the conversation: await rlm.factory.run('<spec_id>')",
+                ),
+            ]);
+        }
+        if let Some(run) = self.focused_run() {
+            let panel_start = panels.len();
+            if let Some(line) = self.render_panel(theme, width, run, &mut panels) {
+                focus = Some((panel_start, line));
+            }
+        } else if let Some(row) = self.selected.as_ref().filter(|_| !self.runs.is_empty()) {
+            panels.push(vec![Span::raw("")]);
+            panels.push(vec![
+                Span::raw("  "),
+                theme.fg_span(
+                    ThemeColor::Muted,
+                    format!("Loading run {}…", self.row_label(row)),
+                ),
+            ]);
+        }
+        let chrome_rows = 2 + if self.error.is_some() { 2 } else { 0 };
+        let panel_budget = self.viewport_rows.max(1).saturating_sub(chrome_rows);
+        let max = panels.len().saturating_sub(panel_budget);
+        let follow_start = if panel_budget == 0 || panels.len() <= panel_budget {
+            0
+        } else {
+            match focus {
+                Some((panel_start, line)) if line >= panel_budget => {
+                    let bottom = line + blocks::BOX_ROWS - 1;
+                    if bottom.saturating_sub(panel_start) < panel_budget {
+                        panel_start
+                    } else {
+                        bottom + 1 - panel_budget
+                    }
+                }
+                _ => 0,
+            }
+            .min(max)
+        };
+        (panels, follow_start, max, panel_budget)
+    }
+
     /// Render the view: one panel per live run (the machine diagram with
     /// live highlighting), the empty state when nothing runs, and the
     /// trailing key hint.
     #[must_use]
     pub fn render(&self, theme: &Theme, width: usize, kb: &KeybindingsManager) -> Vec<Line> {
+        self.last_width.set(width);
         // The open node view IS the page (the diagram stays mounted
         // under it; Esc returns).
         if let Some(node) = &self.node {
@@ -932,50 +1153,9 @@ impl FactoryView {
             }
             return rows;
         }
-        // The panel area: one panel per run; the selected row's line (and
-        // its panel's start) is recorded for the budget window below.
-        let mut panels: Vec<Line> = Vec::new();
-        let mut focus: Option<(usize, usize)> = None;
-        if self.runs.is_empty() {
-            panels.push(vec![Span::raw("")]);
-            panels.push(vec![
-                Span::raw("  "),
-                theme.fg_span(ThemeColor::Text, "No live factory runs."),
-            ]);
-            panels.push(vec![
-                Span::raw("  "),
-                theme.fg_span(
-                    ThemeColor::Muted,
-                    "Start one from the conversation: await rlm.factory.run('<spec_id>')",
-                ),
-            ]);
-        }
-        // The run view renders ONE run (the focused run): the machines
-        // list is the multi-run surface; this page is the single-run
-        // detail the merge promises (the stacked feed retired).
-        if let Some(run) = self.focused_run() {
-            let panel_start = panels.len();
-            if let Some(line) = self.render_panel(theme, width, run, &mut panels) {
-                focus = Some((panel_start, line));
-            }
-        } else if let Some(row) = self.selected.as_ref().filter(|_| !self.runs.is_empty()) {
-            // The selected run is not in the cached batch yet: the refresh
-            // the open fired lists it.
-            panels.push(vec![Span::raw("")]);
-            panels.push(vec![
-                Span::raw("  "),
-                theme.fg_span(
-                    ThemeColor::Muted,
-                    format!("Loading run {}…", self.row_label(row)),
-                ),
-            ]);
-        }
+        let (panels, follow_start, max, panel_budget) = self.run_scroll_geometry(theme, width);
         // The chrome area: the error line from the last failed refresh
         // and the trailing key hint (the view's only key legend).
-        let mut chrome_rows = 2;
-        if self.error.is_some() {
-            chrome_rows += 2;
-        }
         // The dock's frame budget owns the final trim; the view never
         // renders more rows than the viewport asked for. A tall view
         // windows over the panel area: the leading window keeps the top
@@ -986,25 +1166,20 @@ impl FactoryView {
         // never hides behind the budget); the chrome stays pinned at the
         // end.
         let budget = self.viewport_rows.max(1);
-        let panel_budget = budget.saturating_sub(chrome_rows);
-        if panels.len() > panel_budget {
-            // The selected state slides into sight as its WHOLE box (the
-            // block diagram's four-row box, not just its top border).
-            let start = match focus {
-                Some((panel_start, line)) if line >= panel_budget => {
-                    let bottom = line + blocks::BOX_ROWS - 1;
-                    if bottom - panel_start < panel_budget {
-                        panel_start
-                    } else {
-                        bottom + 1 - panel_budget
-                    }
-                }
-                _ => 0,
-            };
-            panels.drain(..start);
-            panels.truncate(panel_budget);
-        }
-        let mut rows = panels;
+        self.run_scroll.set(
+            self.run_scroll
+                .get()
+                .transition(RunScrollEvent::Refresh { max }),
+        );
+        let start = match self.run_scroll.get() {
+            RunScroll::FollowSelection => follow_start,
+            RunScroll::Offset(offset) => offset,
+        };
+        let mut rows = panels
+            .into_iter()
+            .skip(start)
+            .take(panel_budget)
+            .collect::<Vec<_>>();
         while rows.len() < panel_budget {
             rows.push(vec![]);
         }
@@ -1047,22 +1222,32 @@ impl FactoryView {
             );
         }
         let (open, back) = drill_keys(kb);
+        let pages = format!(
+            "{}/{}",
+            key("tui.select.pageUp", "PgUp").replace("PageUp", "PgUp"),
+            key("tui.select.pageDown", "PgDn").replace("PageDown", "PgDn"),
+        );
+        let edges = format!(
+            "{}/{}",
+            key("tui.select.top", "Home"),
+            key("tui.select.bottom", "End"),
+        );
         let mut parts = vec![format!(
-            "{}/{} node",
+            "{}/{} · {pages}/{edges}",
             key("tui.select.up", "\u{2191}"),
             key("tui.select.down", "\u{2193}"),
         )];
+        parts.extend([
+            format!("{open} node view"),
+            "o open session".to_string(),
+            format!("{back} back"),
+        ]);
         if self
             .selected_layout()
             .is_some_and(|(_, _, nav)| nav.has_parallel())
         {
             parts.push("Tab/Shift+Tab branch".to_string());
         }
-        parts.extend([
-            format!("{open} node view"),
-            "o open session".to_string(),
-            format!("{back} back"),
-        ]);
         if self
             .selected
             .as_ref()
