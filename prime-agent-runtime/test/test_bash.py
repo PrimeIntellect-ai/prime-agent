@@ -2272,6 +2272,22 @@ class BashInventedKwargsTest(unittest.TestCase):
 class CompletionNoticeGateTest(unittest.IsolatedAsyncioTestCase):
     """The completion notice must not race an await of the same handle."""
 
+    def test_completion_payload_caps_command_and_keeps_only_optional_stopped(self):
+        result = bash_module.BashResult(
+            exit_code=3, output="prefix" + "x" * 400 + "tail", duration=0.1
+        )
+        command = "c" * 1001
+
+        payload = bash_module._build_bash_completed_payload(7, command, result, stopped=False)
+        self.assertEqual(list(payload), ["type", "pid", "command", "exitCode", "outputTail"])
+        self.assertEqual(payload["command"], "c" * 1000 + "\n... [command truncated]")
+        self.assertEqual(payload["outputTail"], result.output[-400:])
+
+        stopped_payload = bash_module._build_bash_completed_payload(
+            7, command, result, stopped=True
+        )
+        self.assertIs(stopped_payload["stopped"], True)
+
     async def test_completion_notice_waits_for_an_in_flight_await(self):
         bash_module._set_completion_notices_wired(True)
         self.addCleanup(bash_module._set_completion_notices_wired, False)

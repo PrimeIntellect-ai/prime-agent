@@ -3830,6 +3830,55 @@ class ProtocolFrameAtomicityTest(unittest.TestCase):
 
 
 class BashActivityFrameCapTest(unittest.TestCase):
+    def test_activity_row_cap_keeps_exact_json_boundary_and_running_floor(self):
+        from rlm.bash import _cap_activity_rows
+
+        rows = [
+            {"status": "finished", "payload": 'old"\\\né😀'},
+            {"status": "running", "payload": "keep"},
+            {"status": "finished", "payload": "newest"},
+        ]
+        running_row, newest_row = rows[1], rows[2]
+        frame = {"activities": rows}
+        cap = len(json.dumps(frame)) - len(json.dumps([rows[0]]))
+
+        _cap_activity_rows(frame, rows, cap=cap)
+
+        self.assertIs(frame["activities"], rows)
+        self.assertEqual(len(json.dumps(frame)), cap)
+        self.assertEqual(rows, [running_row, newest_row])
+        self.assertIs(rows[0], running_row)
+        self.assertIs(rows[1], newest_row)
+
+        floor_rows = [
+            {"status": "finished", "payload": "a" * 200},
+            {"status": "running", "payload": "b" * 200},
+            {"status": "finished", "payload": "c" * 200},
+        ]
+        running_floor = floor_rows[1]
+        floor_frame = {"activities": floor_rows, "metadata": "x" * 500}
+        _cap_activity_rows(floor_frame, floor_rows, cap=0)
+        self.assertEqual(len(floor_rows), 1)
+        self.assertIs(floor_rows[0], running_floor)
+        self.assertEqual(floor_rows[0]["status"], "running")
+
+    def test_tail_cap_uses_json_cost_and_keeps_the_newest_unicode_suffix(self):
+        from rlm.bash import _cap_tail_text
+
+        tail = 'old"\\\né😀'
+        frame = {"event": "done", "tail": tail}
+        original_frame = dict(frame)
+        overhead = len(json.dumps(frame)) - len(json.dumps(tail))
+        expected = "é😀"
+        cap = overhead + len(json.dumps(expected))
+
+        self.assertEqual(_cap_tail_text(frame, tail, cap=cap), expected)
+        self.assertEqual(frame, original_frame)
+        self.assertGreater(
+            len(json.dumps(tail[-len(expected) - 1 :])), cap - overhead
+        )
+        self.assertEqual(_cap_tail_text(frame, tail, cap=overhead + 1), "")
+
     def test_cap_bash_activity_frame_bounded_dumps_and_exact_priority(self):
         if SRC not in sys.path:
             sys.path.insert(0, SRC)
