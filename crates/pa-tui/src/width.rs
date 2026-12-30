@@ -827,6 +827,9 @@ mod tests {
         );
         assert_eq!(pad_scalar_cell("界x", 2), "界");
         assert_eq!(pad_scalar_cell("x", 2), "x ");
+        let family = "👨‍👩‍👧‍👦";
+        assert_eq!(pad_scalar_cell(family, 2), "👨‍");
+        assert_eq!(pad_cell(family, 2), family);
         assert_eq!(pad_start("wide", 2), "wide");
         assert_eq!(pad_end("x", 3), "x  ");
     }

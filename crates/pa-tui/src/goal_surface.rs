@@ -2,7 +2,6 @@
 //! label. Pure state and formatting; the session view owns the
 //! transcript rows.
 
-use crate::width::truncate_plain_with_styled_rules;
 use pa_types::goal::{empty_goal_state, GoalState, GoalStatus};
 
 /// The announcement dedupe snapshot.
@@ -127,12 +126,10 @@ fn goal_detail_suffix(value: &str, prefix_width: usize, columns: usize) -> Strin
     if available_width < 8 {
         return String::new();
     }
-    format!(": {}", truncate_plain(&detail, available_width))
-}
-
-/// `truncateToWidth` over unstyled text with the default `...` ellipsis.
-fn truncate_plain(text: &str, width: usize) -> String {
-    truncate_plain_with_styled_rules(text, width, "...")
+    format!(
+        ": {}",
+        crate::width::truncate_plain_with_styled_rules(&detail, available_width, "...")
+    )
 }
 
 /// The tray label while the goal is running; terminal states

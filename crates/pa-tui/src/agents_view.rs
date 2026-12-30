@@ -1585,7 +1585,11 @@ async fn run_agents_view_surface(
     }
     // A selection hands the pane to the chat it opened (TS `result.type !== "exit"`);
     // exiting releases the alternate screen.
-    let frames = renderer.finish_agents(mode.opened.is_some());
+    let frames = renderer.finish_agents(if mode.opened.is_some() {
+        crate::surface::TeardownMode::Handoff
+    } else {
+        crate::surface::TeardownMode::Exit
+    });
     // TS `AgentsViewRosterStore.dispose` fires the roster unsubscribe
     // fire-and-forget ("nobody needs the ack"; the supervisor also drops
     // the subscription with the socket), so no handoff ever waits on it.

@@ -36,7 +36,7 @@ pub use onboarding::{ModelReadiness, OnboardingSink, OnboardingTask};
 pub(crate) use render::write_flush_rows;
 use render::{
     apply_startup_chrome, check_tmux_keyboard_setup, finish_renderer, render_headless,
-    render_headless_pane, setup as setup_renderer, spawn_session_reader, Renderer, TerminalHandoff,
+    render_headless_pane, setup as setup_renderer, Renderer, TerminalHandoff,
 };
 
 pub(crate) mod reconnect;

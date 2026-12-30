@@ -122,11 +122,6 @@ impl crate::suspend::SuspendTerminal for TerminalHandoff<'_> {
     }
 }
 
-/// Start the session surface's terminal input reader for an external-editor restart.
-pub(super) fn spawn_session_reader(ui_tx: mpsc::UnboundedSender<UiInput>, exit_guard: ExitGuard) {
-    crate::surface::spawn_reader::<UiInput>(ui_tx, exit_guard);
-}
-
 pub(super) fn setup(
     ui: UiMode,
     ui_tx: mpsc::UnboundedSender<UiInput>,
@@ -257,9 +252,9 @@ fn flush_to_main_screen(view: &mut AgentView) -> Result<()> {
 pub(super) fn finish_renderer(
     renderer: Renderer,
     view: &mut AgentView,
-    preserve_alt_screen: bool,
+    mode: crate::surface::TeardownMode,
 ) -> Vec<String> {
-    renderer.finish_session(preserve_alt_screen, || flush_to_main_screen(view))
+    renderer.finish_session(mode, || flush_to_main_screen(view))
 }
 
 pub(super) fn render_headless_pane(renderer: &mut Renderer, view: &mut AgentView) {

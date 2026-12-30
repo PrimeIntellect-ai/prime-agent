@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// One view's statically dispatched input constructors for the common reader.
+/// Maps common reader events to a view's typed inputs. Returning `None` from `key` or `chunk_end`
+/// ignores that event and keeps the reader alive. `ExitGuard::observe_key` runs before `key`.
 pub(crate) trait InputMap: Sized + Send + 'static {
     fn key(event: KeyEvent) -> Option<Self>;
     fn paste(text: String) -> Self;
@@ -40,6 +41,12 @@ pub(crate) struct SessionTerminalContext<I> {
 /// Agents-only cursor preference.
 pub(crate) struct AgentsTerminalContext {
     pub(crate) show_hardware_cursor: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TeardownMode {
+    Handoff,
+    Exit,
 }
 
 impl<C> Surface<C> {
@@ -95,62 +102,43 @@ impl<C> Surface<C> {
             Self::Terminal { .. } => None,
         }
     }
+}
 
+impl<I> Surface<SessionTerminalContext<I>> {
     /// Session finish recipe: release the probe, stop/drain input, release modes, then hand off or
     /// flush. The callback remains owned by the session view.
     pub(crate) fn finish_session(
         self,
-        preserve_alt_screen: bool,
+        mode: TeardownMode,
         flush_to_main_screen: impl FnOnce() -> Result<()>,
     ) -> Vec<String> {
-        if !preserve_alt_screen && self.is_terminal() {
+        if matches!(mode, TeardownMode::Exit) && self.is_terminal() {
             crate::enhanced_keys::release_for_exit();
         }
         crate::input::request_reader_stop();
-        if preserve_alt_screen {
-            crate::enhanced_keys::drain_for_handoff(&mut std::io::stdout());
-        } else {
-            crate::enhanced_keys::drain(&mut std::io::stdout());
+        match mode {
+            TeardownMode::Handoff => {
+                crate::enhanced_keys::drain_for_handoff(&mut std::io::stdout());
+            }
+            TeardownMode::Exit => crate::enhanced_keys::drain(&mut std::io::stdout()),
         }
         let _ = crate::mouse_tracking::disable(&mut std::io::stdout());
         let _ = crate::enhanced_keys::disable(&mut std::io::stdout());
-        match self {
-            Self::Terminal { term, .. } if preserve_alt_screen => {
+        match (self, mode) {
+            (Self::Terminal { term, .. }, TeardownMode::Handoff) => {
                 drop(term);
                 let _ = crossterm::execute!(std::io::stdout(), crossterm::cursor::Hide);
                 Vec::new()
             }
-            Self::Terminal { .. } => {
+            (Self::Terminal { .. }, TeardownMode::Exit) => {
                 let _ = flush_to_main_screen();
                 crate::exit_restore::terminal_release_tail(&mut std::io::stdout());
                 Vec::new()
             }
-            Self::Headless { frames, .. } => frames,
+            (Self::Headless { frames, .. }, TeardownMode::Handoff | TeardownMode::Exit) => frames,
         }
     }
 
-    /// Agents finish recipe: terminal drop precedes reader stop; headless finish has no cleanup.
-    pub(crate) fn finish_agents(self, preserve_alt_screen: bool) -> Vec<String> {
-        match self {
-            Self::Terminal { term, .. } => {
-                drop(term);
-                crate::input::request_reader_stop();
-                if preserve_alt_screen {
-                    let mut out = std::io::stdout();
-                    let _ = crate::enhanced_keys::disable(&mut out);
-                    let _ = crate::mouse_tracking::disable(&mut out);
-                    let _ = crossterm::execute!(std::io::stdout(), crossterm::cursor::Hide);
-                } else {
-                    crate::exit_restore::restore_terminal();
-                }
-                Vec::new()
-            }
-            Self::Headless { frames, .. } => frames,
-        }
-    }
-}
-
-impl<I> Surface<SessionTerminalContext<I>> {
     pub(crate) fn suspend_session(
         &mut self,
         flush_to_main_screen: impl FnOnce() -> Result<()>,
@@ -181,6 +169,29 @@ impl<I> Surface<SessionTerminalContext<I>> {
                 Ok(())
             }
             Self::Headless { .. } => Ok(()),
+        }
+    }
+}
+
+impl Surface<AgentsTerminalContext> {
+    /// Agents finish recipe: terminal drop precedes reader stop; headless finish has no cleanup.
+    pub(crate) fn finish_agents(self, mode: TeardownMode) -> Vec<String> {
+        match (self, mode) {
+            (Self::Terminal { term, .. }, mode) => {
+                drop(term);
+                crate::input::request_reader_stop();
+                match mode {
+                    TeardownMode::Handoff => {
+                        let mut out = std::io::stdout();
+                        let _ = crate::enhanced_keys::disable(&mut out);
+                        let _ = crate::mouse_tracking::disable(&mut out);
+                        let _ = crossterm::execute!(std::io::stdout(), crossterm::cursor::Hide);
+                    }
+                    TeardownMode::Exit => crate::exit_restore::restore_terminal(),
+                }
+                Vec::new()
+            }
+            (Self::Headless { frames, .. }, TeardownMode::Handoff | TeardownMode::Exit) => frames,
         }
     }
 }

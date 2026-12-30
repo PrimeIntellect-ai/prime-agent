@@ -3,13 +3,13 @@
 
 use super::{
     apply_startup_chrome, check_tmux_keyboard_setup, finish_renderer, mpsc, render_headless,
-    run_onboarding_phase, setup_renderer, spawn_session_reader, AgentView, Connection,
-    ConnectionEffect, ConnectionEvent, DaemonClient, Duration, ExitGuard, HeadlessSettle, Instant,
-    InteractiveOptions, InteractiveOutcome, PaneDrive, ReconnectConnect, Renderer, Result,
-    SelectionOrigin, SessionPanel, SessionSelection, SessionUi, TerminalHandoff, UiInput, UiMode,
-    VecDeque, ACTIVITY_POLL_INTERVAL, SESSION_RECONNECT_ATTEMPT_TIMEOUT_S,
-    TELEMETRY_EXIT_TIMEOUT_MS,
+    run_onboarding_phase, setup_renderer, AgentView, Connection, ConnectionEffect, ConnectionEvent,
+    DaemonClient, Duration, ExitGuard, HeadlessSettle, Instant, InteractiveOptions,
+    InteractiveOutcome, PaneDrive, ReconnectConnect, Renderer, Result, SelectionOrigin,
+    SessionPanel, SessionSelection, SessionUi, TerminalHandoff, UiInput, UiMode, VecDeque,
+    ACTIVITY_POLL_INTERVAL, SESSION_RECONNECT_ATTEMPT_TIMEOUT_S, TELEMETRY_EXIT_TIMEOUT_MS,
 };
+use crate::surface::TeardownMode;
 use crate::suspend::SuspendTerminal;
 use anyhow::Context;
 
@@ -547,7 +547,7 @@ async fn run_interactive_surface(
                                     if renderer.is_terminal() {
                                         crate::program_resume::Target::Clear.report();
                                     }
-                                    finish_renderer(renderer, &mut view, false);
+                                    finish_renderer(renderer, &mut view, TeardownMode::Exit);
                                     return Ok(InteractiveOutcome {
                                         frames: Vec::new(),
                                         ..Default::default()
@@ -678,7 +678,7 @@ async fn run_interactive_surface(
                 if unknown_session_refusal(selector) {
                     // The handoff keeps the process alive: disarm the double-Ctrl+C watchdog.
                     exit_guard.cancel();
-                    let frames = finish_renderer(renderer, &mut view, true);
+                    let frames = finish_renderer(renderer, &mut view, TeardownMode::Handoff);
                     return Ok(InteractiveOutcome {
                         return_to_agents_view: true,
                         agents_view_notice: Some(format!(
@@ -695,7 +695,7 @@ async fn run_interactive_surface(
             // directive 2026-09-24).
             if crate::daemon_client::is_daemon_timeout(&error) {
                 exit_guard.cancel();
-                let frames = finish_renderer(renderer, &mut view, true);
+                let frames = finish_renderer(renderer, &mut view, TeardownMode::Handoff);
                 return Ok(InteractiveOutcome {
                     return_to_agents_view: true,
                     agents_view_notice: Some(format!("{error:#} — pick a session to continue.")),
@@ -706,7 +706,7 @@ async fn run_interactive_surface(
             // Any other daemon refusal gets the same session-picker fallback.
             if crate::daemon_client::is_daemon_rejection(&error) {
                 exit_guard.cancel();
-                let frames = finish_renderer(renderer, &mut view, true);
+                let frames = finish_renderer(renderer, &mut view, TeardownMode::Handoff);
                 return Ok(InteractiveOutcome {
                     return_to_agents_view: true,
                     agents_view_notice: Some(format!("{error:#}")),
@@ -718,7 +718,7 @@ async fn run_interactive_surface(
             // on the view the user came from.
             if crate::update_restart_wait::is_update_restart_deadline_error(&error) {
                 exit_guard.cancel();
-                let frames = finish_renderer(renderer, &mut view, true);
+                let frames = finish_renderer(renderer, &mut view, TeardownMode::Handoff);
                 return Ok(InteractiveOutcome {
                     return_to_agents_view: true,
                     agents_view_notice: Some(format!("{error:#}")),
@@ -730,7 +730,7 @@ async fn run_interactive_surface(
             if renderer.is_terminal() {
                 exit_guard.arm_for_exit();
             }
-            finish_renderer(renderer, &mut view, false);
+            finish_renderer(renderer, &mut view, TeardownMode::Exit);
             return Err(error);
         }
     };
@@ -838,7 +838,7 @@ async fn run_interactive_surface(
                 crate::program_resume::Target::Clear.report();
             }
             // The user quit at the onboarding screen: still hand the terminal back.
-            finish_renderer(renderer, &mut view, false);
+            finish_renderer(renderer, &mut view, TeardownMode::Exit);
             return Ok(InteractiveOutcome {
                 active_session_id: session.active_session_id.clone(),
                 session_id: session.session_id.clone(),
@@ -1229,7 +1229,7 @@ async fn run_interactive_surface(
                                 if let Err(error) = resumed {
                                     session.error_row(&format!("{error:#}"), &mut view);
                                 }
-                                spawn_session_reader(ui_tx, exit_guard);
+                                crate::surface::spawn_reader::<UiInput>(ui_tx, exit_guard);
                                 session.apply_external_editor_outcome(outcome, &mut view);
                             }
                         }
@@ -2046,7 +2046,15 @@ async fn run_interactive_surface(
         session_id: session.session_id.clone(),
         resume_hint,
         last_assistant_text: session.last_assistant_text.clone(),
-        frames: finish_renderer(renderer, &mut view, preserve_alt_screen),
+        frames: finish_renderer(
+            renderer,
+            &mut view,
+            if preserve_alt_screen {
+                TeardownMode::Handoff
+            } else {
+                TeardownMode::Exit
+            },
+        ),
         // The headless OSC 52 capture (terminal runs wrote the sequences to stdout as they
         // happened).
         clipboard_emissions: session.take_osc_emissions(),
