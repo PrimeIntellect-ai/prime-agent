@@ -1226,3 +1226,134 @@ fn assistant_metadata_rows_clip_to_ultra_narrow_width() {
         }
     }
 }
+
+#[test]
+fn refresh_image_fingerprints_marks_entries_without_images_known_clean() {
+    use crate::chat::{AssistantMessage, MessageBlock};
+    let message = AssistantMessage {
+        blocks: vec![MessageBlock::Text("hello, no images here".into())],
+        ..Default::default()
+    };
+    let mut view = view();
+    view.push_entry(ChatEntry::Assistant(Box::new(message)));
+    assert!(view.entry_has_image_syntax[0], "initial state is 'unknown'");
+    view.layout_pass(80);
+    assert!(
+        !view.entry_has_image_syntax[0],
+        "a fingerprint of 0 marks the entry known-clean so later redraws skip it"
+    );
+}
+
+#[test]
+fn refresh_image_fingerprints_is_a_no_op_when_show_images_is_off() {
+    // When show_images is off, `refresh_image_fingerprints` must not
+    // stat any referenced file: the metadata-row path does not consult
+    // the fingerprint, so re-stat'ing every redraw is pure wasted work.
+    // The oracle counts stat calls through a file that cannot be read
+    // without one.
+    use crate::chat::{AssistantMessage, MessageBlock};
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("plot.png");
+    std::fs::write(&path, b"not a real png").unwrap();
+    let message = AssistantMessage {
+        blocks: vec![MessageBlock::Text(format!("![plot]({})", path.display()))],
+        ..Default::default()
+    };
+    let mut view = view();
+    view.show_images = false;
+    view.chrome.cwd = dir.path().to_string_lossy().into_owned();
+    view.push_entry(ChatEntry::Assistant(Box::new(message)));
+    // Zero the fingerprint, then confirm the refresh leaves it at 0 — the pass short-circuits.
+    view.entry_image_fingerprints[0] = 0;
+    view.layout_pass(80);
+    assert_eq!(
+        view.entry_image_fingerprints[0], 0,
+        "the refresh is a no-op when show_images is off"
+    );
+}
+
+#[test]
+fn a_changed_image_folds_into_a_paused_sparse_window() {
+    use crate::chat::{AssistantMessage, MessageBlock};
+    use std::io::Write;
+    let write_png = |path: &std::path::Path, width: u32, height: u32| {
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        bytes.extend_from_slice(&[0, 0, 0, 13]);
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let mut file = std::fs::File::create(path).expect("png");
+        file.write_all(&bytes).expect("write png");
+    };
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("plot.png");
+    write_png(&path, 10, 10);
+    let make_entry = || {
+        ChatEntry::Assistant(Box::new(AssistantMessage {
+            blocks: vec![MessageBlock::Text(format!("![plot]({})", path.display()))],
+            ..Default::default()
+        }))
+    };
+    let mut view = view();
+    view.chrome.cwd = dir.path().to_string_lossy().into_owned();
+    // Enable pixel-mode rendering so the entry's row count DEPENDS on
+    // the image's pixel dimensions (the metadata fallback is a fixed
+    // single line and would hide the file-change delta).
+    view.set_image_surface(crate::terminal_image::ImageProtocol::Kitty, (10, 20));
+    // `image_max_rows()` reads `self.window_rows`; set it large enough
+    // that an 800x400 PNG at cell (10, 20) fits comfortably without
+    // clipping to the cap.
+    view.window_rows = 30;
+    view.push_entry(make_entry());
+    for i in 0..6 {
+        view.push_entry(ChatEntry::Status {
+            text: format!("tail {i}"),
+            kind: StatusKind::Info,
+        });
+    }
+    // Drive the whole test through `visible_transcript_window` (same
+    // path handoff_tests uses). `self.window_rows` stays at 30, so
+    // `image_max_rows()` is stable and `prepare_layout`'s
+    // `options_changed` check never wipes `entry_heights` between the
+    // probes below.
+    let _ = view.layout_pass(80);
+    let _ = view.visible_transcript_window(80, 10);
+    view.scroll_by(-3);
+    let _ = view.visible_transcript_window(80, 10);
+    assert!(view.sparse_window.is_some());
+    let image_index = 0usize;
+    let detail_idx = 0usize;
+    let height_before = view.entry_heights[image_index][detail_idx]
+        .map(|(_, h)| h)
+        .expect("layout_pass cached the image entry's height");
+
+    // Change the on-disk image so the next layout re-renders a
+    // taller placement row block.
+    write_png(&path, 800, 400);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|f| {
+            f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        })
+        .expect("set_modified");
+
+    let last_max_before = view.last_max_scroll;
+    let _ = view.visible_transcript_window(80, 10);
+    let height_after = view.count_entry_rows(image_index, view.layout_width);
+    assert!(
+        height_after != height_before,
+        "sanity: the new image dimensions change the entry's row count \
+         ({height_before} -> {height_after})"
+    );
+    let expected_delta = height_after as isize - height_before as isize;
+    let actual_delta = view.last_max_scroll as isize - last_max_before as isize;
+    assert_eq!(
+        actual_delta, expected_delta,
+        "the image-driven height change folded into the paused window's scroll room"
+    );
+}

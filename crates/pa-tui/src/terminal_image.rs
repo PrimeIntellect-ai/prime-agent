@@ -636,6 +636,7 @@ fn read_image_base64_cached(placement: &ScreenImagePlacement) -> Option<std::rc:
     use base64::Engine;
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::io::Read as _;
     use std::rc::Rc;
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_ENTRIES: usize = 8;
@@ -652,11 +653,23 @@ fn read_image_base64_cached(placement: &ScreenImagePlacement) -> Option<std::rc:
     }) {
         return Some(hit);
     }
-    let meta = std::fs::metadata(&placement.path).ok()?;
+    // Open once and read through the opened handle so a file growing
+    // or being replaced between stat and read can never allocate more
+    // than `MAX_BYTES` + 1 here: `file.take(MAX_BYTES + 1)` caps the
+    // read, and the oversize guard rejects anything that hits the cap.
+    let mut file = std::fs::File::open(&placement.path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return None;
     }
-    let bytes = std::fs::read(&placement.path).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.by_ref()
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
     let encoded: Rc<str> = Rc::from(base64::engine::general_purpose::STANDARD.encode(&bytes));
     B64_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -963,5 +976,56 @@ mod tests {
         let line = vec![crate::Span::raw(marker)];
         let (_, decoded) = line_placement_at(&line).expect("decoded placement");
         assert_eq!(decoded.path, path);
+    }
+
+    #[test]
+    fn read_image_base64_cached_rejects_files_larger_than_the_cap() {
+        use std::io::Write as _;
+        // A file one byte over the 16 MiB cap must be rejected, with no
+        // allocation above the cap: the bounded-read guard (take + len
+        // check) is the only thing standing between a swollen file and
+        // the base64 encoder's full-size buffer.
+        const MAX_BYTES: u64 = 16 * 1024 * 1024;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("huge.png");
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len(MAX_BYTES + 1).expect("set_len");
+        drop(file);
+        let placement = ScreenImagePlacement {
+            path,
+            identity: ImageIdentity {
+                len: MAX_BYTES + 1,
+                mtime_secs: 0,
+                mtime_nanos: 0,
+            },
+            mime_type: "image/png",
+            cols: 10,
+            rows: 5,
+            screen_y: 0,
+            screen_x: 0,
+        };
+        assert!(read_image_base64_cached(&placement).is_none());
+
+        // A file at exactly the cap is still read and encoded.
+        let bounded = dir.path().join("exact.png");
+        let mut f = std::fs::File::create(&bounded).expect("create bounded");
+        f.write_all(&vec![0u8; MAX_BYTES as usize])
+            .expect("write bounded");
+        drop(f);
+        let placement = ScreenImagePlacement {
+            path: bounded,
+            identity: ImageIdentity {
+                len: MAX_BYTES,
+                mtime_secs: 0,
+                mtime_nanos: 0,
+            },
+            mime_type: "image/png",
+            cols: 10,
+            rows: 5,
+            screen_y: 0,
+            screen_x: 0,
+        };
+        let encoded = read_image_base64_cached(&placement).expect("accepts at-cap file");
+        assert!(!encoded.is_empty());
     }
 }

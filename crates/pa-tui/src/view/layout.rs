@@ -385,30 +385,100 @@ impl AgentView {
         self.entry_heights
             .resize(self.chat.len(), [None, None, None]);
         self.entry_image_fingerprints.resize(self.chat.len(), 0);
-        self.refresh_image_fingerprints();
+        self.entry_has_image_syntax.resize(self.chat.len(), true);
+        // Seed the handoff BEFORE refreshing fingerprints so a newly
+        // packed entry whose on-disk image changed while the agents
+        // view was open gets invalidated by this frame's refresh —
+        // otherwise the refresh would record the new fingerprint, the
+        // handoff would restore stale rows after it, and every later
+        // frame would see matching fingerprints and never re-render.
         self.seed_pending_handoff();
+        self.refresh_image_fingerprints();
     }
 
     /// Recompute per-entry image fingerprints and invalidate any entry
     /// whose referenced on-disk images changed since the last layout.
-    /// Entries whose text has no `![` keep fingerprint `0` and pay only
-    /// one `str::contains` check; entries that reference local images
-    /// pay one `fs::metadata` call per image.
+    ///
+    /// Two guards bound the per-redraw cost on large transcripts:
+    ///
+    /// * `show_images == false` skips the scan outright: the metadata-
+    ///   row renderer does not consult the fingerprint, so there is
+    ///   nothing to invalidate.
+    /// * `entry_has_image_syntax[index] == false` marks entries a
+    ///   previous pass proved to carry no local image reference; those
+    ///   skip the `str::contains("![")` + stat work entirely. Without
+    ///   this cache a transcript of long text entries would redo the
+    ///   substring search on every redraw (observed ~2.5 ms for 5000
+    ///   long entries).
+    ///
+    /// A fingerprint change while the viewport is paused
+    /// (`sparse_window.is_some()`) also folds the height delta into
+    /// the sparse window's tail bookkeeping so the paused scroll
+    /// position tracks the new content height. The other mutation
+    /// sites route through `prepare_entry_mutation` /
+    /// `mark_entry_stale`; a disk-side image update has no mutation
+    /// call, so the fold lives here.
     fn refresh_image_fingerprints(&mut self) {
+        if !self.show_images {
+            return;
+        }
         let base = url::Url::from_directory_path(&self.chrome.cwd).ok();
+        let paused = self.sparse_window.is_some() && self.layout_width > 0;
+        let detail_idx = match self.detail {
+            crate::chat::Detail::Overview => 0,
+            crate::chat::Detail::Details => 1,
+            crate::chat::Detail::All => 2,
+        };
         for index in 0..self.chat.len() {
+            if !self.entry_has_image_syntax[index] {
+                continue;
+            }
             let Some(entry) = self.chat.get(index) else {
                 continue;
             };
             let fresh = entry_image_fingerprint(entry, base.as_ref());
-            if self.entry_image_fingerprints[index] != fresh {
-                self.entry_image_fingerprints[index] = fresh;
-                if let Some(slot) = self.entry_layout.get_mut(index) {
-                    *slot = [None, None, None];
-                }
-                if let Some(slot) = self.entry_heights.get_mut(index) {
-                    *slot = [None, None, None];
-                }
+            if fresh == 0 {
+                // Entries without a resolvable local image stay at
+                // fingerprint 0: mark them known-clean so later
+                // redraws skip the substring + stat work entirely.
+                self.entry_has_image_syntax[index] = false;
+                continue;
+            }
+            if self.entry_image_fingerprints[index] == fresh {
+                continue;
+            }
+            // The cached height reflects the PREVIOUS layout — captured
+            // before the on-disk image changed — so it is the right
+            // base for the sparse-window fold. `count_entry_rows` would
+            // see the freshly-stat'd image in both branches and
+            // measure the same height, producing delta = 0.
+            //
+            // `entry_heights` is only populated by `layout_pass` (the
+            // non-sparse code path); the sparse-window path caches
+            // packed rows in `entry_layout` instead. The fallback
+            // reads the packed row count there.
+            let before = if paused {
+                self.entry_heights
+                    .get(index)
+                    .and_then(|slot| slot[detail_idx].map(|(_, h)| h))
+                    .or_else(|| {
+                        self.entry_layout
+                            .get(index)
+                            .and_then(|slot| slot[detail_idx].as_ref().map(|l| l.rows.len()))
+                    })
+            } else {
+                None
+            };
+            self.entry_image_fingerprints[index] = fresh;
+            if let Some(slot) = self.entry_layout.get_mut(index) {
+                *slot = [None, None, None];
+            }
+            if let Some(slot) = self.entry_heights.get_mut(index) {
+                *slot = [None, None, None];
+            }
+            if let Some(before) = before {
+                let after = self.count_entry_rows(index, self.layout_width);
+                self.sparse_tail_delta(after as isize - before as isize, index);
             }
         }
     }

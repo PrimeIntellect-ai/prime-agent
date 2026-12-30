@@ -171,15 +171,10 @@ fn assemble_breakdown(
             // A prompt dump reflects what a daemon-born session would
             // see: the forwarded `PA_CLIENT_IMAGE_PROTOCOL` when set,
             // otherwise the dump host's own detection.
-            terminal_supports_images: matches!(
+            terminal_supports_images: terminal_supports_images_from_forwarded(
                 std::env::var(pa_types::daemon::herdr_env::PA_CLIENT_IMAGE_PROTOCOL_KEY)
                     .ok()
                     .as_deref(),
-                Some("kitty" | "iterm2")
-            ) || matches!(
-                pa_types::terminal_image::detect_image_protocol(),
-                pa_types::terminal_image::ImageProtocol::Kitty
-                    | pa_types::terminal_image::ImageProtocol::ITerm2
             ),
         },
     );
@@ -241,6 +236,23 @@ fn print_json(breakdown: &pa_core::prompts::SystemPromptBreakdown) {
             "prompt": breakdown.assembled,
         })
     );
+}
+
+/// Resolve the dumped session's `terminal_supports_images` flag from a
+/// forwarded `PA_CLIENT_IMAGE_PROTOCOL` value. An explicit forwarded
+/// value — including `"none"` — is authoritative, so the dump mirrors
+/// what the matching daemon-born session would see; only an absent
+/// variable falls back to detecting the host's own protocol.
+fn terminal_supports_images_from_forwarded(forwarded: Option<&str>) -> bool {
+    match forwarded {
+        Some("kitty" | "iterm2") => true,
+        Some(_) => false,
+        None => matches!(
+            pa_types::terminal_image::detect_image_protocol(),
+            pa_types::terminal_image::ImageProtocol::Kitty
+                | pa_types::terminal_image::ImageProtocol::ITerm2
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -374,5 +386,19 @@ mod tests {
         let resolved = session_model(None, &settings, agent_dir.path()).unwrap();
         assert_eq!(resolved.provider, "prime-inference");
         assert_eq!(resolved.id, "google/gemini-4-neon");
+    }
+
+    #[test]
+    fn forwarded_none_overrides_host_detection() {
+        // An explicit forwarded `"none"` must suppress inline images
+        // even on a Kitty/iTerm2 host: the matching daemon-born session
+        // would omit the hint, and the dump must agree.
+        assert!(!terminal_supports_images_from_forwarded(Some("none")));
+        assert!(!terminal_supports_images_from_forwarded(Some("")));
+        assert!(!terminal_supports_images_from_forwarded(Some("unknown")));
+        // Kitty / iTerm2 forwarded explicitly pass through regardless
+        // of the host.
+        assert!(terminal_supports_images_from_forwarded(Some("kitty")));
+        assert!(terminal_supports_images_from_forwarded(Some("iterm2")));
     }
 }

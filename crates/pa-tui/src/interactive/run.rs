@@ -1303,6 +1303,14 @@ async fn run_interactive_surface(
                                 view.image_protocol,
                                 crate::terminal_image::terminal_cell_px(),
                             );
+                            // Delete any Kitty graphics the terminal is still showing BEFORE
+                            // dropping the painted-placements cache: `paint_image_placements`
+                            // only emits `kitty_delete_all` when the previous list is non-empty,
+                            // so a stat-equal placements vector (including an empty one after a
+                            // resize that leaves no images visible) would otherwise skip the
+                            // delete and leave stale graphics on the new geometry.
+                            let _ =
+                                crate::terminal_image::clear_image_placements(view.image_protocol);
                             // The resize redraw rewrites every cell in the new
                             // geometry; drop the cached list so the next paint
                             // re-emits every placement instead of diffing

@@ -78,25 +78,21 @@ thread_local! {
 /// falls through to the inline renderer and both parts render.
 pub(crate) fn parse_image_line(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("![")?;
-    let close_alt = rest.find(']')?;
-    let (alt, after) = rest.split_at(close_alt);
+    let (alt, after_bracket) = split_alt(rest)?;
     if alt.contains("![") {
         return None;
     }
-    let inside = after.strip_prefix("](")?;
+    let inside = after_bracket.strip_prefix("](")?.trim_start();
     let (destination, after_dest) = image_destination(inside)?;
-    let after_title = consume_optional_title(after_dest)?;
-    let (close_offset, ch) = after_title.char_indices().next()?;
+    let after_title = consume_optional_title(after_dest)?.trim_start();
+    let ch = after_title.chars().next()?;
     if ch != ')' {
         return None;
     }
     // Reject any trailing content after the closing paren so the inline
     // renderer handles it as "image + link + ...": the image-only path
     // would hide the trailing part.
-    if !after_title[close_offset + ch.len_utf8()..]
-        .trim_start()
-        .is_empty()
-    {
+    if !after_title[ch.len_utf8()..].trim_start().is_empty() {
         return None;
     }
     let target = destination.trim();
@@ -106,27 +102,115 @@ pub(crate) fn parse_image_line(line: &str) -> Option<(String, String)> {
     Some((alt.to_string(), target.to_string()))
 }
 
-/// Parse an image destination: either `<path with spaces>` or an
-/// unbracketed path whose parens are balanced. Returns the destination
-/// and the remainder after it (starting at the title or the `)`).
-fn image_destination(src: &str) -> Option<(&str, &str)> {
-    if let Some(after_angle) = src.strip_prefix('<') {
-        let end = after_angle.find('>')?;
-        return Some((&after_angle[..end], &after_angle[end + 1..]));
-    }
-    let mut depth = 0usize;
-    for (index, ch) in src.char_indices() {
+/// Split the alt text at the matching unescaped `]`, allowing balanced
+/// `[...]` pairs and backslash-escaped brackets inside — the same shape
+/// `CommonMark`'s image syntax accepts (`![a [b] c]` and `![a \] b]`).
+/// Returns `(alt, &"]..."` ) when the closer is found, `None` otherwise.
+fn split_alt(src: &str) -> Option<(&str, &str)> {
+    let mut iter = src.char_indices();
+    let mut depth: usize = 0;
+    while let Some((index, ch)) = iter.next() {
         match ch {
-            '(' => depth += 1,
-            ')' if depth == 0 => return Some((&src[..index], &src[index..])),
-            ')' => depth -= 1,
-            _ if ch.is_whitespace() && depth == 0 => {
-                return Some((&src[..index], &src[index..]));
+            '\\' => {
+                // Skip the next char: the backslash escapes it regardless
+                // of what it is.
+                iter.next();
             }
+            '[' => depth += 1,
+            ']' if depth == 0 => return Some((&src[..index], &src[index..])),
+            ']' => depth -= 1,
             _ => {}
         }
     }
     None
+}
+
+/// Parse an image destination: either `<path with spaces>` or an
+/// unbracketed path whose parens are balanced. Returns the decoded
+/// destination (`CommonMark` backslash escapes removed in the unbracketed
+/// form so `plot\(1\).png` resolves to `plot(1).png`) and the remainder
+/// after it (starting at the title or the `)`).
+fn image_destination(src: &str) -> Option<(String, &str)> {
+    if let Some(after_angle) = src.strip_prefix('<') {
+        let end = after_angle.find('>')?;
+        return Some((after_angle[..end].to_string(), &after_angle[end + 1..]));
+    }
+    let mut out = String::new();
+    let mut depth: usize = 0;
+    let mut iter = src.char_indices().peekable();
+    while let Some((index, ch)) = iter.next() {
+        match ch {
+            '\\' => {
+                // CommonMark: a backslash escape consumes an ASCII
+                // punctuation char that follows, emitting only the
+                // escaped char — so `\(` and `\)` are literal parens
+                // (not nesting delimiters) and leave no backslash in
+                // the destination.
+                if let Some(&(_, next)) = iter.peek() {
+                    if is_ascii_punct(next) {
+                        out.push(next);
+                        iter.next();
+                        continue;
+                    }
+                }
+                out.push('\\');
+            }
+            '(' => {
+                depth += 1;
+                out.push('(');
+            }
+            ')' if depth == 0 => return Some((out, &src[index..])),
+            ')' => {
+                depth -= 1;
+                out.push(')');
+            }
+            _ if ch.is_whitespace() && depth == 0 => {
+                return Some((out, &src[index..]));
+            }
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+/// `CommonMark` ASCII punctuation: the set `\` escapes in links and
+/// destinations (`!` through `/`, `:` through `@`, `[` through `` ` ``,
+/// `{` through `~`).
+fn is_ascii_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '!' | '"'
+            | '#'
+            | '$'
+            | '%'
+            | '&'
+            | '\''
+            | '('
+            | ')'
+            | '*'
+            | '+'
+            | ','
+            | '-'
+            | '.'
+            | '/'
+            | ':'
+            | ';'
+            | '<'
+            | '='
+            | '>'
+            | '?'
+            | '@'
+            | '['
+            | '\\'
+            | ']'
+            | '^'
+            | '_'
+            | '`'
+            | '{'
+            | '|'
+            | '}'
+            | '~'
+    )
 }
 
 /// Consume an optional Markdown image title (`"..."`, `'...'`, or
@@ -313,10 +397,10 @@ pub(crate) fn pixel_mode_active(style: &MarkdownStyle, mime_type: &str) -> bool 
 
 /// Compute the pixel placement geometry for `info`, respecting the
 /// style's cached cell size and the paragraph `content_width`. The
-/// viewport-bounded `image_max_rows` keeps a tall image from
-/// reserving rows that would never paint on a short terminal — a cap
-/// below 2 is the caller's "fall back to metadata" signal (no caption
-/// row would fit either).
+/// viewport-bounded `image_max_rows` already excludes the caption row
+/// (see `AgentView::image_max_rows`): a budget of 1 still fits a 1-row
+/// image plus its caption, and a budget of 0 — a viewport too short to
+/// hold any image at all — falls back to the metadata row.
 #[must_use]
 pub(crate) fn placement_for(
     info: &ImageInfo,
@@ -324,7 +408,11 @@ pub(crate) fn placement_for(
     content_width: usize,
 ) -> Option<PendingImagePlacement> {
     let dims = info.dimensions?;
-    if style.image_max_rows < 2 {
+    // `MarkdownStyle::image_max_rows` already subtracts the caption row (see
+    // `AgentView::image_max_rows`), so a budget of 1 still fits a 1-row
+    // image plus its caption. Only a 0-row budget — a viewport too short
+    // to hold any image at all — falls back to the metadata row.
+    if style.image_max_rows == 0 {
         return None;
     }
     let (cols, rows) = image_cell_size_bounded(
@@ -624,5 +712,68 @@ mod tests {
         assert_eq!(fallback_text("", Some("loss.png")), "[Image: loss.png]");
         assert_eq!(fallback_text("Loss curve", None), "[Image: Loss curve]");
         assert_eq!(fallback_text("", None), "[Image]");
+    }
+
+    #[test]
+    fn parser_accepts_balanced_and_escaped_brackets_in_alt() {
+        assert_eq!(
+            parse_image_line("![a [b] c](plot.png)"),
+            Some(("a [b] c".into(), "plot.png".into()))
+        );
+        assert_eq!(
+            parse_image_line(r"![a \] b](plot.png)"),
+            Some((r"a \] b".into(), "plot.png".into()))
+        );
+    }
+
+    #[test]
+    fn parser_trims_whitespace_inside_destination_parens() {
+        assert_eq!(
+            parse_image_line("![plot]( plot.png )"),
+            Some(("plot".into(), "plot.png".into()))
+        );
+        assert_eq!(
+            parse_image_line(r#"![plot](plot.png "title" )"#),
+            Some(("plot".into(), "plot.png".into()))
+        );
+    }
+
+    #[test]
+    fn parser_unescapes_parens_in_bare_destination() {
+        assert_eq!(
+            parse_image_line(r"![plot](plot\(1\).png)"),
+            Some(("plot".into(), "plot(1).png".into()))
+        );
+    }
+
+    #[test]
+    fn placement_fits_one_row_image_plus_caption_when_budget_is_one() {
+        let info = ImageInfo {
+            mime_type: "image/png",
+            dimensions: Some(ImageDimensions {
+                width_px: 10,
+                height_px: 20,
+            }),
+            byte_len: 100,
+            filename: "x.png".into(),
+            canonical_path: std::path::PathBuf::from("/tmp/x.png"),
+            identity: ImageIdentity {
+                len: 100,
+                mtime_secs: 0,
+                mtime_nanos: 0,
+            },
+        };
+        let base = crate::markdown::MarkdownStyle {
+            image_cell_px: (10, 20),
+            image_max_rows: 1,
+            ..crate::markdown::MarkdownStyle::default()
+        };
+        let placement = placement_for(&info, &base, 10).expect("1-row placement fits");
+        assert_eq!(placement.rows, 1);
+        let zero = crate::markdown::MarkdownStyle {
+            image_max_rows: 0,
+            ..base
+        };
+        assert!(placement_for(&info, &zero, 10).is_none());
     }
 }

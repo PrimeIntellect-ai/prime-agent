@@ -19,10 +19,17 @@ impl AgentView {
         if self.terminal_rows != height as u16 {
             self.set_terminal_rows(height as u16);
         }
+        // Full-screen page overlays (onboarding, library, factory run) return early from
+        // `render_frame_inner` without composing a chat window; clear the placement list so
+        // their frames never carry stale pixels from a previous chat frame.
+        self.frame_image_placements = Vec::new();
         // Real pixel Markdown images paint through the renderer's post-draw pass when a
         // Kitty/iTerm2 protocol is active; the fullscreen fallback guard stays in place for
         // the no-protocol path so the frame rows match the text-only paint 1:1. Headless and
         // scrollback-flush callers set `image_protocol = None` and never enter pixel mode.
+        //
+        // `render_frame_inner` records `self.frame_image_placements` itself: it collects the
+        // placements BEFORE the toast overlay rewrites covered rows (see the comment there).
         let frame = if matches!(
             self.image_protocol,
             crate::terminal_image::ImageProtocol::None
@@ -32,22 +39,6 @@ impl AgentView {
             })
         } else {
             self.render_frame_inner(width, height)
-        };
-        // Pixel placements landing inside the chat viewport (top bar excluded, dock excluded)
-        // are recorded for the renderer; any open overlay suppresses placements so images
-        // never float on top of /settings, /agents, or pickers.
-        self.frame_image_placements = if self.overlay.is_some() {
-            Vec::new()
-        } else {
-            let mut range = self.window_range();
-            // When the paused-viewport follow hint composites onto the
-            // last chat row (see `render_frame_inner`), exclude that
-            // row from the placement range so the image never paints
-            // over the hint and makes it unreadable.
-            if !self.following && !self.window_shows_tail {
-                range.end = range.end.saturating_sub(1);
-            }
-            collect_frame_image_placements(&frame, &range)
         };
         // The composed frame is the click surface (TS `hyperlinkAt` reads the last painted
         // frame's OSC 8 sequences): one scan serves every pane.
@@ -295,6 +286,28 @@ impl AgentView {
         } else {
             self.toasts.active(now)
         };
+        // Pixel image placements land here — BEFORE the toast overlay rewrites spans in the
+        // covered rows. Toast compositing merges the margin and image marker into one span
+        // (`slice_columns_keeping_escapes` preserves the APC marker but merges it into the
+        // leading-margin span), after which `line_placement_at` can no longer recognize the
+        // marker's prefix. Any open overlay suppresses placements so images never float on
+        // top of /settings, /agents, or pickers.
+        self.frame_image_placements = if self.overlay.is_some() {
+            Vec::new()
+        } else {
+            let mut range = self.window_range();
+            // The paused-viewport follow hint composites onto the last chat row: exclude
+            // that row from the placement range so the image never paints over the hint.
+            if !self.following && !self.window_shows_tail {
+                range.end = range.end.saturating_sub(1);
+            }
+            let mut placements = collect_frame_image_placements(&frame, &range);
+            if !toasts.is_empty() {
+                let toast_end = top_rows + toasts.len().min(window_height);
+                drop_placements_overlapping_toasts(&mut placements, top_rows..toast_end);
+            }
+            placements
+        };
         if !toasts.is_empty() {
             // The action ack renders as the brand-purple pill (the
             // operator directive): the theme's Accent token flipped onto
@@ -425,6 +438,23 @@ pub(super) fn composite_follow_hint(row: &Line, label: &str, width: usize) -> Li
     out
 }
 
+/// Drop placements whose rows overlap `toast_rows`: the toast pill
+/// sits on top of the transcript, and any image pixels painted onto
+/// the same rows would hide the toast content the user just saw.
+fn drop_placements_overlapping_toasts(
+    placements: &mut Vec<crate::terminal_image::ScreenImagePlacement>,
+    toast_rows: std::ops::Range<usize>,
+) {
+    if toast_rows.is_empty() {
+        return;
+    }
+    placements.retain(|placement| {
+        let start = placement.screen_y as usize;
+        let end = start + placement.rows as usize;
+        end <= toast_rows.start || start >= toast_rows.end
+    });
+}
+
 /// Scan `frame` for pixel image placement markers and resolve each
 /// one to its screen coordinates, keeping only placements whose
 /// ENTIRE vertical span (minus the dim caption) sits inside the chat
@@ -503,5 +533,37 @@ mod image_placement_tests {
         assert_eq!(full.len(), 1);
         assert_eq!(full[0].screen_y, 2);
         assert_eq!(full[0].rows, 10);
+    }
+
+    #[test]
+    fn toast_overlap_filter_drops_covered_placements_only() {
+        let frame = make_image_frame(5, 3, 20);
+        let base = collect_frame_image_placements(&frame, &(1..15));
+        assert_eq!(base.len(), 1, "sanity: one placement at row 3, 5 rows");
+
+        // Toast rows 1..3 end before the image at row 3: image stays.
+        let mut keep = base.clone();
+        drop_placements_overlapping_toasts(&mut keep, 1..3);
+        assert_eq!(keep.len(), 1);
+
+        // Toast covers the image's first row -> image is dropped.
+        let mut drop_top = base.clone();
+        drop_placements_overlapping_toasts(&mut drop_top, 1..4);
+        assert!(drop_top.is_empty());
+
+        // Toast covers the image's last row -> image is dropped.
+        let mut drop_mid = base.clone();
+        drop_placements_overlapping_toasts(&mut drop_mid, 7..9);
+        assert!(drop_mid.is_empty());
+
+        // Toast starts at image end (exclusive) -> image stays.
+        let mut just_after = base.clone();
+        drop_placements_overlapping_toasts(&mut just_after, 8..10);
+        assert_eq!(just_after.len(), 1);
+
+        // An empty toast range leaves placements untouched.
+        let mut noop = base;
+        drop_placements_overlapping_toasts(&mut noop, 5..5);
+        assert_eq!(noop.len(), 1);
     }
 }

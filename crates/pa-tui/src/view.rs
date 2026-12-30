@@ -175,6 +175,13 @@ pub struct AgentView {
     /// fingerprint changes so an image that appeared, disappeared, or
     /// was overwritten on disk refreshes its cached layout rows.
     entry_image_fingerprints: Vec<u64>,
+    /// Per-entry "may reference a local image" cache. `true` means the
+    /// next `refresh_image_fingerprints` call stats that entry's image
+    /// references; `false` means a previous pass proved the entry has
+    /// no local image (no `![` syntax, or only remote URLs). Without
+    /// this cache every redraw pays `text.contains("![")` on every
+    /// entry — microseconds per entry for large transcripts.
+    entry_has_image_syntax: Vec<bool>,
     sparse_window: Option<lazy::SparseWindow>,
     sparse_enabled: bool,
     /// The height of the entry an in-place mutation is about to change:
@@ -448,6 +455,7 @@ impl AgentView {
             entry_layout: Vec::new(),
             entry_heights: Vec::new(),
             entry_image_fingerprints: Vec::new(),
+            entry_has_image_syntax: Vec::new(),
             sparse_window: None,
             sparse_enabled: true,
             sparse_entries: std::collections::BTreeSet::new(),
@@ -519,6 +527,7 @@ impl AgentView {
         self.chat.push(entry);
         self.entry_layout.push([None, None, None]);
         self.entry_image_fingerprints.push(0);
+        self.entry_has_image_syntax.push(true);
         self.sparse_note_append();
     }
 
@@ -544,6 +553,7 @@ impl AgentView {
         self.entry_heights.pop();
         self.entry_layout.pop();
         self.entry_image_fingerprints.pop();
+        self.entry_has_image_syntax.pop();
         self.chat.pop()
     }
 
@@ -769,6 +779,7 @@ impl AgentView {
         self.entry_layout.clear();
         self.entry_heights.clear();
         self.entry_image_fingerprints.clear();
+        self.entry_has_image_syntax.clear();
         self.md_caches.borrow_mut().clear();
         self.pending_bash.clear();
         self.older_history_loading = false;
@@ -807,6 +818,11 @@ impl AgentView {
         }
         if let Some(slot) = self.entry_heights.get_mut(index) {
             *slot = [None, None, None];
+        }
+        // The mutated text may have gained a new image reference; the
+        // next refresh must re-check.
+        if let Some(flag) = self.entry_has_image_syntax.get_mut(index) {
+            *flag = true;
         }
         for (offset, entry) in self.chat.iter().enumerate().skip(index + 1) {
             if entry.is_envelope_row() || matches!(entry, ChatEntry::BashExecution(_)) {
@@ -888,8 +904,8 @@ impl AgentView {
     /// The pixel-mode image row cap for this pane: the chat viewport
     /// height minus one row for the caption, hard-capped at 20.
     /// Returns 0 when the viewport has not been sized yet (the layout
-    /// pass runs with the inert default). Below 2, the placement helper
-    /// falls back to the one-line metadata row.
+    /// pass runs with the inert default); at that point the placement
+    /// helper falls back to the one-line metadata row.
     #[must_use]
     pub fn image_max_rows(&self) -> u16 {
         u16::try_from(self.window_rows.saturating_sub(1).min(20)).unwrap_or(u16::MAX)
