@@ -1479,12 +1479,18 @@ mod tests {
         let state = child.state.lock().await;
         let outcome = (state.status, state.answer_text.clone(), state.error.clone());
         drop(state);
+        let results = InlineHost(Arc::clone(&node))
+            .collect(vec![child.rlm_child_id.clone()], 0, /*wait_any*/ false)
+            .await
+            .expect("the settled child collects");
         dispose_inline_subagents(&node).await;
         assert_eq!(
             outcome,
             ("done", Some("child answer".to_string()), None),
             "the 429 retries instead of failing the child"
         );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, "completed");
     }
 
     /// The fake python tool of the landing test: records one late receipt

@@ -726,8 +726,7 @@ class RlmCollectTest(unittest.TestCase):
         self.assertTrue(row.settled)
 
     def test_collect_parses_legacy_payloads_missing_telemetry(self) -> None:
-        # A payload from an older host carries the legacy `tool_use_count`
-        # key and no telemetry fields at all.
+        # This payload has the canonical count key and omits optional telemetry.
         host_request = AsyncMock(
             return_value={
                 "results": [

@@ -16,7 +16,7 @@ if child is not None:
     receipt = await agent_message.send(
         "Please inspect the latest result.",
         receiver_role="child",
-        receiver_name=child.session_name,
+        receiver_name=child.name,
     )
     # Keep the child until this follow-up finishes so its result remains observable.
 ```

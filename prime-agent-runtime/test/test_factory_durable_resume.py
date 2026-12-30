@@ -9,6 +9,7 @@ import importlib
 import json
 import os
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -726,6 +727,129 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
             },
             spec_id=spec_id,
         )
+
+    async def _start_unverified_triage(self, spec_id: str) -> dict[str, Any]:
+        self._store_triage_machine(spec_id)
+        self.host.emitted["thread_triage"] = {"verdict": "ready"}
+        self.host.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": None}
+        started = await self.start(spec_id)
+        paused = await self.settle(started)
+        self.assertEqual(paused["state"], "paused")
+        self.assertIn("UNVERIFIED", paused["pause_reason"])
+        return started
+
+    async def _resume_legacy_done_triage_child(
+        self, *, spec_id: str, factory_task_busy: bool
+    ) -> None:
+        started = await self._start_unverified_triage(spec_id)
+        self.host.child_outcomes["child-1"] = {
+            "status": "done",
+            "factory_task_busy": factory_task_busy,
+        }
+        original_collect = rlm_module.collect
+        direct_done_polls = 0
+
+        async def collect_direct_done(
+            targets: Any = None, *, timeout_ms: int = 0, wait_any: bool = False
+        ) -> list[Any]:
+            nonlocal direct_done_polls
+            rows = await original_collect(targets, timeout_ms=timeout_ms, wait_any=wait_any)
+            direct_done_polls += sum(row.rlm_child_id == "child-1" for row in rows)
+            return [
+                replace(row, status="done") if row.rlm_child_id == "child-1" else row
+                for row in rows
+            ]
+
+        with patch.object(rlm_module, "collect", collect_direct_done):
+            await rlm_module.rlm.factory.resume(started["run_id"])
+            run = self.executor._runs[started["run_id"]]
+            instance = run.states["thread_triage"].entries[0].instances[0]
+            self.assertEqual(
+                instance.factory_task_activity,
+                "busy" if factory_task_busy else "idle",
+            )
+            self.assertEqual(self.host.deleted_targets(), [])
+            self.assertGreaterEqual(direct_done_polls, 1)
+            if factory_task_busy:
+                self.assertEqual(self.host.spawn_calls("apply"), [])
+                self.host.child_outcomes["child-1"] = {
+                    "status": "done",
+                    "factory_task_busy": False,
+                }
+            final = await self.settle(started)
+
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(self.host.deleted_targets(), [])
+        self.assertEqual(len(self.host.spawn_calls("apply")), 1)
+
+    @async_test
+    async def test_resume_accepts_legacy_done_for_busy_unverified_child(self) -> None:
+        await self._resume_legacy_done_triage_child(
+            spec_id="triage_legacy_busy", factory_task_busy=True
+        )
+
+    @async_test
+    async def test_resume_accepts_legacy_done_for_idle_unverified_child(self) -> None:
+        await self._resume_legacy_done_triage_child(
+            spec_id="triage_legacy_idle", factory_task_busy=False
+        )
+
+    @async_test
+    async def test_live_settlement_accepts_legacy_done_and_holds_missing_outputs_until_idle(self) -> None:
+        self._store_triage_machine("triage_legacy_settlement")
+        self.host.outcomes["thread_triage"] = {"status": "running"}
+        original_collect = rlm_module.collect
+        child_id: str | None = None
+        direct_done_polls = 0
+
+        async def collect_direct_done(
+            targets: Any = None, *, timeout_ms: int = 0, wait_any: bool = False
+        ) -> list[Any]:
+            nonlocal direct_done_polls
+            rows = await original_collect(targets, timeout_ms=timeout_ms, wait_any=wait_any)
+            direct_done_polls += sum(
+                row.rlm_child_id == child_id and row.settled for row in rows
+            )
+            return [
+                replace(row, status="done")
+                if row.rlm_child_id == child_id and row.settled
+                else row
+                for row in rows
+            ]
+
+        with patch.object(rlm_module, "collect", collect_direct_done):
+            started = await self.start("triage_legacy_settlement")
+            run = self.executor._runs[started["run_id"]]
+            state = run.states["thread_triage"]
+            entry = state.entries[0]
+            await self.wait_until(lambda: bool(entry.instances))
+            instance = entry.instances[0]
+            child_id = instance.child_id
+            session_dir = instance.session_dir
+            if child_id is None or session_dir is None:
+                self.fail("the admitted child has no supervisor identity or session directory")
+
+            self.host.child_outcomes[child_id] = {
+                "status": "done",
+                "factory_task_busy": True,
+            }
+            await self.wait_until(
+                lambda: direct_done_polls >= 1 and instance.factory_task_activity == "busy"
+            )
+            self.assertEqual(instance.status, "running")
+            self.assertEqual(self.host.spawn_calls("apply"), [])
+
+            Path(session_dir, FACTORY_OUTPUTS_FILE).write_text(
+                json.dumps({"verdict": "ready"}), encoding="utf-8"
+            )
+            self.host.child_outcomes[child_id] = {
+                "status": "done",
+                "factory_task_busy": False,
+            }
+            final = await self.settle(started)
+
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(len(self.host.spawn_calls("apply")), 1)
 
     @async_test
     async def test_dead_child_on_emit_state_with_unknown_task_activity_respawns_instead_of_unverified_pause(
