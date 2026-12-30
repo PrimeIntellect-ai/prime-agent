@@ -524,7 +524,7 @@ fn parse_blocks_with_starts(text: &str) -> (Vec<Block>, Vec<usize>) {
                 blocks.push(Block {
                     kind: BlockKind::MarkdownImage { alt, target },
                     sep_blank,
-                    lines: Vec::new(),
+                    lines: para_lines,
                 });
                 continue;
             }
@@ -934,7 +934,8 @@ fn render_block(
             if let Some(rows) = image_block_pixel_rows(alt, target, width, style) {
                 out.extend(rows);
             } else {
-                let spans = image_block_spans(alt, target, style);
+                let raw = block.lines.first().map(String::as_str);
+                let spans = image_block_spans(alt, target, raw, style);
                 wrap_spans(&spans, width, out);
             }
             if blank_after(true) {
@@ -950,8 +951,16 @@ fn render_block(
 /// `[Image: ...]` fallback otherwise. Every other context (user
 /// messages, thinking blocks, Markdown previews) falls through to the
 /// inline renderer so the paragraph renders exactly as before.
-fn image_block_spans(alt: &str, target: &str, style: &MarkdownStyle) -> Vec<Span> {
+pub(super) fn image_block_spans(
+    alt: &str,
+    target: &str,
+    raw: Option<&str>,
+    style: &MarkdownStyle,
+) -> Vec<Span> {
     if !style.enable_image_blocks {
+        if let Some(raw) = raw {
+            return inline::render_inline_tracked(raw, style).0;
+        }
         return inline::render_inline_tracked(&format!("![{alt}]({target})"), style).0;
     }
     let resolved = image_block::resolve_local_image_path(target, style.link_base_url.as_ref())

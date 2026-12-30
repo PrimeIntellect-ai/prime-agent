@@ -419,9 +419,6 @@ impl AgentView {
     /// `mark_entry_stale`; a disk-side image update has no mutation
     /// call, so the fold lives here.
     fn refresh_image_fingerprints(&mut self) {
-        if !self.show_images {
-            return;
-        }
         let base = url::Url::from_directory_path(&self.chrome.cwd).ok();
         let paused = self.sparse_window.is_some() && self.layout_width > 0;
         let detail_idx = match self.detail {

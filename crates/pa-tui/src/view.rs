@@ -137,6 +137,11 @@ pub struct AgentView {
     /// window, refreshed once per interactive mount so the pixel
     /// layout math never queries the TTY mid-paint.
     pub image_cell_px: (u16, u16),
+    /// Active chat viewport height seen by `visible_transcript_window` before
+    /// `prepare_layout` runs, so frame 1 of a fresh view computes the same
+    /// `image_max_rows()` as a stashed cross-view handoff without clobbering
+    /// `self.window_rows`'s previous-frame height before `lazy.rs` compares it.
+    pub(crate) image_window_rows: usize,
     /// The `showHardwareCursor` setting (TS default false): frame paints
     /// never drag a visible cursor across the pane.
     pub show_hardware_cursor: bool,
@@ -443,6 +448,7 @@ impl AgentView {
             show_images: true,
             image_protocol: crate::terminal_image::ImageProtocol::None,
             image_cell_px: (10, 20),
+            image_window_rows: 0,
             show_hardware_cursor: false,
             splash_suppressed: false,
             older_history_loading: false,
@@ -764,6 +770,8 @@ impl AgentView {
         );
         self.entry_image_fingerprints
             .splice(range.clone(), std::iter::repeat_n(0, inserted));
+        self.entry_has_image_syntax
+            .splice(range.clone(), std::iter::repeat_n(true, inserted));
         self.chat.splice(range, entries);
     }
 
@@ -920,7 +928,19 @@ impl AgentView {
     /// helper falls back to the one-line metadata row.
     #[must_use]
     pub fn image_max_rows(&self) -> u16 {
-        u16::try_from(self.window_rows.saturating_sub(1).min(20)).unwrap_or(u16::MAX)
+        // Without an active pixel protocol, image blocks always render as
+        // 1-line metadata rows regardless of viewport height; keeping this
+        // layout option constant prevents dock height changes or frame-1
+        // handoff sizing from invalidating cached entry layouts.
+        if self.image_protocol == crate::terminal_image::ImageProtocol::None {
+            return 0;
+        }
+        let rows = if self.image_window_rows > 0 {
+            self.image_window_rows
+        } else {
+            self.window_rows
+        };
+        u16::try_from(rows.saturating_sub(1).min(20)).unwrap_or(u16::MAX)
     }
 
     pub fn is_following(&self) -> bool {

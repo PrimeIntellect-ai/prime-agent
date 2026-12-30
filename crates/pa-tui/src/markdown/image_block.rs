@@ -228,8 +228,19 @@ fn consume_optional_title(src: &str) -> Option<&str> {
         _ => ')',
     };
     let after_open = &trimmed[delim.len_utf8()..];
-    let end = after_open.find(close)?;
-    Some(&after_open[end + close.len_utf8()..])
+    let mut chars = after_open.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\\' {
+            // Skip an escaped character (`\"`, `\'`, `\)`, `\\`) so it
+            // never prematurely closes the title.
+            let _ = chars.next();
+            continue;
+        }
+        if ch == close {
+            return Some(&after_open[index + close.len_utf8()..]);
+        }
+    }
+    None
 }
 
 /// Normalize a Markdown image target to a local filesystem path. Remote

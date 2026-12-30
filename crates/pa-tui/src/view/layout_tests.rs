@@ -1245,12 +1245,11 @@ fn refresh_image_fingerprints_marks_entries_without_images_known_clean() {
 }
 
 #[test]
-fn refresh_image_fingerprints_is_a_no_op_when_show_images_is_off() {
-    // When show_images is off, `refresh_image_fingerprints` must not
-    // stat any referenced file: the metadata-row path does not consult
-    // the fingerprint, so re-stat'ing every redraw is pure wasted work.
-    // The oracle counts stat calls through a file that cannot be read
-    // without one.
+fn refresh_image_fingerprints_tracks_changes_even_when_show_images_is_off() {
+    // Even when `show_images` is off, the `[Image: alt (filename)]` fallback
+    // still resolves the local file for its filename, so image-bearing entries
+    // refresh their fingerprint (non-image entries still skip via
+    // `entry_has_image_syntax`).
     use crate::chat::{AssistantMessage, MessageBlock};
     crate::markdown::image_block::clear_cache_for_tests();
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1264,12 +1263,11 @@ fn refresh_image_fingerprints_is_a_no_op_when_show_images_is_off() {
     view.show_images = false;
     view.chrome.cwd = dir.path().to_string_lossy().into_owned();
     view.push_entry(ChatEntry::Assistant(Box::new(message)));
-    // Zero the fingerprint, then confirm the refresh leaves it at 0 — the pass short-circuits.
     view.entry_image_fingerprints[0] = 0;
     view.layout_pass(80);
-    assert_eq!(
+    assert_ne!(
         view.entry_image_fingerprints[0], 0,
-        "the refresh is a no-op when show_images is off"
+        "image-bearing entries refresh fallback state when show_images is off"
     );
 }
 
@@ -1304,10 +1302,10 @@ fn a_changed_image_folds_into_a_paused_sparse_window() {
     // the image's pixel dimensions (the metadata fallback is a fixed
     // single line and would hide the file-change delta).
     view.set_image_surface(crate::terminal_image::ImageProtocol::Kitty, (10, 20));
-    // `image_max_rows()` reads `self.window_rows`; set it large enough
-    // that an 800x400 PNG at cell (10, 20) fits comfortably without
-    // clipping to the cap.
-    view.window_rows = 30;
+    // Match the 10-row viewport passed to `visible_transcript_window(80, 10)`
+    // below so `image_max_rows()` stays consistent (9 rows: 120x80 = 4 rows
+    // grows to 800x400 = 9 rows) without triggering `options_changed`.
+    view.window_rows = 10;
     view.push_entry(make_entry());
     for i in 0..6 {
         view.push_entry(ChatEntry::Status {

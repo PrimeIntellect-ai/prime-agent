@@ -74,6 +74,32 @@ pub fn detect_image_protocol_from_env(read: impl Fn(&str) -> Option<String>) -> 
     ImageProtocol::None
 }
 
+/// Open `path` read-only without blocking on special files (`O_NONBLOCK` on
+/// Unix) so a FIFO swapped in at an image path can never park the TUI draw
+/// thread before `metadata().is_file()` rejects it.
+///
+/// # Errors
+///
+/// Propagates any `std::io::Error` from opening `path`.
+#[cfg(unix)]
+pub fn open_nonblocking_readonly(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Open `path` read-only on non-Unix platforms.
+///
+/// # Errors
+///
+/// Propagates any `std::io::Error` from opening `path`.
+#[cfg(not(unix))]
+pub fn open_nonblocking_readonly(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).open(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

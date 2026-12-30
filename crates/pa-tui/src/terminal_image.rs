@@ -825,13 +825,13 @@ pub fn paint_image_placements(
         return Ok(previous.to_vec());
     }
     let mut out = std::io::stdout().lock();
-    match protocol {
+    let painted = match protocol {
         ImageProtocol::Kitty => paint_kitty_placements(&mut out, cache, previous, placements)?,
         ImageProtocol::ITerm2 => paint_iterm2_placements(&mut out, placements)?,
-        ImageProtocol::None => {}
-    }
+        ImageProtocol::None => Vec::new(),
+    };
     out.flush()?;
-    Ok(placements.to_vec())
+    Ok(painted)
 }
 
 fn paint_kitty_placements(
@@ -839,7 +839,7 @@ fn paint_kitty_placements(
     cache: &mut KittyImageCache,
     _previous: &[ScreenImagePlacement],
     placements: &[ScreenImagePlacement],
-) -> std::io::Result<()> {
+) -> std::io::Result<Vec<ScreenImagePlacement>> {
     let pinned: Vec<(&std::path::Path, ImageIdentity)> = placements
         .iter()
         .map(|p| (p.path.as_path(), p.identity))
@@ -868,6 +868,7 @@ fn paint_kitty_placements(
     // set changed (including after a resize cleared `previous`), while
     // keeping uploaded image data warm in terminal memory (`d=a`).
     out.write_all(kitty_delete_placements().as_bytes())?;
+    let mut painted = Vec::with_capacity(resolved.len());
     for (placement, image_id) in resolved {
         write!(
             out,
@@ -885,14 +886,16 @@ fn paint_kitty_placements(
             )
             .as_bytes(),
         )?;
+        painted.push(placement.clone());
     }
-    Ok(())
+    Ok(painted)
 }
 
 fn paint_iterm2_placements(
     out: &mut impl std::io::Write,
     placements: &[ScreenImagePlacement],
-) -> std::io::Result<()> {
+) -> std::io::Result<Vec<ScreenImagePlacement>> {
+    let mut painted = Vec::with_capacity(placements.len());
     for placement in placements {
         let Some(encoded) = read_image_base64_cached(placement) else {
             continue;
@@ -904,8 +907,9 @@ fn paint_iterm2_placements(
             col = placement.screen_x.saturating_add(1)
         )?;
         out.write_all(iterm2_place_image_b64(&encoded, placement.cols, placement.rows).as_bytes())?;
+        painted.push(placement.clone());
     }
-    Ok(())
+    Ok(painted)
 }
 
 /// Clear every Kitty placement the terminal is currently displaying
@@ -937,7 +941,7 @@ pub fn clear_image_placements(
 fn read_image_bytes_bounded(path: &std::path::Path) -> Option<Vec<u8>> {
     use std::io::Read as _;
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
-    let file = std::fs::File::open(path).ok()?;
+    let file = pa_types::terminal_image::open_nonblocking_readonly(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return None;
@@ -979,7 +983,7 @@ fn read_image_base64_cached(placement: &ScreenImagePlacement) -> Option<std::rc:
     // or being replaced between stat and read can never allocate more
     // than `MAX_BYTES` + 1 here: `file.take(MAX_BYTES + 1)` caps the
     // read, and the oversize guard rejects anything that hits the cap.
-    let mut file = std::fs::File::open(&placement.path).ok()?;
+    let mut file = pa_types::terminal_image::open_nonblocking_readonly(&placement.path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return None;

@@ -418,6 +418,7 @@ impl AgentView {
         width: usize,
         height: usize,
     ) -> (Vec<Line>, usize) {
+        self.image_window_rows = height;
         // The window build restarts the click surface's section
         // recording: a fresh window's spans replace the last frame's.
         self.click.window_sections.clear();
@@ -476,6 +477,11 @@ impl AgentView {
             }
             return (rows, self.scroll_top);
         }
+        // Run `prepare_layout` BEFORE copying `self.sparse_window`: image
+        // fingerprint refreshes inside `prepare_layout` fold height deltas
+        // into `self.sparse_window`, and copying earlier would overwrite
+        // those adjustments with a stale snapshot when writing back.
+        self.prepare_layout(width);
         let mut window = self.sparse_window.expect("sparse window established above");
         if !self.following && height != self.window_rows {
             if let Anchor::Tail(distance) = &mut window.anchor {
@@ -484,7 +490,6 @@ impl AgentView {
                     .saturating_sub(height);
             }
         }
-        self.prepare_layout(width);
         let detail_transition = window.detail != self.detail;
         window.detail = self.detail;
         window.width = width;
