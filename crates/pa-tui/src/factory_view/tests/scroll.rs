@@ -25,6 +25,24 @@ fn mounted_run() -> FactoryView {
 }
 
 #[test]
+fn unchanged_viewport_does_not_rebuild_run_geometry_before_render() {
+    let mut view = mounted_run();
+    let theme = theme();
+    let kb = kb();
+    let _ = view.render(&theme, 90, &kb);
+    RUN_SCROLL_GEOMETRY_BUILDS.with(|count| count.set(0));
+
+    view.set_viewport_rows(8);
+    let _ = view.render(&theme, 90, &kb);
+
+    assert_eq!(
+        RUN_SCROLL_GEOMETRY_BUILDS.with(Cell::get),
+        1,
+        "an unchanged frame budget builds geometry only for rendering"
+    );
+}
+
+#[test]
 fn run_scroll_accumulates_and_returns_to_selection_following() {
     let mut view = mounted_run();
     let theme = theme();

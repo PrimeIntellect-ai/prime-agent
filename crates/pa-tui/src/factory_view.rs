@@ -28,6 +28,11 @@
 
 use std::cell::Cell;
 
+#[cfg(test)]
+thread_local! {
+    static RUN_SCROLL_GEOMETRY_BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
 use serde_json::Value;
 
 use crate::keybindings::{format_key_text, KeybindingsManager};
@@ -592,6 +597,9 @@ impl FactoryView {
     }
 
     pub fn set_viewport_rows(&mut self, rows: usize) {
+        if self.viewport_rows == rows {
+            return;
+        }
         self.viewport_rows = rows;
         self.refresh_run_scroll();
     }
@@ -1075,6 +1083,9 @@ impl FactoryView {
     }
 
     fn run_scroll_geometry(&self, theme: &Theme, width: usize) -> (Vec<Line>, usize, usize, usize) {
+        #[cfg(test)]
+        RUN_SCROLL_GEOMETRY_BUILDS.with(|count| count.set(count.get() + 1));
+
         let mut panels = Vec::new();
         let mut focus = None;
         if self.runs.is_empty() {

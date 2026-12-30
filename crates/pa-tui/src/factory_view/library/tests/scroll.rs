@@ -196,3 +196,43 @@ fn diagram_and_empty_file_scroll_stay_bounded() {
     empty.scroll_by(-30);
     assert_eq!(plain(&empty.render(&theme(), 32, &kb())), before);
 }
+
+#[test]
+fn diagram_page_keys_move_and_reverse_without_changing_node_selection() {
+    let mut data = detail_with_markdown("");
+    data["machine"]["states"] = json!((0..20)
+        .map(|index| json!({"id": format!("stage-{index}")}))
+        .collect::<Vec<_>>());
+    data["machine"]["order"] = json!((0..20)
+        .map(|index| format!("stage-{index}"))
+        .collect::<Vec<_>>());
+    data["machine"]["transitions"] = json!((0..19)
+        .map(|index| {
+            json!({
+                "from": format!("stage-{index}"),
+                "to": format!("stage-{}", index + 1)
+            })
+        })
+        .collect::<Vec<_>>());
+    data["files"] = json!([]);
+    data["stateFiles"] = json!([]);
+
+    let mut view = LibraryView::new(Vec::new(), Vec::new(), 10);
+    view.apply_machines(vec![machine("rsi", "user", "directory")], Vec::new());
+    view.apply_detail("rsi", &data);
+    let before = plain(&view.render(&theme(), 36, &kb()));
+
+    assert_eq!(view.handle_key("pageDown", &kb()), LibraryViewAction::None);
+    let page_down = plain(&view.render(&theme(), 36, &kb()));
+    assert_ne!(
+        page_down, before,
+        "PageDown moves the rendered diagram window"
+    );
+
+    assert_eq!(view.handle_key("pageUp", &kb()), LibraryViewAction::None);
+    assert_eq!(
+        plain(&view.render(&theme(), 36, &kb())),
+        before,
+        "PageUp restores the window and selected-node rendering"
+    );
+}
