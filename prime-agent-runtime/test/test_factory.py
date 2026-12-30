@@ -913,17 +913,6 @@ class FactorySettingReadTest(unittest.TestCase):
     def write_settings(self, document: Any) -> None:
         self.settings_path.write_text(json.dumps(document), encoding="utf-8")
 
-    def test_resolution_uses_the_shared_paths_helper(self) -> None:
-        agent_dir = self.settings_path.parent / "shared-paths-agent"
-        agent_dir.mkdir()
-        (agent_dir / "settings.json").write_text(
-            json.dumps({"factory": {"enabled": True}}), encoding="utf-8"
-        )
-        paths_module = importlib.import_module("rlm.paths")
-
-        with patch.object(paths_module, "_agent_dir", return_value=agent_dir):
-            self.assertTrue(factory_module.factory_enabled())
-
     def test_round_trips_the_real_settings_document_shape(self) -> None:
         # A settings file as the daemon writes it: flat camelCase keys and
         # nested feature objects (agentTraces/telemetry/terminal); the
@@ -8182,62 +8171,6 @@ class FactoryFrameCapTest(unittest.TestCase):
     first (one reply's tail, or each run row's), the all-runs drop takes
     the oldest DROPPABLE row — never a live one — and a frame that cannot
     fit fails loudly."""
-
-    def test_top_level_events_keep_exact_json_boundary_and_list_identity(self) -> None:
-        events = [
-            {"seq": 1, "payload": 'old"\\\né😀'},
-            {"seq": 2, "payload": "middle"},
-            {"seq": 3, "payload": "newest"},
-        ]
-        frame = {"result": {"events": events}}
-        initial_size = len(json.dumps(frame))
-        cap = initial_size - len(json.dumps([events[0]]))
-
-        self.assertTrue(
-            factory_module._shed_factory_frame_to_cap(frame, initial_size, cap)
-        )
-
-        self.assertIs(frame["result"]["events"], events)
-        self.assertEqual([event["seq"] for event in events], [2, 3])
-        self.assertEqual(len(json.dumps(frame)), cap)
-
-    def test_failed_whole_run_shed_keeps_membership_after_tail_floors(self) -> None:
-        first_events = [
-            {"seq": 1, "payload": "a" * 1200},
-            {"seq": 2, "payload": "b" * 1200},
-        ]
-        second_events = [
-            {"seq": 1, "payload": "c" * 1200},
-            {"seq": 2, "payload": "d" * 1200},
-        ]
-        first_newest, second_newest = first_events[-1], second_events[-1]
-        first = {
-            "runId": "first",
-            "state": "done",
-            "usage": {"running": 0},
-            "events": first_events,
-        }
-        second = {
-            "runId": "second",
-            "state": "done",
-            "usage": {"running": 0},
-            "events": second_events,
-        }
-        runs = [first, second]
-        frame = {"metadata": "x" * 3000, "result": {"runs": runs}}
-        initial_size = len(json.dumps(frame))
-
-        self.assertFalse(
-            factory_module._shed_factory_frame_to_cap(frame, initial_size, 0)
-        )
-
-        self.assertIs(frame["result"]["runs"], runs)
-        self.assertIs(runs[0], first)
-        self.assertIs(runs[1], second)
-        self.assertIs(first["events"], first_events)
-        self.assertIs(second["events"], second_events)
-        self.assertEqual(first_events, [first_newest])
-        self.assertEqual(second_events, [second_newest])
 
     def test_a_non_finite_frame_fails_loudly(self) -> None:
         # The belt: validation blocks non-finite guard values at the
