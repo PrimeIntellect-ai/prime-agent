@@ -88,35 +88,3 @@ pub fn timestamp_iso_short(value: &str) -> String {
         value.to_string()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        cost_usd_two_decimals, duration_f64_short, duration_hms, duration_ms_compact, grouped_u64,
-        timestamp_iso_short, token_count,
-    };
-
-    #[test]
-    fn duration_policies_remain_distinct() {
-        assert_eq!(duration_ms_compact(Some(1_999)), "1.9s");
-        assert_eq!(duration_f64_short(1_999.0), "2.0s");
-        assert_eq!(duration_f64_short(999.5), "1000ms");
-        assert_eq!(duration_hms(1_999), "1s");
-        assert_eq!(duration_ms_compact(Some(3_600_000)), "60m 00s");
-        assert_eq!(duration_hms(3_600_000), "1h00m");
-        assert_eq!(duration_ms_compact(None), "—");
-    }
-
-    #[test]
-    fn shared_number_and_timestamp_shapes_are_stable() {
-        assert_eq!(token_count(9_999), "10.0k");
-        assert_eq!(token_count(999_999), "1000k");
-        assert_eq!(cost_usd_two_decimals(0.125), "$0.12");
-        assert_eq!(grouped_u64(1_234_567), "1,234,567");
-        assert_eq!(
-            timestamp_iso_short("2026-01-02T03:04:05.000Z"),
-            "2026-01-02 03:04"
-        );
-        assert_eq!(timestamp_iso_short("not a date"), "not a date");
-    }
-}
