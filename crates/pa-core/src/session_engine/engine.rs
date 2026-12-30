@@ -11,6 +11,22 @@ use pa_agent::types::{Model, ThinkingLevel};
 use pa_types::ai::PYTHON_TOOL_NAME;
 
 use crate::resources::{load_resources, ResourceLoaderOptions};
+
+/// Read the TUI-forwarded `PA_CLIENT_IMAGE_PROTOCOL` env value (see
+/// `pa_types::daemon::herdr_env::PA_CLIENT_IMAGE_PROTOCOL_KEY`) and
+/// map it to whether this session's dynamic prompt should mention
+/// inline Markdown images. Non-interactive clients (`--print`, RPC,
+/// ACP, headless, daemons booted from `launchd`) omit the var and
+/// resolve to `false`, so the one-line "Inline images" hint never
+/// leaks into a session that cannot render an image inline.
+fn detect_terminal_supports_images() -> bool {
+    matches!(
+        std::env::var(pa_types::daemon::herdr_env::PA_CLIENT_IMAGE_PROTOCOL_KEY)
+            .ok()
+            .as_deref(),
+        Some("kitty" | "iterm2")
+    )
+}
 use crate::session::manager::SessionManager;
 use crate::skills::PromptTemplate;
 
@@ -206,6 +222,11 @@ struct SystemPromptInputs {
     /// states how readily this session spawns subagents. `None` adds no
     /// layer at all.
     subagent_effort: Option<pa_types::ai::SubagentEffort>,
+    /// Whether the client terminal reports an inline image protocol
+    /// (Kitty/iTerm2). Read from `PA_CLIENT_IMAGE_PROTOCOL` on session
+    /// creation so a daemon booted from `launchd` (or another terminal)
+    /// never leaks its stale `TERM_PROGRAM` into the dynamic prompt.
+    terminal_supports_images: bool,
     agent_dir: PathBuf,
 }
 
@@ -234,6 +255,7 @@ impl SystemPromptInputs {
                 cell_wait_budget: self.cell_wait_budget,
                 can_spawn: self.can_spawn,
                 subagent_effort: self.subagent_effort,
+                terminal_supports_images: self.terminal_supports_images,
             },
         );
         (system_prompt, model_prompts.errors)
@@ -716,6 +738,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         cell_wait_budget: cell_timeout_ms.is_some_and(|ms| ms > 0),
         can_spawn: config.rlm_subagent_host.is_some(),
         subagent_effort: config.subagent_effort,
+        terminal_supports_images: detect_terminal_supports_images(),
         agent_dir: config.agent_dir.clone(),
     };
     let (system_prompt, model_prompt_errors) = system_prompt_inputs.build(&model_info);

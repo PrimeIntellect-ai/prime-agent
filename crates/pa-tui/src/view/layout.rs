@@ -16,6 +16,7 @@ pub(super) type LayoutOptions = (
     Option<url::Url>,
     crate::terminal_image::ImageProtocol,
     (u16, u16),
+    u16,
 );
 
 #[cfg(test)]
@@ -350,6 +351,7 @@ impl AgentView {
             url::Url::from_directory_path(&self.chrome.cwd).ok(),
             self.image_protocol,
             self.image_cell_px,
+            self.image_max_rows(),
         );
         if self.layout_width != width || self.layout_options.as_ref() != Some(&options) {
             self.entry_heights.clear();
@@ -371,7 +373,33 @@ impl AgentView {
             .resize_with(self.chat.len(), || [None, None, None]);
         self.entry_heights
             .resize(self.chat.len(), [None, None, None]);
+        self.entry_image_fingerprints.resize(self.chat.len(), 0);
+        self.refresh_image_fingerprints();
         self.seed_pending_handoff();
+    }
+
+    /// Recompute per-entry image fingerprints and invalidate any entry
+    /// whose referenced on-disk images changed since the last layout.
+    /// Entries whose text has no `![` keep fingerprint `0` and pay only
+    /// one `str::contains` check; entries that reference local images
+    /// pay one `fs::metadata` call per image.
+    fn refresh_image_fingerprints(&mut self) {
+        let base = url::Url::from_directory_path(&self.chrome.cwd).ok();
+        for index in 0..self.chat.len() {
+            let Some(entry) = self.chat.get(index) else {
+                continue;
+            };
+            let fresh = entry_image_fingerprint(entry, base.as_ref());
+            if self.entry_image_fingerprints[index] != fresh {
+                self.entry_image_fingerprints[index] = fresh;
+                if let Some(slot) = self.entry_layout.get_mut(index) {
+                    *slot = [None, None, None];
+                }
+                if let Some(slot) = self.entry_heights.get_mut(index) {
+                    *slot = [None, None, None];
+                }
+            }
+        }
     }
 
     pub(super) fn render_transcript_tail(&self, width: usize) -> Vec<Line> {
@@ -560,4 +588,61 @@ impl AgentView {
             self.handoff_seeds = self.handoff_seeds.saturating_add(1);
         }
     }
+}
+
+/// Compute a stable `u64` fingerprint of the on-disk images one
+/// chat entry's text references. Entries whose text has no `![` return
+/// `0` immediately so the layout pass pays nothing extra for the common
+/// case; entries with image lines hash `(canonical_path, len, mtime)`
+/// for each referenced local image.
+fn entry_image_fingerprint(entry: &ChatEntry, base: Option<&url::Url>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut touched = false;
+    let mut absorb = |text: &str| {
+        if !text.contains("![") {
+            return;
+        }
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let Some((_, target)) = crate::markdown::image_block::parse_image_line(trimmed) else {
+                continue;
+            };
+            let Some(path) = crate::markdown::image_block::resolve_local_image_path(&target, base)
+            else {
+                continue;
+            };
+            touched = true;
+            // Hash the raw target path (not the canonicalised one) so
+            // an entry referencing a missing file still reacts when the
+            // file appears later.
+            path.hash(&mut hasher);
+            match std::fs::metadata(&path) {
+                Ok(meta) => {
+                    1u8.hash(&mut hasher);
+                    meta.len().hash(&mut hasher);
+                    if let Ok(mtime) = meta.modified() {
+                        if let Ok(d) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                            d.as_secs().hash(&mut hasher);
+                            d.subsec_nanos().hash(&mut hasher);
+                        }
+                    }
+                }
+                Err(_) => {
+                    0u8.hash(&mut hasher);
+                }
+            }
+        }
+    };
+    if let ChatEntry::Assistant(message) = entry {
+        for block in &message.blocks {
+            if let crate::chat::MessageBlock::Text(text) = block {
+                absorb(text);
+            }
+        }
+    }
+    if !touched {
+        return 0;
+    }
+    hasher.finish()
 }

@@ -16,9 +16,8 @@ use std::time::SystemTime;
 use super::MarkdownStyle;
 use crate::image_load::detect_supported_image_mime_from_bytes;
 use crate::terminal_image::{
-    encode_placement_marker, get_image_dimensions_prefix, image_cell_size, protocol_supports,
-    ImageDimensions, ImageIdentity, ImageProtocol, PendingImagePlacement,
-    IMAGE_DIMENSIONS_PREFIX_BYTES,
+    encode_placement_marker, get_image_dimensions_bytes, image_cell_size_bounded,
+    protocol_supports, ImageDimensions, ImageIdentity, ImageProtocol, PendingImagePlacement,
 };
 use crate::{Line, Span};
 use ratatui::style::Style;
@@ -72,7 +71,11 @@ thread_local! {
 /// The parse succeeds only when the line is nothing but the image: the
 /// caller is responsible for ensuring the paragraph contains exactly
 /// this line, so we never reinterpret an inline image inside running
-/// text.
+/// text. Supports the `CommonMark` image destination + optional title:
+/// `![alt](<path with spaces>)`, `![alt](path "title")`, `![alt](path (title))`,
+/// and nested parens inside an unbracketed destination. Rejects any
+/// trailing content after the closing `)` so `![a](a.png) [x](b.zip)`
+/// falls through to the inline renderer and both parts render.
 pub(crate) fn parse_image_line(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("![")?;
     let close_alt = rest.find(']')?;
@@ -80,16 +83,69 @@ pub(crate) fn parse_image_line(line: &str) -> Option<(String, String)> {
     if alt.contains("![") {
         return None;
     }
-    let after = after.strip_prefix("](")?;
-    let close_target = after.rfind(')')?;
-    if close_target + 1 != after.len() {
+    let inside = after.strip_prefix("](")?;
+    let (destination, after_dest) = image_destination(inside)?;
+    let after_title = consume_optional_title(after_dest)?;
+    let (close_offset, ch) = after_title.char_indices().next()?;
+    if ch != ')' {
         return None;
     }
-    let target = after[..close_target].trim();
+    // Reject any trailing content after the closing paren so the inline
+    // renderer handles it as "image + link + ...": the image-only path
+    // would hide the trailing part.
+    if !after_title[close_offset + ch.len_utf8()..]
+        .trim_start()
+        .is_empty()
+    {
+        return None;
+    }
+    let target = destination.trim();
     if target.is_empty() || target.contains("![") || target.contains('\n') {
         return None;
     }
     Some((alt.to_string(), target.to_string()))
+}
+
+/// Parse an image destination: either `<path with spaces>` or an
+/// unbracketed path whose parens are balanced. Returns the destination
+/// and the remainder after it (starting at the title or the `)`).
+fn image_destination(src: &str) -> Option<(&str, &str)> {
+    if let Some(after_angle) = src.strip_prefix('<') {
+        let end = after_angle.find('>')?;
+        return Some((&after_angle[..end], &after_angle[end + 1..]));
+    }
+    let mut depth = 0usize;
+    for (index, ch) in src.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some((&src[..index], &src[index..])),
+            ')' => depth -= 1,
+            _ if ch.is_whitespace() && depth == 0 => {
+                return Some((&src[..index], &src[index..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Consume an optional Markdown image title (`"..."`, `'...'`, or
+/// `(...)`) preceded by whitespace; returns the remainder after it,
+/// or the input unchanged when no title is present.
+fn consume_optional_title(src: &str) -> Option<&str> {
+    let trimmed = src.trim_start();
+    let delim = trimmed.chars().next()?;
+    if delim != '"' && delim != '\'' && delim != '(' {
+        return Some(src);
+    }
+    let close = match delim {
+        '"' => '"',
+        '\'' => '\'',
+        _ => ')',
+    };
+    let after_open = &trimmed[delim.len_utf8()..];
+    let end = after_open.find(close)?;
+    Some(&after_open[end + close.len_utf8()..])
 }
 
 /// Normalize a Markdown image target to a local filesystem path. Remote
@@ -215,26 +271,28 @@ fn load_image_info(path: &Path, byte_len: u64, identity: ImageIdentity) -> Optio
 }
 
 fn identity_from(byte_len: u64, mtime: SystemTime) -> ImageIdentity {
+    // UNIX epoch seconds fit in i64 for ~292 billion years in either
+    // direction; clamp to that range so every stored mtime is lossless.
     match mtime.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(d) => ImageIdentity {
             len: byte_len,
-            #[allow(clippy::cast_possible_wrap)]
-            mtime_secs: d.as_secs() as i64,
+            mtime_secs: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
             mtime_nanos: d.subsec_nanos(),
         },
         Err(e) => ImageIdentity {
             len: byte_len,
-            #[allow(clippy::cast_possible_wrap)]
-            mtime_secs: -(e.duration().as_secs() as i64),
+            mtime_secs: i64::try_from(e.duration().as_secs()).map_or(i64::MIN, i64::saturating_neg),
             mtime_nanos: e.duration().subsec_nanos(),
         },
     }
 }
 
 fn dimensions_from_prefix(mime: &str, bytes: &[u8]) -> Option<ImageDimensions> {
-    use base64::Engine;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    get_image_dimensions_prefix(&encoded, mime, IMAGE_DIMENSIONS_PREFIX_BYTES)
+    // The sniff already reads up to `SNIFF_BYTES` (~4 KiB), so the
+    // dimension decode reads the WHOLE sniffed buffer — no second
+    // narrower budget that would truncate JPEG SOF0 markers sitting
+    // past byte 1024 (large APP0/APP1 headers push them further).
+    get_image_dimensions_bytes(bytes, mime)
 }
 
 /// Decide whether an image block renders as a real pixel placement
@@ -254,7 +312,11 @@ pub(crate) fn pixel_mode_active(style: &MarkdownStyle, mime_type: &str) -> bool 
 }
 
 /// Compute the pixel placement geometry for `info`, respecting the
-/// style's cached cell size and the paragraph `content_width`.
+/// style's cached cell size and the paragraph `content_width`. The
+/// viewport-bounded `image_max_rows` keeps a tall image from
+/// reserving rows that would never paint on a short terminal — a cap
+/// below 2 is the caller's "fall back to metadata" signal (no caption
+/// row would fit either).
 #[must_use]
 pub(crate) fn placement_for(
     info: &ImageInfo,
@@ -262,11 +324,15 @@ pub(crate) fn placement_for(
     content_width: usize,
 ) -> Option<PendingImagePlacement> {
     let dims = info.dimensions?;
-    let (cols, rows) = image_cell_size(
+    if style.image_max_rows < 2 {
+        return None;
+    }
+    let (cols, rows) = image_cell_size_bounded(
         dims.width_px,
         dims.height_px,
         content_width,
         style.image_cell_px,
+        style.image_max_rows,
     );
     Some(PendingImagePlacement {
         path: info.canonical_path.clone(),
@@ -425,6 +491,29 @@ mod tests {
         assert!(parse_image_line("![nested ![x](a.png)](b.png)").is_none());
         assert!(parse_image_line("![alt]()").is_none());
         assert!(parse_image_line("![alt](a.png").is_none());
+        // A trailing Markdown link must NOT be consumed as the image
+        // destination — the inline renderer draws image + link instead.
+        assert!(parse_image_line("![a](a.png) [download](b.zip)").is_none());
+    }
+
+    #[test]
+    fn parses_titles_angle_brackets_and_nested_parens() {
+        assert_eq!(
+            parse_image_line(r#"![plot](plot.png "Loss curve")"#),
+            Some(("plot".into(), "plot.png".into()))
+        );
+        assert_eq!(
+            parse_image_line("![plot](<my plot.png> 'title')"),
+            Some(("plot".into(), "my plot.png".into()))
+        );
+        assert_eq!(
+            parse_image_line("![plot](plot.png (curve))"),
+            Some(("plot".into(), "plot.png".into()))
+        );
+        assert_eq!(
+            parse_image_line("![a](my(file).png)"),
+            Some(("a".into(), "my(file).png".into()))
+        );
     }
 
     #[test]
@@ -476,10 +565,14 @@ mod tests {
                 height_px: 64,
             })
         );
-        // Sleep briefly so the mtime strictly advances on filesystems
-        // with second-granular timestamps.
-        std::thread::sleep(std::time::Duration::from_millis(1100));
         write_png(&path, 640, 480);
+        // Bump mtime into the future so the (len, mtime) cache key strictly
+        // advances on filesystems with second-granular timestamps — no sleep.
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(SystemTime::now() + std::time::Duration::from_secs(5)))
+            .expect("set_modified");
         let second = lookup_image(&path).expect("re-sniffs after overwrite");
         assert_eq!(
             second.dimensions,

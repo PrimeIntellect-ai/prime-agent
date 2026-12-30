@@ -168,6 +168,19 @@ fn assemble_breakdown(
             can_spawn: true,
             // A prompt dump renders no delegation-effort layer.
             subagent_effort: None,
+            // A prompt dump reflects what a daemon-born session would
+            // see: the forwarded `PA_CLIENT_IMAGE_PROTOCOL` when set,
+            // otherwise the dump host's own detection.
+            terminal_supports_images: matches!(
+                std::env::var(pa_types::daemon::herdr_env::PA_CLIENT_IMAGE_PROTOCOL_KEY)
+                    .ok()
+                    .as_deref(),
+                Some("kitty" | "iterm2")
+            ) || matches!(
+                pa_types::terminal_image::detect_image_protocol(),
+                pa_types::terminal_image::ImageProtocol::Kitty
+                    | pa_types::terminal_image::ImageProtocol::ITerm2
+            ),
         },
     );
     Ok((breakdown, model_prompts.errors))

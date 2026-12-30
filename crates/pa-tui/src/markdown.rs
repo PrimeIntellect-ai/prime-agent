@@ -66,6 +66,12 @@ pub struct MarkdownStyle {
     /// `(cols, rows)` cell footprint; cached per layout pass so the
     /// render path never re-queries the terminal mid-paint.
     pub(crate) image_cell_px: (u16, u16),
+    /// Max row height for a pixel-mode image block, bounded by the
+    /// available chat viewport (minus one row for the caption). The
+    /// chat row builder sets this from the window height so a tall
+    /// image on a short terminal shrinks instead of reserving rows
+    /// that `collect_frame_image_placements` would reject.
+    pub(crate) image_max_rows: u16,
 }
 
 impl Default for MarkdownStyle {
@@ -106,6 +112,7 @@ impl MarkdownStyle {
             enable_image_blocks: false,
             image_protocol: None,
             image_cell_px: (10, 20),
+            image_max_rows: 20,
         }
     }
 }

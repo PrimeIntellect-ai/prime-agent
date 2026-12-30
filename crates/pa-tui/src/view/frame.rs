@@ -39,7 +39,15 @@ impl AgentView {
         self.frame_image_placements = if self.overlay.is_some() {
             Vec::new()
         } else {
-            collect_frame_image_placements(&frame, &self.window_range())
+            let mut range = self.window_range();
+            // When the paused-viewport follow hint composites onto the
+            // last chat row (see `render_frame_inner`), exclude that
+            // row from the placement range so the image never paints
+            // over the hint and makes it unreadable.
+            if !self.following && !self.window_shows_tail {
+                range.end = range.end.saturating_sub(1);
+            }
+            collect_frame_image_placements(&frame, &range)
         };
         // The composed frame is the click surface (TS `hyperlinkAt` reads the last painted
         // frame's OSC 8 sequences): one scan serves every pane.
@@ -428,7 +436,7 @@ fn collect_frame_image_placements(
 ) -> Vec<crate::terminal_image::ScreenImagePlacement> {
     let mut out = Vec::new();
     for (row_idx, line) in frame.iter().enumerate() {
-        let Some(placement) = crate::terminal_image::line_placement(line) else {
+        let Some((span_idx, placement)) = crate::terminal_image::line_placement_at(line) else {
             continue;
         };
         let rows = placement.rows as usize;
@@ -437,15 +445,23 @@ fn collect_frame_image_placements(
         if row_idx < chat_window.start || row_idx + rows > chat_window.end {
             continue;
         }
+        // Assistant Markdown rows carry a one-column left margin before
+        // the image's blank cells (see `render_markdown_block`). The paint
+        // uses the visible width of spans before the marker as the
+        // image's column, so the image aligns with its reserved cells
+        // instead of overwriting the margin at column 0.
+        let screen_x: usize = line[..span_idx]
+            .iter()
+            .map(|span| str_width(&span.content))
+            .sum();
         out.push(crate::terminal_image::ScreenImagePlacement {
             path: placement.path,
             identity: placement.identity,
             mime_type: placement.mime_type,
             cols: placement.cols,
             rows: placement.rows,
-            #[allow(clippy::cast_possible_truncation)]
-            screen_y: row_idx as u16,
-            screen_x: 0,
+            screen_y: u16::try_from(row_idx).unwrap_or(u16::MAX),
+            screen_x: u16::try_from(screen_x).unwrap_or(u16::MAX),
         });
     }
     out

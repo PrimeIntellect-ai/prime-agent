@@ -72,6 +72,7 @@ impl AgentView {
                     self.show_images,
                     self.image_protocol,
                     self.image_cell_px,
+                    self.image_max_rows(),
                     link_base_url.as_ref(),
                     caches.get(&index).unwrap_or(&empty),
                 )

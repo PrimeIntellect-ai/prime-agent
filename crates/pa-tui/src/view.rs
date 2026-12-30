@@ -168,6 +168,13 @@ pub struct AgentView {
     /// since the last frame, so a transcript-scale frame pays full layout once per entry/detail.
     entry_layout: Vec<[Option<EntryLayout>; 3]>,
     entry_heights: Vec<[Option<(bool, usize)>; 3]>,
+    /// One per chat entry: the fingerprint of the on-disk images the
+    /// entry's text references (a stable hash of `(path, len, mtime)`
+    /// for every standalone Markdown image line). Entries without
+    /// `![` carry `0`; the layout pass invalidates an entry when this
+    /// fingerprint changes so an image that appeared, disappeared, or
+    /// was overwritten on disk refreshes its cached layout rows.
+    entry_image_fingerprints: Vec<u64>,
     sparse_window: Option<lazy::SparseWindow>,
     sparse_enabled: bool,
     /// The height of the entry an in-place mutation is about to change:
@@ -437,6 +444,7 @@ impl AgentView {
             toasts: crate::toast::Toasts::default(),
             entry_layout: Vec::new(),
             entry_heights: Vec::new(),
+            entry_image_fingerprints: Vec::new(),
             sparse_window: None,
             sparse_enabled: true,
             sparse_entries: std::collections::BTreeSet::new(),
@@ -506,6 +514,7 @@ impl AgentView {
         self.pending_handoff = None;
         self.chat.push(entry);
         self.entry_layout.push([None, None, None]);
+        self.entry_image_fingerprints.push(0);
         self.sparse_note_append();
     }
 
@@ -529,6 +538,7 @@ impl AgentView {
         self.toggled_diffs.remove(&index);
         self.entry_heights.pop();
         self.entry_layout.pop();
+        self.entry_image_fingerprints.pop();
         self.chat.pop()
     }
 
@@ -720,6 +730,8 @@ impl AgentView {
             range.clone(),
             std::iter::repeat_n([None, None, None], inserted),
         );
+        self.entry_image_fingerprints
+            .splice(range.clone(), std::iter::repeat_n(0, inserted));
         self.chat.splice(range, entries);
     }
 
@@ -745,6 +757,7 @@ impl AgentView {
         self.chat.clear();
         self.entry_layout.clear();
         self.entry_heights.clear();
+        self.entry_image_fingerprints.clear();
         self.md_caches.borrow_mut().clear();
         self.pending_bash.clear();
         self.older_history_loading = false;
@@ -859,6 +872,16 @@ impl AgentView {
     /// least one.
     pub fn page_size(&self) -> usize {
         self.window_rows.saturating_sub(1).max(1)
+    }
+
+    /// The pixel-mode image row cap for this pane: the chat viewport
+    /// height minus one row for the caption, hard-capped at 20.
+    /// Returns 0 when the viewport has not been sized yet (the layout
+    /// pass runs with the inert default). Below 2, the placement helper
+    /// falls back to the one-line metadata row.
+    #[must_use]
+    pub fn image_max_rows(&self) -> u16 {
+        u16::try_from(self.window_rows.saturating_sub(1).min(20)).unwrap_or(u16::MAX)
     }
 
     pub fn is_following(&self) -> bool {

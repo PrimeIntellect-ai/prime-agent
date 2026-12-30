@@ -157,11 +157,20 @@ pub fn get_image_dimensions_prefix(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(prefix)
         .ok()?;
+    get_image_dimensions_bytes(&bytes, mime_type)
+}
+
+/// Decode pixel dimensions directly from a raw image byte prefix
+/// (the Markdown image sniff path already reads the first 4 KiB for
+/// mime detection, so it decodes dimensions from the same buffer
+/// without re-encoding through base64).
+#[must_use]
+pub fn get_image_dimensions_bytes(bytes: &[u8], mime_type: &str) -> Option<ImageDimensions> {
     match mime_type {
-        "image/png" => png_dimensions(&bytes),
-        "image/jpeg" => jpeg_dimensions(&bytes),
-        "image/gif" => gif_dimensions(&bytes),
-        "image/webp" => webp_dimensions(&bytes),
+        "image/png" => png_dimensions(bytes),
+        "image/jpeg" => jpeg_dimensions(bytes),
+        "image/gif" => gif_dimensions(bytes),
+        "image/webp" => webp_dimensions(bytes),
         _ => None,
     }
 }
@@ -185,53 +194,13 @@ pub fn image_fallback(
     format!("[Image: {}]", parts.join(" "))
 }
 
-/// Which inline image graphics protocol the current terminal supports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ImageProtocol {
-    /// Kitty Graphics Protocol (`\x1b_G...`); PNG only in this port.
-    Kitty,
-    /// iTerm2 inline-image escape (`\x1b]1337;File=...`); PNG / JPEG / GIF / WebP.
-    ITerm2,
-    /// No inline graphics; the metadata placeholder renders instead.
-    None,
-}
-
-/// Detect the inline image protocol the host terminal supports. The
-/// `PA_IMAGE_PROTOCOL` env override (`kitty`/`iterm2`/`off`/`none`)
-/// wins for debugging and tests; otherwise the standard env markers for
-/// each supported terminal pick the protocol.
-#[must_use]
-pub fn detect_image_protocol() -> ImageProtocol {
-    if let Ok(value) = std::env::var("PA_IMAGE_PROTOCOL") {
-        return match value.trim().to_ascii_lowercase().as_str() {
-            "kitty" => ImageProtocol::Kitty,
-            "iterm2" | "iterm" => ImageProtocol::ITerm2,
-            _ => ImageProtocol::None,
-        };
-    }
-    // Inside tmux or GNU screen, inherited outer TERM_PROGRAM / KITTY_WINDOW_ID
-    // vars would emit raw graphics escapes without multiplexer passthrough.
-    if std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some() {
-        return ImageProtocol::None;
-    }
-    if std::env::var_os("KITTY_WINDOW_ID").is_some()
-        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
-    {
-        return ImageProtocol::Kitty;
-    }
-    let term_program = std::env::var("TERM_PROGRAM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match term_program.as_str() {
-        "kitty" | "ghostty" | "wezterm" | "rex" => return ImageProtocol::Kitty,
-        "iterm.app" => return ImageProtocol::ITerm2,
-        _ => {}
-    }
-    if std::env::var_os("ITERM_SESSION_ID").is_some() {
-        return ImageProtocol::ITerm2;
-    }
-    ImageProtocol::None
-}
+// `ImageProtocol` and `detect_image_protocol` live in `pa-types` so
+// the detector is shared by pa-tui, pa-cli, pa-daemon, and pa-core;
+// the re-exports here keep existing `crate::terminal_image::...` call
+// sites and tests building unchanged.
+pub use pa_types::terminal_image::{
+    detect_image_protocol, detect_image_protocol_from_env, ImageProtocol,
+};
 
 /// Whether `protocol` can render the given mime type natively. Kitty
 /// decodes PNG via `f=100`; iTerm2 accepts any of the four supported
@@ -268,16 +237,28 @@ pub fn terminal_cell_px() -> (u16, u16) {
 /// size `(width, height)` painted within `content_width` columns
 /// (clamped to 80) and at most 20 rows, preserving aspect ratio.
 #[must_use]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn image_cell_size(
     width_px: u32,
     height_px: u32,
     content_width: usize,
     cell_px: (u16, u16),
 ) -> (u16, u16) {
-    #[allow(clippy::cast_possible_truncation)]
-    let max_cols = content_width.clamp(1, 80) as u32;
-    let max_rows: u32 = 20;
+    image_cell_size_bounded(width_px, height_px, content_width, cell_px, 20)
+}
+
+/// [`image_cell_size`] with a caller-chosen max-rows cap: the chat
+/// pass passes the available viewport height (minus one for the
+/// caption) so a tall image shrinks down to fit a short terminal.
+#[must_use]
+pub fn image_cell_size_bounded(
+    width_px: u32,
+    height_px: u32,
+    content_width: usize,
+    cell_px: (u16, u16),
+    max_rows_cap: u16,
+) -> (u16, u16) {
+    let max_cols: u32 = u32::try_from(content_width.clamp(1, 80)).unwrap_or(80);
+    let max_rows: u32 = u32::from(max_rows_cap.max(1));
     let cell_w = u32::from(cell_px.0).max(1);
     let cell_h = u32::from(cell_px.1).max(1);
     let nat_cols = width_px.div_ceil(cell_w).max(1);
@@ -286,13 +267,32 @@ pub fn image_cell_size(
     let scale_x = f64::from(nat_cols) / f64::from(max_cols);
     let scale_y = f64::from(nat_rows) / f64::from(max_rows);
     let scale = scale_x.max(scale_y).max(1.0);
-    let cols = (f64::from(nat_cols) / scale)
+    let cols_f = (f64::from(nat_cols) / scale)
         .round()
-        .clamp(1.0, f64::from(max_cols)) as u32;
-    let rows = (f64::from(nat_rows) / scale)
+        .clamp(1.0, f64::from(max_cols));
+    let rows_f = (f64::from(nat_rows) / scale)
         .round()
-        .clamp(1.0, f64::from(max_rows)) as u32;
-    (cols as u16, rows as u16)
+        .clamp(1.0, f64::from(max_rows));
+    // `clamp` keeps both inside `u16::MAX` so these truncations are
+    // exact (and documented by the clamp above).
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamp bounds cols/rows to u16-fitting positive f64 values"
+    )]
+    let cols = cols_f as u32;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamp bounds cols/rows to u16-fitting positive f64 values"
+    )]
+    let rows = rows_f as u32;
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "max_cols/max_rows clamp both to at most u16::MAX"
+    )]
+    let out = (cols as u16, rows as u16);
+    out
 }
 
 /// The Kitty "delete all placements" escape: stop existing placements
@@ -413,8 +413,7 @@ pub(crate) fn encode_placement_marker(placement: &PendingImagePlacement) -> Stri
         "image/webp" => 3,
         _ => 0,
     };
-    let path_string = placement.path.to_string_lossy();
-    let path_bytes = path_string.as_bytes();
+    let path_bytes = encode_path_bytes(&placement.path);
     let mut record = Vec::with_capacity(4 + 2 + 2 + 1 + 8 + 8 + 4 + 2 + path_bytes.len());
     record.extend_from_slice(b"PIMG");
     record.extend_from_slice(&placement.cols.to_le_bytes());
@@ -423,12 +422,63 @@ pub(crate) fn encode_placement_marker(placement: &PendingImagePlacement) -> Stri
     record.extend_from_slice(&placement.identity.len.to_le_bytes());
     record.extend_from_slice(&placement.identity.mtime_secs.to_le_bytes());
     record.extend_from_slice(&placement.identity.mtime_nanos.to_le_bytes());
-    #[allow(clippy::cast_possible_truncation)]
-    let path_len = path_bytes.len().min(u16::MAX as usize) as u16;
+    let path_len = u16::try_from(path_bytes.len()).unwrap_or(u16::MAX);
     record.extend_from_slice(&path_len.to_le_bytes());
     record.extend_from_slice(&path_bytes[..path_len as usize]);
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&record);
     format!("{PLACEMENT_MARKER_PREFIX}{encoded}{PLACEMENT_MARKER_TERMINATOR}")
+}
+
+/// Encode a path losslessly for the intra-process placement marker:
+/// Unix raw bytes on Unix, little-endian u16 wide chars on Windows,
+/// and UTF-8 fallback elsewhere. The decode is the exact inverse,
+/// so a non-UTF-8 path round-trips byte-for-byte (the lossy
+/// `to_string_lossy` replacement would otherwise rewrite the path
+/// and the paint read would miss the file).
+#[must_use]
+fn encode_path_bytes(path: &std::path::Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut out = Vec::with_capacity(path.as_os_str().len() * 2);
+        for unit in path.as_os_str().encode_wide() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+#[must_use]
+fn decode_path_bytes(bytes: &[u8]) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let wide: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(&wide))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 /// Decode a placement marker whose APC body is the given base64
@@ -469,11 +519,10 @@ pub(crate) fn decode_placement_marker(body_b64: &str) -> Option<PendingImagePlac
         3 => "image/webp",
         _ => "image/png",
     };
-    // UTF-8 path reconstruction is the portable path: in practice every path reaching the
-    // placement marker is already UTF-8 (resolved through `url::Url::to_file_path`/the
-    // markdown source), so the lossy fallback preserves identity for every realistic path
-    // without the `-F unsafe-code` violation the pa-tui crate enforces.
-    let path = std::path::PathBuf::from(String::from_utf8_lossy(path_bytes).into_owned());
+    // The decode is the exact inverse of `encode_path_bytes` so paths
+    // whose OS representation is not UTF-8 (Unix non-UTF-8 byte paths
+    // or Windows UTF-16 surrogate pairs) round-trip byte-for-byte.
+    let path = decode_path_bytes(path_bytes);
     Some(PendingImagePlacement {
         path,
         identity: ImageIdentity {
@@ -489,11 +538,15 @@ pub(crate) fn decode_placement_marker(body_b64: &str) -> Option<PendingImagePlac
 
 /// Scan a line for a placement marker span (an APC `\x1b_Pi...\x1b\\`
 /// sequence at any position). `None` for a line that has none.
+/// Scan a line for a placement marker span (an APC `\x1b_Pi...\x1b\\`
+/// sequence at any position). Reports the index of the span the marker
+/// lives on, so the caller can measure the visible display width of
+/// every span BEFORE it and paint the image at that column.
 #[must_use]
-pub(crate) fn line_placement(line: &crate::Line) -> Option<PendingImagePlacement> {
-    for span in line {
+pub(crate) fn line_placement_at(line: &crate::Line) -> Option<(usize, PendingImagePlacement)> {
+    for (index, span) in line.iter().enumerate() {
         if let Some(body) = placement_body(&span.content) {
-            return decode_placement_marker(body);
+            return decode_placement_marker(body).map(|placement| (index, placement));
         }
     }
     None
@@ -787,78 +840,6 @@ mod tests {
     }
 
     #[test]
-    fn detect_image_protocol_reads_the_env_override_first() {
-        let keys = [
-            "PA_IMAGE_PROTOCOL",
-            "TMUX",
-            "STY",
-            "KITTY_WINDOW_ID",
-            "GHOSTTY_RESOURCES_DIR",
-            "TERM_PROGRAM",
-            "ITERM_SESSION_ID",
-        ];
-        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
-        for key in &keys {
-            std::env::remove_var(key);
-        }
-        std::env::set_var("PA_IMAGE_PROTOCOL", "kitty");
-        assert_eq!(detect_image_protocol(), ImageProtocol::Kitty);
-        std::env::set_var("PA_IMAGE_PROTOCOL", "iterm2");
-        assert_eq!(detect_image_protocol(), ImageProtocol::ITerm2);
-        std::env::set_var("PA_IMAGE_PROTOCOL", "off");
-        assert_eq!(detect_image_protocol(), ImageProtocol::None);
-        std::env::set_var("PA_IMAGE_PROTOCOL", "none");
-        assert_eq!(detect_image_protocol(), ImageProtocol::None);
-        std::env::remove_var("PA_IMAGE_PROTOCOL");
-
-        std::env::set_var("KITTY_WINDOW_ID", "1");
-        assert_eq!(detect_image_protocol(), ImageProtocol::Kitty);
-        std::env::remove_var("KITTY_WINDOW_ID");
-
-        std::env::set_var("GHOSTTY_RESOURCES_DIR", "/tmp");
-        assert_eq!(detect_image_protocol(), ImageProtocol::Kitty);
-        std::env::remove_var("GHOSTTY_RESOURCES_DIR");
-
-        for program in ["kitty", "Ghostty", "WEZTERM", "rex"] {
-            std::env::set_var("TERM_PROGRAM", program);
-            assert_eq!(
-                detect_image_protocol(),
-                ImageProtocol::Kitty,
-                "program: {program}"
-            );
-        }
-        std::env::set_var("TERM_PROGRAM", "iTerm.app");
-        assert_eq!(detect_image_protocol(), ImageProtocol::ITerm2);
-        std::env::remove_var("TERM_PROGRAM");
-
-        std::env::set_var("ITERM_SESSION_ID", "w0t0p0");
-        assert_eq!(detect_image_protocol(), ImageProtocol::ITerm2);
-        std::env::remove_var("ITERM_SESSION_ID");
-
-        // Inside tmux or GNU screen, inherited outer terminal env vars must
-        // not emit raw graphics escapes unless PA_IMAGE_PROTOCOL overrides.
-        std::env::set_var("TERM_PROGRAM", "rex");
-        std::env::set_var("TMUX", "/tmp/tmux-1000/default,123,0");
-        assert_eq!(detect_image_protocol(), ImageProtocol::None);
-        std::env::set_var("PA_IMAGE_PROTOCOL", "kitty");
-        assert_eq!(detect_image_protocol(), ImageProtocol::Kitty);
-        std::env::remove_var("PA_IMAGE_PROTOCOL");
-        std::env::remove_var("TMUX");
-        std::env::set_var("STY", "1234.pts-0.host");
-        assert_eq!(detect_image_protocol(), ImageProtocol::None);
-        std::env::remove_var("STY");
-        std::env::remove_var("TERM_PROGRAM");
-
-        assert_eq!(detect_image_protocol(), ImageProtocol::None);
-        for (key, value) in saved {
-            match value {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-
-    #[test]
     fn protocol_supports_matches_each_terminals_native_formats() {
         assert!(protocol_supports(ImageProtocol::Kitty, "image/png"));
         for mime in ["image/jpeg", "image/gif", "image/webp"] {
@@ -948,13 +929,39 @@ mod tests {
         // The marker has zero visible width (`escape_len` reads past the APC).
         assert_eq!(crate::width::str_width(&marker), 0);
         let line = vec![crate::Span::raw(marker), crate::Span::raw(" ".repeat(10))];
-        let decoded = line_placement(&line).expect("decoded placement");
+        let (_, decoded) = line_placement_at(&line).expect("decoded placement");
         assert_eq!(decoded, placement);
     }
 
     #[test]
     fn line_placement_returns_none_without_a_marker() {
         let line = vec![crate::Span::raw("plain row")];
-        assert!(line_placement(&line).is_none());
+        assert!(line_placement_at(&line).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn placement_marker_roundtrips_non_utf8_unix_path() {
+        use std::os::unix::ffi::OsStringExt;
+        // A byte sequence that is not valid UTF-8 — the TS/Rust `to_string_lossy`
+        // path would replace these bytes with U+FFFD, so the decoded path would
+        // name a different file than the one the layout reserved for.
+        let raw = b"/tmp/plot-\xff\xfe-loss.png".to_vec();
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(raw));
+        let placement = PendingImagePlacement {
+            path: path.clone(),
+            identity: ImageIdentity {
+                len: 42,
+                mtime_secs: 0,
+                mtime_nanos: 0,
+            },
+            mime_type: "image/png",
+            cols: 10,
+            rows: 3,
+        };
+        let marker = encode_placement_marker(&placement);
+        let line = vec![crate::Span::raw(marker)];
+        let (_, decoded) = line_placement_at(&line).expect("decoded placement");
+        assert_eq!(decoded.path, path);
     }
 }

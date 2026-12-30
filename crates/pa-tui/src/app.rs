@@ -336,13 +336,32 @@ pub(crate) fn draw(
     // writes over them. The diff against the last cycle skips re-emission when nothing
     // moved (ratatui keeps the blank cells blank, Kitty keeps the image shown).
     let current_placements = view.frame_image_placements().to_vec();
-    let previous_placements = std::mem::take(&mut view.last_painted_placements);
+    // Pass the cached list by reference so a paint error leaves it in
+    // place — the next successful paint can still diff against what the
+    // terminal actually shows, otherwise an intermittent error would
+    // skip a repaint that moved placements.
     let painted_placements = crate::terminal_image::paint_image_placements(
         view.image_protocol,
-        &previous_placements,
+        &view.last_painted_placements,
         &current_placements,
     )?;
+    // `paint_image_placements` moves the terminal cursor to each image
+    // when placements actually change. Restore the editor caret so
+    // `showHardwareCursor` and IME composition anchor at the input
+    // position, not the last image origin.
+    let placements_changed = painted_placements != view.last_painted_placements;
     view.last_painted_placements = painted_placements;
+    if placements_changed {
+        if let Some((row, col)) = cursor {
+            if row < height && col < width {
+                use crossterm::cursor::MoveTo;
+                use std::io::Write as _;
+                let mut out = stdout();
+                crossterm::queue!(out, MoveTo(col as u16, row as u16))?;
+                out.flush()?;
+            }
+        }
+    }
     if mounting {
         // Mode setup flushes stdout, so it must follow the completed first paint.
         crate::enhanced_keys::enable(&mut stdout())?;

@@ -115,7 +115,7 @@ impl crate::suspend::SuspendTerminal for TerminalHandoff<'_> {
     }
 
     fn resume(&mut self) -> Result<()> {
-        self.renderer.resume()
+        self.renderer.resume(self.view)
     }
 }
 
@@ -339,7 +339,7 @@ impl Renderer {
     }
 
     /// Take the terminal back after a suspended client command.
-    pub(super) fn resume(&mut self) -> Result<()> {
+    pub(super) fn resume(&mut self, view: &mut AgentView) -> Result<()> {
         match self {
             Renderer::Terminal { term, mouse, .. } => {
                 // The raw re-arm's `cfmakeraw` write clears IXON - the kernel's one trigger
@@ -361,6 +361,11 @@ impl Renderer {
                 }
                 // A fresh full redraw: the suspended command left arbitrary output behind.
                 term.clear()?;
+                // The suspended command's own output may have overwritten
+                // every image cell on screen; drop the cached list so the
+                // next paint re-emits every placement instead of diffing
+                // against stale state.
+                view.last_painted_placements.clear();
                 Ok(())
             }
             Renderer::Headless { .. } => Ok(()),

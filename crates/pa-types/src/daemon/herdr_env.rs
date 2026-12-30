@@ -21,12 +21,17 @@
 
 use std::collections::BTreeMap;
 
-/// The allowlist of client env vars the Herdr connector consumes (TS
-/// `DAEMON_CLIENT_ENV_KEYS`, plus the connector's own tuning keys). The
-/// tuning keys ride the same allowlist so a pane can tune the debounce
-/// and the retry grace per session — the TS read them from the shared
-/// daemon process env, which the session-scoped port deliberately cannot.
-pub const HERDR_CLIENT_ENV_KEYS: [&str; 7] = [
+/// The allowlist of client env vars the client-env wire consumes.
+/// Herdr contributes most of them (TS `DAEMON_CLIENT_ENV_KEYS`, plus
+/// the connector's own tuning keys). The Herdr tuning keys ride this
+/// allowlist so a pane can tune the debounce and the retry grace per
+/// session — the TS read them from the shared daemon process env,
+/// which the session-scoped port deliberately cannot. The interactive
+/// TUI additionally forwards its detected inline image protocol under
+/// [`PA_CLIENT_IMAGE_PROTOCOL_KEY`] so a daemon booted from `launchd`
+/// (or another terminal) never leaks its stale `TERM_PROGRAM` into
+/// the created session's dynamic system prompt.
+pub const HERDR_CLIENT_ENV_KEYS: [&str; 8] = [
     "HERDR_ENV",
     "HERDR_PANE_ID",
     "HERDR_SOCKET_PATH",
@@ -34,7 +39,14 @@ pub const HERDR_CLIENT_ENV_KEYS: [&str; 7] = [
     "HERDR_WORKSPACE_ID",
     "HERDR_PI_IDLE_DEBOUNCE_MS",
     "HERDR_PI_RETRY_GRACE_MS",
+    PA_CLIENT_IMAGE_PROTOCOL_KEY,
 ];
+
+/// Env key carrying the interactive TUI client's resolved inline image
+/// protocol (`"kitty" | "iterm2" | "none"`) through the daemon wire.
+/// Non-interactive clients (`--print`, RPC, ACP, headless) do not set
+/// it, so the session resolves to `terminal_supports_images = false`.
+pub const PA_CLIENT_IMAGE_PROTOCOL_KEY: &str = "PA_CLIENT_IMAGE_PROTOCOL";
 
 /// Collect the allowlisted vars from a process-env-like source (the
 /// client side of the wire contract: only these keys may travel on the
@@ -130,6 +142,39 @@ mod tests {
                 ("HERDR_PI_IDLE_DEBOUNCE_MS".to_string(), "10".to_string()),
                 ("HERDR_PI_RETRY_GRACE_MS".to_string(), "30".to_string()),
             ])
+        );
+    }
+
+    /// The interactive-TUI image-protocol key rides the same allowlist
+    /// so a daemon session can wire it into the dynamic prompt. An
+    /// empty value never travels (the TUI omits the key instead of
+    /// sending "none" when the probe is skipped).
+    #[test]
+    fn the_image_protocol_key_rides_the_allowlist() {
+        let env = collect_client_env(|key| match key {
+            PA_CLIENT_IMAGE_PROTOCOL_KEY => Some("kitty".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            env,
+            BTreeMap::from([(
+                PA_CLIENT_IMAGE_PROTOCOL_KEY.to_string(),
+                "kitty".to_string()
+            )])
+        );
+        let filtered = filter_client_env(&BTreeMap::from([
+            (
+                PA_CLIENT_IMAGE_PROTOCOL_KEY.to_string(),
+                "iterm2".to_string(),
+            ),
+            ("PRIME_API_KEY".to_string(), "leak".to_string()),
+        ]));
+        assert_eq!(
+            filtered,
+            BTreeMap::from([(
+                PA_CLIENT_IMAGE_PROTOCOL_KEY.to_string(),
+                "iterm2".to_string()
+            )])
         );
     }
 }

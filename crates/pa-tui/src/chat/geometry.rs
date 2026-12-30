@@ -84,6 +84,7 @@ pub(crate) fn assistant_row_count(
     show_images: bool,
     image_protocol: crate::terminal_image::ImageProtocol,
     image_cell_px: (u16, u16),
+    image_max_rows: u16,
     link_base_url: Option<&url::Url>,
     cache: &MarkdownBlockCache,
 ) -> usize {
@@ -94,6 +95,7 @@ pub(crate) fn assistant_row_count(
     md.show_images = show_images;
     md.image_protocol = Some(image_protocol);
     md.image_cell_px = image_cell_px;
+    md.image_max_rows = image_max_rows;
     md.link_base_url = link_base_url.cloned();
     md.enable_image_blocks = true;
     let content_width = width.saturating_sub(2).max(1);

@@ -1176,7 +1176,7 @@ async fn run_interactive_surface(
                                     session.error_row(&format!("{error:#}"), &mut view);
                                     // Try to take the terminal back so the run stays usable; if
                                     // that also fails, the draw below surfaces the broken frame.
-                                    let _ = renderer.resume();
+                                    let _ = renderer.resume(&mut view);
                                 }
                             }
                         }
@@ -1303,6 +1303,11 @@ async fn run_interactive_surface(
                                 view.image_protocol,
                                 crate::terminal_image::terminal_cell_px(),
                             );
+                            // The resize redraw rewrites every cell in the new
+                            // geometry; drop the cached list so the next paint
+                            // re-emits every placement instead of diffing
+                            // against the old coordinate system.
+                            view.last_painted_placements.clear();
                         }
                     }
                     UiInput::WaitIdle { .. } | UiInput::SubmitAndSettle { .. } => {

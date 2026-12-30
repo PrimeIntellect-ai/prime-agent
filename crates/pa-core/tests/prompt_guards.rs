@@ -71,6 +71,7 @@ fn session_options<'a>(
         cell_wait_budget: false,
         can_spawn: false,
         subagent_effort: None,
+        terminal_supports_images: true,
     }
 }
 

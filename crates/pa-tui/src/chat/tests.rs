@@ -941,12 +941,33 @@ fn render_with_protocol(
     image_protocol: crate::terminal_image::ImageProtocol,
     image_cell_px: (u16, u16),
 ) -> (Vec<Line>, usize) {
+    render_with_protocol_cap(
+        message,
+        cwd,
+        width,
+        show_images,
+        image_protocol,
+        image_cell_px,
+        20,
+    )
+}
+
+fn render_with_protocol_cap(
+    message: &AssistantMessage,
+    cwd: &std::path::Path,
+    width: usize,
+    show_images: bool,
+    image_protocol: crate::terminal_image::ImageProtocol,
+    image_cell_px: (u16, u16),
+    image_max_rows: u16,
+) -> (Vec<Line>, usize) {
     let mut md = crate::markdown::MarkdownStyle::from_theme(&theme());
     md.code_block_indent = "  ".to_string();
     md.link_base_url = url::Url::from_directory_path(cwd).ok();
     md.show_images = show_images;
     md.image_protocol = Some(image_protocol);
     md.image_cell_px = image_cell_px;
+    md.image_max_rows = image_max_rows;
     md.enable_image_blocks = true;
     let mut cache = crate::markdown::MarkdownBlockCache::default();
     let rows = crate::chat::render_assistant_with_style(
@@ -968,6 +989,7 @@ fn render_with_protocol(
         show_images,
         image_protocol,
         image_cell_px,
+        image_max_rows,
         url::Url::from_directory_path(cwd).ok().as_ref(),
         &cache,
     );
@@ -1140,8 +1162,16 @@ fn image_cache_refreshes_when_the_file_is_overwritten_in_place() {
         .collect();
     assert!(text.contains("100\u{d7}50"), "initial dims: {text}");
 
-    std::thread::sleep(std::time::Duration::from_millis(1100));
     write_tiny_png(&path, 300, 200);
+    // Bump mtime into the future so the (len, mtime) cache key strictly
+    // advances on filesystems with second-granular timestamps — no sleep.
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|f| {
+            f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        })
+        .expect("set_modified");
     let (rows, _) = render_with_cwd(&message, dir.path(), 80, true);
     let text: String = rows
         .iter()

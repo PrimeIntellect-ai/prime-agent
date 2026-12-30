@@ -1047,3 +1047,63 @@ fn an_assistant_growth_folds_at_its_own_slot() {
         "the paused selection keeps its content while the answer streams"
     );
 }
+
+#[test]
+fn entry_image_fingerprint_changes_when_referenced_file_is_overwritten() {
+    use std::io::Write;
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("plot.png");
+    let write_png = |path: &std::path::Path, width: u32, height: u32| {
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        bytes.extend_from_slice(&[0, 0, 0, 13]);
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let mut file = std::fs::File::create(path).expect("png");
+        file.write_all(&bytes).expect("write png");
+    };
+    write_png(&path, 120, 80);
+    let message = AssistantMessage {
+        blocks: vec![MessageBlock::Text(format!("![plot]({})", path.display()))],
+        has_tool_calls: false,
+        streaming: false,
+        error: None,
+        aborted: false,
+    };
+    let entry = ChatEntry::Assistant(Box::new(message));
+    let base = url::Url::from_directory_path(dir.path()).ok();
+    let first = entry_image_fingerprint(&entry, base.as_ref());
+    assert_ne!(first, 0, "entry with an image line must have a fingerprint");
+
+    // Overwrite the file with different pixel dimensions AND bump mtime
+    // so the (len, mtime) fingerprint strictly advances on any FS.
+    write_png(&path, 480, 240);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|f| {
+            f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        })
+        .expect("set_modified");
+    let second = entry_image_fingerprint(&entry, base.as_ref());
+    assert_ne!(
+        first, second,
+        "fingerprint must change when the file changes"
+    );
+}
+
+#[test]
+fn entry_image_fingerprint_is_zero_for_entries_without_image_syntax() {
+    let message = AssistantMessage {
+        blocks: vec![MessageBlock::Text("just text, no images here".into())],
+        has_tool_calls: false,
+        streaming: false,
+        error: None,
+        aborted: false,
+    };
+    let entry = ChatEntry::Assistant(Box::new(message));
+    assert_eq!(entry_image_fingerprint(&entry, None), 0);
+}

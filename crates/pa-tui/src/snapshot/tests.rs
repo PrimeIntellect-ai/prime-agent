@@ -2480,6 +2480,7 @@ fn empty_and_reasoning_only_length_stop_surface_truncation_diagnostic() {
         true,
         crate::terminal_image::ImageProtocol::None,
         (10, 20),
+        20,
         None,
         &cache,
     );
