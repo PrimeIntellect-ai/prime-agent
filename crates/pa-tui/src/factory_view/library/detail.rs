@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::super::blocks::{block_diagram, LayerNav};
 use super::super::node::NodeFiles;
-use super::super::{parse_run, FactoryRunSnapshot};
+use super::super::{parse_run, FactoryRunSnapshot, ScrollEdge};
 use crate::keybindings::{format_key_text, KeybindingsManager};
 use crate::theme::{Theme, ThemeColor};
 use crate::width::truncate_line;
@@ -77,12 +77,6 @@ fn param_label(param: &Value) -> Option<String> {
 }
 
 /// What a key did to the drill-in.
-#[derive(Clone, Copy)]
-enum ScrollEdge {
-    Top,
-    Bottom,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DetailKey {
     Handled,
@@ -179,17 +173,12 @@ impl DetailView {
 
     fn scroll_active(
         &mut self,
+        total: usize,
         delta: isize,
         edge: Option<ScrollEdge>,
         viewport_rows: usize,
         error: bool,
     ) {
-        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
-        let total = if self.files_open {
-            self.files_document(&theme, self.last_width.get()).len()
-        } else {
-            self.diagram_document(&theme, self.last_width.get()).0.len()
-        };
         let visible = Self::visible_rows(viewport_rows, error, total);
         let max_scroll = total.saturating_sub(visible);
         let current = if self.files_open {
@@ -206,16 +195,13 @@ impl DetailView {
     }
 
     pub(super) fn scroll_by(&mut self, delta: isize, viewport_rows: usize, error: bool) {
-        self.scroll_active(delta, None, viewport_rows, error);
-    }
-
-    fn scroll_to_end(&mut self, bottom: bool, viewport_rows: usize, error: bool) {
-        let edge = if bottom {
-            ScrollEdge::Bottom
+        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let total = if self.files_open {
+            self.files_document(&theme, self.last_width.get()).len()
         } else {
-            ScrollEdge::Top
+            self.diagram_document(&theme, self.last_width.get()).0.len()
         };
-        self.scroll_active(0, Some(edge), viewport_rows, error);
+        self.scroll_active(total, delta, None, viewport_rows, error);
     }
 
     /// One key on the drill-in: ↑/↓ walk the nodes (or scroll the open
@@ -254,7 +240,12 @@ impl DetailView {
             let total = self.files_document(&theme, self.last_width.get()).len();
             let visible = Self::visible_rows(viewport_rows, error, total);
             if to_top || to_bottom {
-                self.scroll_to_end(to_bottom, viewport_rows, error);
+                let edge = if to_bottom {
+                    ScrollEdge::Bottom
+                } else {
+                    ScrollEdge::Top
+                };
+                self.scroll_active(total, 0, Some(edge), viewport_rows, error);
                 return DetailKey::Handled;
             }
             let step = if page_up || page_down { visible } else { 1 } as isize;
@@ -265,7 +256,7 @@ impl DetailView {
             } else {
                 0
             };
-            self.scroll_by(delta, viewport_rows, error);
+            self.scroll_active(total, delta, None, viewport_rows, error);
             return DetailKey::Handled;
         }
         if opens {
@@ -278,7 +269,12 @@ impl DetailView {
         let visible = Self::visible_rows(viewport_rows, error, total);
         let max_scroll = total.saturating_sub(visible);
         if to_top || to_bottom {
-            self.scroll_to_end(to_bottom, viewport_rows, error);
+            let edge = if to_bottom {
+                ScrollEdge::Bottom
+            } else {
+                ScrollEdge::Top
+            };
+            self.scroll_active(total, 0, Some(edge), viewport_rows, error);
             return DetailKey::Handled;
         }
         if page_up || page_down {
@@ -287,7 +283,7 @@ impl DetailView {
             } else {
                 visible as isize
             };
-            self.scroll_by(delta, viewport_rows, error);
+            self.scroll_active(total, delta, None, viewport_rows, error);
             return DetailKey::Handled;
         }
         // ↑/↓ step one layer; Tab/Shift+Tab cycle the layer's parallel

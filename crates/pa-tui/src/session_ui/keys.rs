@@ -112,11 +112,11 @@ impl SessionUi {
                 self.dirty = true;
             } else if let Some(Overlay::Library(page)) = view.overlay.as_mut() {
                 page.scroll_by(delta);
-                self.track_scroll("wheel", false);
+                self.track_scroll("wheel", /*resumed_following*/ false);
                 self.dirty = true;
             } else if let Some(Overlay::Factory { run, .. }) = view.overlay.as_mut() {
                 run.scroll_by(delta);
-                self.track_scroll("wheel", false);
+                self.track_scroll("wheel", /*resumed_following*/ false);
                 self.dirty = true;
             }
             return;

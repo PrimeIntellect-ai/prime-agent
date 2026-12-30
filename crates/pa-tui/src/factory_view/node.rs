@@ -23,6 +23,7 @@ use crate::{Line, Span};
 
 use super::diagram::node_glyph;
 use super::mermaid::{mermaid_block_lines, split_mermaid_fences, FileSegment};
+use super::ScrollEdge;
 
 /// The node reply's malformed-lane error.
 pub const MALFORMED_NODE_REPLY_ERROR: &str = "malformed factory reply (no node document)";
@@ -369,12 +370,6 @@ impl NodeDocument {
 /// The node view's state: the run + state it inspects, the instance
 /// list, the selected instance's document, the template files, and the
 /// scrolls.
-#[derive(Clone, Copy)]
-enum ScrollEdge {
-    Top,
-    Bottom,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeView {
     pub run_id: String,
@@ -642,22 +637,18 @@ impl NodeView {
         self.files_open
     }
 
-    fn scroll_active(&mut self, delta: isize, edge: Option<ScrollEdge>, viewport_rows: usize) {
-        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
-        let width = self.last_viewport.get().map_or(0, |size| size.0);
-        let (total, has_error, current) = if self.files_open {
-            (
-                self.files_document(&theme, width).len(),
-                self.files_error.is_some(),
-                self.files_scroll,
-            )
+    fn scroll_active(
+        &mut self,
+        total: usize,
+        delta: isize,
+        edge: Option<ScrollEdge>,
+        viewport_rows: usize,
+        has_error: bool,
+    ) {
+        let current = if self.files_open {
+            self.files_scroll
         } else {
-            (
-                self.document_lines(Some(&theme), width.saturating_sub(4).max(1))
-                    .len(),
-                self.error.is_some(),
-                self.scroll,
-            )
+            self.scroll
         };
         let visible = visible_rows(viewport_rows, has_error);
         let max_scroll = total.saturating_sub(visible);
@@ -675,16 +666,18 @@ impl NodeView {
     }
 
     pub(crate) fn scroll_by(&mut self, delta: isize, viewport_rows: usize) {
-        self.scroll_active(delta, None, viewport_rows);
-    }
-
-    pub(super) fn scroll_to_end(&mut self, bottom: bool, viewport_rows: usize) {
-        let edge = if bottom {
-            ScrollEdge::Bottom
+        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let width = self.last_viewport.get().map_or(0, |size| size.0);
+        let has_error;
+        let total = if self.files_open {
+            has_error = self.files_error.is_some();
+            self.files_document(&theme, width).len()
         } else {
-            ScrollEdge::Top
+            has_error = self.error.is_some();
+            self.document_lines(Some(&theme), width.saturating_sub(4).max(1))
+                .len()
         };
-        self.scroll_active(0, Some(edge), viewport_rows);
+        self.scroll_active(total, delta, None, viewport_rows, has_error);
     }
 
     /// One key press. Returns `true` when the view handled it.
@@ -696,9 +689,23 @@ impl NodeView {
         let to_top = kb.matches(key, "tui.select.top");
         let to_bottom = kb.matches(key, "tui.select.bottom");
         if self.files_open {
+            let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+            let width = self.last_viewport.get().map_or(0, |size| size.0);
+            let total = self.files_document(&theme, width).len();
             let visible = visible_rows(viewport_rows, self.files_error.is_some());
             if to_top || to_bottom {
-                self.scroll_to_end(to_bottom, viewport_rows);
+                let edge = if to_bottom {
+                    ScrollEdge::Bottom
+                } else {
+                    ScrollEdge::Top
+                };
+                self.scroll_active(
+                    total,
+                    0,
+                    Some(edge),
+                    viewport_rows,
+                    self.files_error.is_some(),
+                );
                 return true;
             }
             let step = if page_up || page_down { visible } else { 1 };
@@ -709,11 +716,13 @@ impl NodeView {
             } else {
                 return false;
             };
-            self.scroll_by(delta, viewport_rows);
-            return true;
-        }
-        if to_top || to_bottom {
-            self.scroll_to_end(to_bottom, viewport_rows);
+            self.scroll_active(
+                total,
+                delta,
+                None,
+                viewport_rows,
+                self.files_error.is_some(),
+            );
             return true;
         }
         if up {
@@ -740,7 +749,19 @@ impl NodeView {
             }
             return true;
         }
-        if page_up || page_down {
+        if page_up || page_down || to_top || to_bottom {
+            let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+            let width = self.last_viewport.get().map_or(0, |size| size.0);
+            let total = self
+                .document_lines(Some(&theme), width.saturating_sub(4).max(1))
+                .len();
+            let edge = if to_top {
+                Some(ScrollEdge::Top)
+            } else if to_bottom {
+                Some(ScrollEdge::Bottom)
+            } else {
+                None
+            };
             let visible = visible_rows(viewport_rows, self.error.is_some());
             let delta = if page_up {
                 -(visible as isize)
@@ -749,7 +770,7 @@ impl NodeView {
             } else {
                 0
             };
-            self.scroll_by(delta, viewport_rows);
+            self.scroll_active(total, delta, edge, viewport_rows, self.error.is_some());
             return true;
         }
         if key == "f" {

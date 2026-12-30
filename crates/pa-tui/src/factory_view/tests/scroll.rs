@@ -42,7 +42,7 @@ fn run_scroll_accumulates_and_returns_to_selection_following() {
     assert_eq!(view.run_scroll.get(), RunScroll::Offset(6));
 
     let (_, _, max, _) = view.run_scroll_geometry(&theme, 90);
-    view.scroll_to_edge(true);
+    view.scroll_to_edge(ScrollEdge::Bottom);
     assert_eq!(view.run_scroll.get(), RunScroll::Offset(max));
     assert!(view
         .render(&theme, 90, &kb)
@@ -91,6 +91,91 @@ fn run_refresh_resize_and_stop_guard_keep_bounded_scroll() {
     assert_eq!(view.run_scroll.get(), armed_offset);
     view.scroll_by(3);
     assert_ne!(view.run_scroll.get(), armed_offset);
+}
+
+#[test]
+fn run_scroll_clamps_when_the_viewport_grows_from_the_bottom() {
+    let mut view = mounted_run();
+    let theme = theme();
+    let kb = kb();
+    let _ = view.render(&theme, 90, &kb);
+    let (_, _, old_max, _) = view.run_scroll_geometry(&theme, 90);
+    assert!(old_max > 0);
+
+    view.scroll_to_edge(ScrollEdge::Bottom);
+    assert_eq!(view.run_scroll.get(), RunScroll::Offset(old_max));
+    view.set_viewport_rows(200);
+
+    let (_, _, new_max, _) = view.run_scroll_geometry(&theme, 90);
+    assert!(new_max < old_max);
+    assert_eq!(view.run_scroll.get(), RunScroll::Offset(new_max));
+}
+
+#[test]
+fn focused_run_change_resets_manual_run_scroll() {
+    let mut view = mounted_run();
+    let theme = theme();
+    let kb = kb();
+    let _ = view.render(&theme, 90, &kb);
+    view.scroll_by(6);
+    assert_eq!(view.run_scroll.get(), RunScroll::Offset(6));
+
+    let mut next_run = view.runs[0].clone();
+    next_run.run_id = "run-second".to_string();
+    let _ = view.apply_runs(vec![next_run]);
+
+    assert_eq!(
+        view.focused_run().map(|run| run.run_id.as_str()),
+        Some("run-second")
+    );
+    assert_eq!(view.run_scroll.get(), RunScroll::FollowSelection);
+}
+
+#[test]
+fn run_wheel_starts_from_the_selected_row_follow_offset() {
+    let mut view = mounted_run();
+    let theme = theme();
+    let kb = kb();
+    let _ = view.render(&theme, 90, &kb);
+    view.select(FactoryRow {
+        run_id: "run-abc12345".to_string(),
+        state_id: Some("stage-10".to_string()),
+    });
+    let (_, follow_start, max, _) = view.run_scroll_geometry(&theme, 90);
+    assert!(follow_start > 0 && follow_start < max);
+
+    view.scroll_by(3);
+
+    assert_eq!(view.run_scroll.get(), RunScroll::Offset(follow_start + 3));
+}
+
+#[test]
+fn clamped_run_arrows_restore_selection_following() {
+    let mut view = mounted_run();
+    let theme = theme();
+    let kb = kb();
+    let _ = view.render(&theme, 90, &kb);
+    let header = view.selected_row().cloned();
+    assert_eq!(view.handle_key("end", &kb), FactoryViewAction::None);
+    assert!(matches!(view.run_scroll.get(), RunScroll::Offset(offset) if offset > 0));
+
+    assert_eq!(view.handle_key("up", &kb), FactoryViewAction::None);
+    assert_eq!(view.selected_row(), header.as_ref());
+    assert_eq!(view.run_scroll.get(), RunScroll::FollowSelection);
+
+    view.select(FactoryRow {
+        run_id: "run-abc12345".to_string(),
+        state_id: Some("stage-19".to_string()),
+    });
+    assert_eq!(view.handle_key("home", &kb), FactoryViewAction::None);
+    assert_eq!(view.run_scroll.get(), RunScroll::Offset(0));
+
+    assert_eq!(view.handle_key("down", &kb), FactoryViewAction::None);
+    assert_eq!(
+        view.selected_row().and_then(|row| row.state_id.as_deref()),
+        Some("stage-19")
+    );
+    assert_eq!(view.run_scroll.get(), RunScroll::FollowSelection);
 }
 
 #[test]

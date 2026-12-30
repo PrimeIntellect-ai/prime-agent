@@ -492,6 +492,12 @@ enum RunScroll {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum ScrollEdge {
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy)]
 enum RunScrollEvent {
     Scroll {
         delta: isize,
@@ -499,7 +505,7 @@ enum RunScrollEvent {
         max: usize,
     },
     Edge {
-        bottom: bool,
+        edge: ScrollEdge,
         max: usize,
     },
     SelectionChanged,
@@ -523,7 +529,10 @@ impl RunScroll {
             (Self::Offset(current), RunScrollEvent::Scroll { delta, max, .. }) => {
                 Self::Offset(bounded_scroll(current, delta, max))
             }
-            (_, RunScrollEvent::Edge { bottom, max }) => Self::Offset(if bottom { max } else { 0 }),
+            (_, RunScrollEvent::Edge { edge, max }) => Self::Offset(match edge {
+                ScrollEdge::Top => 0,
+                ScrollEdge::Bottom => max,
+            }),
             (_, RunScrollEvent::SelectionChanged | RunScrollEvent::FocusedRunChanged)
             | (Self::FollowSelection, RunScrollEvent::Refresh { .. }) => Self::FollowSelection,
             (Self::Offset(current), RunScrollEvent::Refresh { max }) => {
@@ -762,6 +771,15 @@ impl FactoryView {
         );
     }
 
+    fn scroll_run_by(&self, delta: isize, follow_start: usize, max: usize) {
+        self.run_scroll
+            .set(self.run_scroll.get().transition(RunScrollEvent::Scroll {
+                delta,
+                follow_start,
+                max,
+            }));
+    }
+
     /// Scroll the visible run or node document without changing its selected row.
     pub(crate) fn scroll_by(&mut self, delta: isize) {
         if let Some(node) = self.node.as_mut() {
@@ -777,34 +795,17 @@ impl FactoryView {
         let width = self.last_width.get().max(1);
         let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
         let (_, follow_start, max, _) = self.run_scroll_geometry(&theme, width);
-        self.run_scroll
-            .set(self.run_scroll.get().transition(RunScrollEvent::Scroll {
-                delta,
-                follow_start,
-                max,
-            }));
+        self.scroll_run_by(delta, follow_start, max);
     }
 
-    fn scroll_to_edge(&mut self, bottom: bool) {
-        if self.node.is_some() {
-            let viewport_rows = self
-                .viewport_rows
-                .saturating_sub(usize::from(self.error.is_some()));
-            if let Some(node) = self.node.as_mut() {
-                node.scroll_to_end(bottom, viewport_rows);
-            }
-            return;
-        }
-        if self.armed.take().is_some() {
-            return;
-        }
+    fn scroll_to_edge(&mut self, edge: ScrollEdge) {
         let width = self.last_width.get().max(1);
         let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
         let (_, _, max, _) = self.run_scroll_geometry(&theme, width);
         self.run_scroll.set(
             self.run_scroll
                 .get()
-                .transition(RunScrollEvent::Edge { bottom, max }),
+                .transition(RunScrollEvent::Edge { edge, max }),
         );
     }
 
@@ -900,19 +901,24 @@ impl FactoryView {
         let to_top = kb.matches(key, "tui.select.top");
         let to_bottom = kb.matches(key, "tui.select.bottom");
         if to_top || to_bottom {
-            self.scroll_to_edge(to_bottom);
+            let edge = if to_bottom {
+                ScrollEdge::Bottom
+            } else {
+                ScrollEdge::Top
+            };
+            self.scroll_to_edge(edge);
             return FactoryViewAction::None;
         }
         if page_up || page_down {
             let width = self.last_width.get().max(1);
             let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
-            let (_, _, _, page) = self.run_scroll_geometry(&theme, width);
+            let (_, follow_start, max, page) = self.run_scroll_geometry(&theme, width);
             let delta = if page_up {
                 -(page.max(1) as isize)
             } else {
                 page.max(1) as isize
             };
-            self.scroll_by(delta);
+            self.scroll_run_by(delta, follow_start, max);
             return FactoryViewAction::None;
         }
         if kb.matches(key, "tui.select.up") || kb.matches(key, "tui.select.down") {
@@ -973,10 +979,10 @@ impl FactoryView {
                     None => None,
                 },
             });
-        if target.is_some() {
-            self.selected = target;
-            self.selection_changed();
+        if let Some(target) = target {
+            self.selected = Some(target);
         }
+        self.selection_changed();
     }
 
     /// Tab/Shift+Tab: the selected state's layer cycles through its

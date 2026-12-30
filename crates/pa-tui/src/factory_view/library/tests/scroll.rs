@@ -26,8 +26,16 @@ fn list_wheel_and_page_keys_clamp_the_identity_selection() {
         Some("machine-0")
     );
 
+    let body_budget = view.last_list_body_budget.get();
+    assert!(body_budget > 1, "page size must cover multiple rows");
     assert_eq!(view.handle_key("pageDown", &kb()), LibraryViewAction::None);
-    assert_ne!(
+    let page_target = format!("machine-{}", body_budget.min(11));
+    assert_eq!(
+        view.selected_machine().map(|row| row.name.as_str()),
+        Some(page_target.as_str())
+    );
+    assert_eq!(view.handle_key("pageUp", &kb()), LibraryViewAction::None);
+    assert_eq!(
         view.selected_machine().map(|row| row.name.as_str()),
         Some("machine-0")
     );
@@ -99,9 +107,15 @@ fn prompt_python_and_rubric_documents_scroll_to_both_ends() {
         view.scroll_by(-3);
         assert!(plain(&view.render(&theme(), 32, &kb())).contains("START_MARKER"));
         assert_eq!(view.handle_key("pageDown", &kb()), LibraryViewAction::None);
-        assert!(plain(&view.render(&theme(), 32, &kb())).contains("value =") || is_markdown(path));
+        assert!(
+            !plain(&view.render(&theme(), 32, &kb())).contains("START_MARKER"),
+            "{path}: PageDown must leave the document's first marker"
+        );
         assert_eq!(view.handle_key("pageUp", &kb()), LibraryViewAction::None);
-        assert!(plain(&view.render(&theme(), 32, &kb())).contains("START_MARKER"));
+        assert!(
+            plain(&view.render(&theme(), 32, &kb())).contains("START_MARKER"),
+            "{path}: PageUp must return to the document's first marker"
+        );
         for _ in 0..200 {
             view.scroll_by(3);
             if plain(&view.render(&theme(), 32, &kb())).contains("TAIL_MARKER") {
@@ -121,6 +135,27 @@ fn prompt_python_and_rubric_documents_scroll_to_both_ends() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn wheel_up_after_a_larger_viewport_clamps_the_detail_offset_first() {
+    let body = format!(
+        "START_MARKER\n{}\nTAIL_MARKER",
+        (0..40)
+            .map(|index| format!("LINE_{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let mut view = file_view("scripts/design.py", &body);
+    assert_eq!(view.handle_key("end", &kb()), LibraryViewAction::None);
+    assert!(plain(&view.render(&theme(), 32, &kb())).contains("TAIL_MARKER"));
+
+    view.set_viewport_rows(20);
+    view.scroll_by(-3);
+    assert!(
+        !plain(&view.render(&theme(), 32, &kb())).contains("TAIL_MARKER"),
+        "the wheel-up delta starts at the new bottom bound"
+    );
 }
 
 #[test]
