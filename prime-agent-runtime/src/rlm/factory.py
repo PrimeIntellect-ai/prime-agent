@@ -2464,7 +2464,7 @@ class FactoryExecutor:
         except Exception:
             return  # an unreachable roster: the loop's own retry surfaces it
         for row in roster:
-            name = getattr(row, "session_name", None) or ""
+            name = getattr(row, "name", None) or ""
             child_id = getattr(row, "rlm_child_id", None) or ""
             if name not in labels:
                 continue
@@ -2990,7 +2990,7 @@ class FactoryExecutor:
                     if (
                         row is not None
                         and row.settled
-                        and row.status == "done"
+                        and row.status in {"done", "completed"}
                         and row.factory_task_busy is False
                     ):
                         instance.factory_task_activity = "idle"
@@ -2998,7 +2998,7 @@ class FactoryExecutor:
                     if (
                         row is not None
                         and row.settled
-                        and row.status == "done"
+                        and row.status in {"done", "completed"}
                         and row.factory_task_busy is True
                     ):
                         instance.factory_task_activity = "busy"
@@ -3966,7 +3966,7 @@ class FactoryExecutor:
                 resolved.append(
                     RLMChildResult(
                         rlm_child_id=target,
-                        session_name=None,
+                        name=None,
                         session_dir=None,
                         status="error",
                         settled=True,
@@ -5135,7 +5135,7 @@ class FactoryExecutor:
             # otherwise: a second verified death (or an entry a sibling
             # failed first) takes the normal retries/policy path below
         instance.duration_ms = result.duration_ms
-        instance.tool_uses = result.tool_uses or 0
+        instance.tool_uses = result.tool_use_count or 0
         run.settle_count += 1
         run.tool_use_total += instance.tool_uses
         child_reason: str | None = None
@@ -5143,7 +5143,7 @@ class FactoryExecutor:
             child_reason = result.error or f"child settled with status {result.status!r}"
         elif result.status == "cancelled":
             child_reason = "child was cancelled"
-        elif result.status != "done":
+        elif result.status not in {"done", "completed"}:
             child_reason = f"child settled with unexpected status {result.status!r}"
         if child_reason is not None:
             # The exit capture (the M4 class): an exited child's last
@@ -5360,7 +5360,7 @@ class FactoryExecutor:
         # Preserve the verified death as pending; resume admits it for free
         # instead of collecting the deleted child again.
         instance.duration_ms = result.duration_ms
-        instance.tool_uses = result.tool_uses or 0
+        instance.tool_uses = result.tool_use_count or 0
         run.settle_count += 1
         run.tool_use_total += instance.tool_uses
         instance.infra_respawned = True
@@ -6364,7 +6364,7 @@ class FactoryExecutor:
                     if state.spec.get("emit") is not None
                     else None
                 )
-                if result.status == "done" and state.spec.get("emit") is not None and missing:
+                if result.status in {"done", "completed"} and state.spec.get("emit") is not None and missing:
                     if result.factory_task_busy is None and state.lifecycle != "resident":
                         await self._pause_for_unverified_task_activity(run, state, entry, instance)
                         return

@@ -52,10 +52,10 @@ The following programmatic tools are available in the REPL for subagent manageme
 - `rlm.create_session(prompt: str, name: str | None = None, model: str | None = None, thinking: str | None = None, cwd: str | None = None) -> RLMCreateSessionHandle`: creates another depth-0 session; only available to agents at depth 0 backed by a daemon; returns after the session is successfully created and the first prompt sent
 - `rlm.find_models(query: str = '', limit: int = 8) -> list[RLMModel]`
 - `rlm.list_subagents() -> list[RLMSubagent]`: direct child handles
-- `rlm.delete_subagent(target: str | RLMSubagent) -> RLMSubagent`
-- `rlm.rename(new_name: str, *, session_id=None) -> str`: rename the calling session (omit `session_id`) or a direct child (spawn handle, `list_subagents()` row, or session id; never the child's name); names must be unique among siblings, and the renamed session sees a transcript line for the change
-- `rlm.collect(targets=None, *, timeout_ms: int = 0, wait_any: bool = False) -> list[RLMChildResult]`: typed snapshots of direct children (status, settled flag, answer preview, error) without steering anyone; each row also carries optional per-child telemetry — `tool_uses`, `duration_ms`, `input_tokens`, `output_tokens`, `cost_usd`, and swarm-board `board_posts` — `None` until observed; `timeout_ms=0` returns a non-blocking snapshot; a positive timeout blocks only this call until the children settle or the deadline passes; `wait_any=True` (with a positive timeout) returns as soon as the FIRST selected child settles instead of waiting for all of them
-- `rlm.progress_note(message: str) -> dict`: report brief in-flight progress to the parent orchestrator (at most 512 characters, throttled to about one note per 10 seconds); the parent sees notes without needing a reply
+- `rlm.delete_subagent(target: str | RLMSpawnHandle | RLMSubagent | RLMChildResult) -> RLMSubagent`: delete one direct child by id or name, spawn handle, roster row, or collected result row
+- `rlm.rename(new_name: str, *, session_id=None) -> str`: rename the calling session (omit `session_id`) or a direct child (spawn handle, `list_subagents()` row, `collect()` result row, or session id; never the child's name); names must be unique among siblings, and the renamed session sees a transcript line for the change
+- `rlm.collect(targets=None, *, timeout_ms: int = 0, wait_any: bool = False) -> list[RLMChildResult]`: typed snapshots of direct children without steering anyone; `targets` accepts a child name/id, spawn handle, roster row, or collected result row, singly or in a list/tuple; `None` selects every direct child; `timeout_ms=0` returns a non-blocking snapshot; a positive timeout blocks only this call until the children settle or the deadline passes; `wait_any=True` (with a positive timeout) returns as soon as the FIRST selected child settles instead of waiting for all of them
+- `rlm.progress_note(message: str) -> RLMProgressNoteResult`: report brief in-flight progress to the parent orchestrator (at most 512 characters, throttled to about one note per 10 seconds); the result has `accepted: bool` and `retry_after_ms: int | None`; the parent sees notes without needing a reply
 - `RLMSpawnHandle`
   - `rlm_child_id: str`
   - `name: str`
@@ -71,10 +71,36 @@ The following programmatic tools are available in the REPL for subagent manageme
   - `rlm_child_id: str`
   - `active_session_id: str | None`
   - `session_id: str | None`
-  - `session_name: str`
+  - `name: str`
   - `session_dir: Path`
-  - `status: Literal["running", "completed", "error"]`
-  - rows also carry live activity detail (current activity, tool use count, duration, answer preview, latest progress note)
+  - `status: Literal["running", "completed", "error", "cancelled"]`
+  - `activity: RLMSubagentActivity | None`
+  - `tool_use_count: int | None`
+  - `duration_ms: int | None`
+  - `answer_preview: str | None`
+  - `replied_since_task: bool | None`
+  - `progress_note: str | None`
+  - `label: str | None`: distinct from the session `name`
+  - `last_activity_at_ms: int | None`
+  - `activity_stale_ms: int | None`
+- `RLMChildResult`
+  - `rlm_child_id: str`
+  - `name: str | None`
+  - `session_dir: Path | None`
+  - `status: Literal["running", "completed", "error", "cancelled"]`
+  - `settled: bool`
+  - `answer_preview: str | None`
+  - `answer_text: str | None`
+  - `error: str | None`
+  - `duration_ms: int | None`
+  - `tool_use_count: int | None`
+  - `input_tokens: int | None`
+  - `output_tokens: int | None`
+  - `cost_usd: float | None`
+  - `board_posts: int | None`
+  - `replied_since_task: bool | None`
+  - `factory_task_busy: bool | None`
+- Compatibility aliases: `session_name` on `RLMSubagent` and `RLMChildResult`, `tool_uses` on `RLMChildResult`, and `last_activity_at` on `RLMSubagent` are read-only aliases for the canonical fields
 - `RLMModel`
   - `provider: str`
   - `id: str`
@@ -162,14 +188,15 @@ prime-agent compacts automatically when there is only a given number of tokens l
 
 - `compact.run(instructions: str | None = None) -> dict`: schedule a compaction at the next assistant turn boundary
 - `compact.status() -> dict`: context usage & threshold before auto-compaction
-- `rlm.session.messages(start: int = -10, limit: int = 10, *, role: str | tuple[str, ...] = "*", agent=None) -> list[RLMMessage]` / `rlm.session.count(role="*", *, agent=None) -> int`: this session's own transcript on the active branch, or with `agent` a nuclear-family member's (parent, sibling, or child: a name, child id, session id, spawn handle, or `list_subagents()` row), oldest first, including the messages compaction summarized away (each compaction in place as a `compactionSummary` message); `messages` returns `rows[start:][:limit]` (Python slice semantics) of the rows whose role matches `role`, fnmatch globs over `user`, `assistant`, `toolResult`, `custom`, `compactionSummary`, `branchSummary`, `bashExecution`; `count` returns `len(rows)`
+- `rlm.session.messages(start: int = -10, limit: int = 10, *, role: str | tuple[str, ...] = "*", agent: str | RLMSpawnHandle | RLMSubagent | RLMChildResult | None = None) -> list[RLMMessage]` / `rlm.session.count(role="*", *, agent: str | RLMSpawnHandle | RLMSubagent | RLMChildResult | None = None) -> int`: this session's own transcript on the active branch, or with `agent` a nuclear-family member's (parent, sibling, or child: a name, child id, session id, spawn handle, `RLMSubagent` row, or `RLMChildResult` row), oldest first, including the messages compaction summarized away (each compaction in place as a `compactionSummary` message); `messages` returns `rows[start:][:limit]` (Python slice semantics) of the rows whose role matches `role`, fnmatch globs over `user`, `assistant`, `toolResult`, `custom`, `compactionSummary`, `branchSummary`, `bashExecution`; `count` returns `len(rows)`
 - `RLMMessage`
   - `index: int`: the position in `rows` for the same `role`; the page before `msgs` is `messages(max(0, i - k), min(k, i), role=role)` with `i = msgs[0].index`
   - `id: str`: the entry id
   - `role: str`
   - `text: str`: the message's plain text
-  - `timestamp: int | None`: milliseconds since the epoch
+  - `timestamp_ms: int | None`: milliseconds since the epoch
   - `raw: dict`: the stored message, including tool calls and thinking
+- Compatibility alias: `timestamp` on `RLMMessage` is a read-only alias for `timestamp_ms`
 
 ## Goal
 

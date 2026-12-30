@@ -1197,7 +1197,7 @@ impl SupervisorChildSessions {
             rlm_child_id: record.rlm_child_id.clone(),
             active_session_id: Some(record.active_session_id.clone()),
             session_id: record.session_id.clone(),
-            session_name: record.session_name.clone(),
+            name: record.session_name.clone(),
             session_dir: record.session_dir.clone(),
             status: record.roster_status(),
             // Live tool introspection across worker processes is a follow-up;
@@ -1212,7 +1212,7 @@ impl SupervisorChildSessions {
             replied_since_task: Some(record.replied_since_task),
             progress_note: record.progress_note.clone(),
             label: (!record.label.is_empty()).then(|| record.label.clone()),
-            last_activity_at: Some(record.started_at_ms),
+            last_activity_at_ms: Some(record.started_at_ms),
             activity_stale_ms: None,
         }
     }
@@ -1224,9 +1224,9 @@ impl SupervisorChildSessions {
     fn collect_result(record: &ChildRecord, board_posts: Option<u64>) -> RlmChildResult {
         RlmChildResult {
             rlm_child_id: record.rlm_child_id.clone(),
-            session_name: Some(record.session_name.clone()),
+            name: Some(record.session_name.clone()),
             session_dir: Some(record.session_dir.clone()),
-            status: record.run.status(),
+            status: record.roster_status(),
             settled: !record.run.is_running(),
             factory_task_busy: if record.factory {
                 record.factory_task_busy
@@ -1245,7 +1245,7 @@ impl SupervisorChildSessions {
                     .unwrap_or_else(now_ms)
                     .saturating_sub(record.started_at_ms),
             ),
-            tool_uses: record.tool_use_count,
+            tool_use_count: record.tool_use_count,
             input_tokens: record.input_tokens,
             output_tokens: record.output_tokens,
             cost_usd: record.cost_usd,
@@ -1259,7 +1259,7 @@ impl SupervisorChildSessions {
     fn deleted_collect_result(deleted: &DeletedChild) -> RlmChildResult {
         RlmChildResult {
             rlm_child_id: deleted.rlm_child_id.clone(),
-            session_name: Some(deleted.session_name.clone()),
+            name: Some(deleted.session_name.clone()),
             session_dir: Some(deleted.session_dir.clone()),
             status: "cancelled",
             settled: true,
@@ -1268,7 +1268,7 @@ impl SupervisorChildSessions {
             answer_text: None,
             error: Some(deleted.error.clone()),
             duration_ms: Some(now_ms().saturating_sub(deleted.started_at_ms)),
-            tool_uses: None,
+            tool_use_count: None,
             input_tokens: None,
             output_tokens: None,
             cost_usd: None,

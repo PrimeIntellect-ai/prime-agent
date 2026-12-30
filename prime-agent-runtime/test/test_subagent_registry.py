@@ -205,7 +205,7 @@ class RlmSubagentRegistryTest(unittest.TestCase):
             rlm_child_id="sub-a1b2c3d4",
             active_session_id=None,
             session_id="session-child",
-            session_name="api-reviewer",
+            name="api-reviewer",
             session_dir=Path("/tmp/parent/sub-a1b2c3d4"),
             status="running",
         )
@@ -229,6 +229,32 @@ class RlmSubagentRegistryTest(unittest.TestCase):
             "rlm.delete_subagent",
             {"target": "sub-a1b2c3d4"},
         )
+
+    def test_deletes_collected_result_by_child_id(self) -> None:
+        result = rlm_module.RLMChildResult(
+            rlm_child_id="sub-result",
+            name=None,
+            session_dir=None,
+            status="completed",
+            settled=True,
+            answer_preview=None,
+        )
+        host_request = AsyncMock(
+            return_value={
+                "subagent": {
+                    "rlm_child_id": "sub-result",
+                    "active_session_id": None,
+                    "session_id": None,
+                    "session_name": "worker-result",
+                    "session_dir": "/tmp/sub-result",
+                    "status": "completed",
+                }
+            }
+        )
+        with patch.object(rlm_module, "host_request", host_request):
+            row = asyncio.run(rlm_module.delete_subagent(result))
+        self.assertEqual(row.name, "worker-result")
+        host_request.assert_awaited_once_with("rlm.delete_subagent", {"target": "sub-result"})
 
     def test_deletes_subagent_by_spawn_handle(self) -> None:
         handle = rlm_module.RLMSpawnHandle(
@@ -266,7 +292,7 @@ class RlmSubagentRegistryTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "target must not be empty"):
             asyncio.run(rlm_module.delete_subagent("   "))
-        with self.assertRaisesRegex(TypeError, "target must be RLMSpawnHandle, RLMSubagent, or str"):
+        with self.assertRaisesRegex(TypeError, "target must be RLMSpawnHandle, RLMSubagent, RLMChildResult, or str"):
             asyncio.run(rlm_module.delete_subagent(123))
 
     def test_rename_dispatches_self_and_child_selectors(self) -> None:
@@ -289,6 +315,22 @@ class RlmSubagentRegistryTest(unittest.TestCase):
             asyncio.run(rlm_module.rename("bench-runner", session_id=123))
         with self.assertRaisesRegex(TypeError, "new_name must be str"):
             asyncio.run(rlm_module.rename(5))
+
+    def test_rename_accepts_collected_result(self) -> None:
+        result = rlm_module.RLMChildResult(
+            rlm_child_id="sub-result",
+            name=None,
+            session_dir=None,
+            status="completed",
+            settled=True,
+            answer_preview=None,
+        )
+        host_request = AsyncMock(return_value={"name": "renamed"})
+        with patch.object(rlm_module, "host_request", host_request):
+            self.assertEqual(asyncio.run(rlm_module.rename("renamed", session_id=result)), "renamed")
+        host_request.assert_awaited_once_with(
+            "rlm.rename", {"name": "renamed", "session_id": "sub-result"}
+        )
 
     def test_rejects_invalid_registry_payload(self) -> None:
         host_request = AsyncMock(return_value={"subagents": [{"status": "completed"}]})
@@ -313,7 +355,7 @@ class RlmSubagentRegistryTest(unittest.TestCase):
         )
 
         with patch.object(rlm_module, "host_request", host_request):
-            with self.assertRaisesRegex(RuntimeError, "missing session_name"):
+            with self.assertRaisesRegex(RuntimeError, "missing name"):
                 asyncio.run(rlm_module.list_subagents())
 
 
@@ -484,6 +526,53 @@ class RlmSubagentExtrasTest(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, pattern):
                         asyncio.run(rlm_module.list_subagents())
 
+    def test_prefers_canonical_name_and_millisecond_fields(self) -> None:
+        host_request = AsyncMock(
+            return_value={
+                "subagents": [
+                    {
+                        "rlm_child_id": "sub-canonical",
+                        "active_session_id": None,
+                        "session_id": None,
+                        "name": "worker-name",
+                        "session_name": "legacy-name",
+                        "session_dir": "/tmp/sub-canonical",
+                        "status": "running",
+                        "label": "task label",
+                        "last_activity_at_ms": 0,
+                        "last_activity_at": 99,
+                        "activity_stale_ms": 12,
+                    }
+                ]
+            }
+        )
+        with patch.object(rlm_module, "host_request", host_request):
+            row = asyncio.run(rlm_module.list_subagents())[0]
+        self.assertEqual(row.name, "worker-name")
+        self.assertEqual(row.session_name, "worker-name")
+        self.assertEqual(row.label, "task label")
+        self.assertEqual(row.last_activity_at_ms, 0)
+        self.assertEqual(row.last_activity_at, 0)
+        self.assertEqual(row.activity_stale_ms, 12)
+
+        for field in ("name", "last_activity_at_ms"):
+            payload = {
+                "rlm_child_id": "sub-invalid-canonical",
+                "active_session_id": None,
+                "session_id": None,
+                "name": "worker",
+                "session_name": "legacy-worker",
+                "session_dir": "/tmp/sub-invalid-canonical",
+                "status": "running",
+                "last_activity_at_ms": 1,
+                "last_activity_at": 2,
+            }
+            payload[field] = "soon" if field == "last_activity_at_ms" else 7
+            host_request = AsyncMock(return_value={"subagents": [payload]})
+            with patch.object(rlm_module, "host_request", host_request):
+                with self.assertRaisesRegex(RuntimeError, "missing name|invalid last_activity_at_ms"):
+                    asyncio.run(rlm_module.list_subagents())
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -529,11 +618,12 @@ class RlmCollectTest(unittest.TestCase):
         self.assertEqual(done.rlm_child_id, "sub-a1b2c3d4")
         self.assertEqual(done.session_name, "worker-a")
         self.assertEqual(done.session_dir, Path("/tmp/parent/sub-a1b2c3d4"))
-        self.assertEqual(done.status, "done")
+        self.assertEqual(done.status, "completed")
         self.assertTrue(done.settled)
         self.assertEqual(done.answer_preview, "task finished cleanly")
         self.assertIsNone(done.error)
         self.assertEqual(done.duration_ms, 4321)
+        self.assertEqual(done.tool_use_count, 3)
         self.assertEqual(done.tool_uses, 3)
         self.assertIsNone(done.input_tokens)
         self.assertIsNone(done.output_tokens)
@@ -571,6 +661,7 @@ class RlmCollectTest(unittest.TestCase):
             results = asyncio.run(rlm_module.rlm.collect())
 
         done = results[0]
+        self.assertEqual(done.tool_use_count, 7)
         self.assertEqual(done.tool_uses, 7)
         self.assertEqual(done.duration_ms, 91_000)
         self.assertEqual(done.input_tokens, 12_345)
@@ -594,6 +685,46 @@ class RlmCollectTest(unittest.TestCase):
             results = asyncio.run(rlm_module.rlm.collect())
         self.assertEqual(results[0].cost_usd, 1.0)
 
+    def test_collect_prefers_canonical_result_fields(self) -> None:
+        host_request = AsyncMock(
+            return_value={
+                "results": [
+                    {
+                        "rlm_child_id": "sub-canonical",
+                        "name": None,
+                        "session_name": "legacy-worker",
+                        "status": "completed",
+                        "settled": True,
+                        "tool_use_count": 0,
+                        "tool_uses": 5,
+                    }
+                ]
+            }
+        )
+        with patch.object(rlm_module, "host_request", host_request):
+            row = asyncio.run(rlm_module.collect())[0]
+        self.assertIsNone(row.name)
+        self.assertIsNone(row.session_name)
+        self.assertEqual(row.tool_use_count, 0)
+        self.assertEqual(row.tool_uses, 0)
+
+    def test_collect_normalizes_legacy_queued_status_without_changing_settled(self) -> None:
+        host_request = AsyncMock(
+            return_value={
+                "results": [
+                    {
+                        "rlm_child_id": "sub-queued",
+                        "status": "queued",
+                        "settled": True,
+                    }
+                ]
+            }
+        )
+        with patch.object(rlm_module, "host_request", host_request):
+            row = asyncio.run(rlm_module.collect())[0]
+        self.assertEqual(row.status, "running")
+        self.assertTrue(row.settled)
+
     def test_collect_parses_legacy_payloads_missing_telemetry(self) -> None:
         # A payload from an older host carries the legacy `tool_use_count`
         # key and no telemetry fields at all.
@@ -616,6 +747,7 @@ class RlmCollectTest(unittest.TestCase):
             results = asyncio.run(rlm_module.rlm.collect())
 
         done = results[0]
+        self.assertEqual(done.tool_use_count, 2)
         self.assertEqual(done.tool_uses, 2)
         self.assertIsNone(done.duration_ms)
         self.assertIsNone(done.input_tokens)
@@ -684,7 +816,7 @@ class RlmCollectTest(unittest.TestCase):
             rlm_child_id="sub-r1",
             active_session_id=None,
             session_id="session-child",
-            session_name="worker-r",
+            name="worker-r",
             session_dir=Path("/tmp/parent/sub-r1"),
             status="running",
         )
@@ -698,6 +830,22 @@ class RlmCollectTest(unittest.TestCase):
             host_request.assert_awaited_once_with(
                 "rlm.collect", {"targets": [expected_selector], "timeout_ms": 0}
             )
+
+    def test_collect_accepts_result_row_without_name(self) -> None:
+        result = rlm_module.RLMChildResult(
+            rlm_child_id="sub-result",
+            name=None,
+            session_dir=None,
+            status="running",
+            settled=False,
+            answer_preview=None,
+        )
+        host_request = AsyncMock(return_value={"results": []})
+        with patch.object(rlm_module, "host_request", host_request):
+            asyncio.run(rlm_module.collect(result))
+        host_request.assert_awaited_once_with(
+            "rlm.collect", {"targets": ["sub-result"], "timeout_ms": 0}
+        )
 
     def test_collect_validates_arguments(self) -> None:
         with self.assertRaisesRegex(TypeError, "timeout_ms"):

@@ -478,7 +478,7 @@ async fn parent_child_agent_message_round_trip_end_to_end() {
         .clone()
         .expect("child active session id");
     let child_session_id = child_row.session_id.clone().expect("child session id");
-    assert_eq!(child_row.session_name, "kid");
+    assert_eq!(child_row.name, "kid");
 
     let own_summary = json!({
         "activeSessionId": parent_active_session_id,
@@ -803,7 +803,7 @@ async fn family_edges_never_cross_families_end_to_end() {
         }
         let roster = children.list_subagents().await.expect("child roster");
         let row = roster.first().expect("one child row");
-        assert_eq!(row.session_name, kid_name);
+        assert_eq!(row.name, kid_name);
         // The spawn row can settle before the first turn's session file lands; wait for it.
         let kid_session_id = row.session_id.clone().expect("child persisted id");
         // The per-child artifact dir IS the rlm child id; do not prefix it again.
@@ -1848,7 +1848,7 @@ async fn family_members_read_each_others_transcripts_end_to_end() {
     let (parent_summary, parent_children, parent_handles, parent_kids) = &families[0];
     let kid_a = parent_kids
         .iter()
-        .find(|row| row.session_name == "kid-a")
+        .find(|row| row.name == "kid-a")
         .expect("kid-a row");
     let kid_a_active = kid_a.active_session_id.clone().expect("kid-a active id");
     let kid_a_session = kid_a.session_id.clone().expect("kid-a session id");

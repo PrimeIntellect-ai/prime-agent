@@ -805,6 +805,81 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(one(events, "result")["text"], "42")
             self.assertEqual(fresh.shutdown(), 0)
 
+    def test_snapshot_restore_migrates_nested_legacy_rlm_dataclasses(self):
+        from pathlib import Path
+        from rlm import RLMChildResult, RLMMessage, RLMSubagent
+        from rlm import repl as repl_module
+
+        def legacy(cls, values):
+            value = object.__new__(cls)
+            vars(value).update(values)
+            return value
+
+        namespace = {
+            "legacy_rows": {
+                "subagent": legacy(
+                    RLMSubagent,
+                    {
+                        "rlm_child_id": "sub-a",
+                        "active_session_id": None,
+                        "session_id": None,
+                        "session_name": "worker-a",
+                        "session_dir": Path("/tmp/sub-a"),
+                        "status": "completed",
+                        "last_activity_at": 1234,
+                        "activity_stale_ms": 4,
+                    },
+                ),
+                "result": legacy(
+                    RLMChildResult,
+                    {
+                        "rlm_child_id": "sub-b",
+                        "session_name": "worker-b",
+                        "session_dir": None,
+                        "status": "done",
+                        "settled": True,
+                        "answer_preview": None,
+                        "tool_uses": 3,
+                    },
+                ),
+                "message": legacy(
+                    RLMMessage,
+                    {
+                        "index": 1,
+                        "id": "entry-1",
+                        "role": "assistant",
+                        "text": "answer",
+                        "timestamp": 4567,
+                        "raw": {"role": "assistant"},
+                    },
+                ),
+            }
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "legacy.dill")
+            manifest = os.path.join(tmp, "legacy.json")
+            saved = repl_module._snapshot_state(
+                namespace,
+                path,
+                manifest,
+                repl_module.DEFAULT_SNAPSHOT_MAX_BYTES,
+                repl_module.DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES,
+                False,
+            )
+            self.assertEqual(saved["saved"], ["legacy_rows"])
+            restored_ns = {}
+            restored = repl_module._restore_state(restored_ns, path)
+            self.assertEqual((restored["restored"], restored["failed"]), (["legacy_rows"], []))
+
+        rows = restored_ns["legacy_rows"]
+        self.assertEqual(rows["subagent"].name, "worker-a")
+        self.assertEqual(rows["subagent"].last_activity_at_ms, 1234)
+        self.assertEqual(rows["result"].name, "worker-b")
+        self.assertEqual(rows["result"].status, "completed")
+        self.assertEqual(rows["result"].tool_use_count, 3)
+        self.assertEqual(rows["message"].timestamp_ms, 4567)
+
     def test_snapshot_skips_off_cell_bash_handles(self):
         # A handle created outside any cell (here: a plain thread) carries no
         # unpicklable cell-task reference, so dill would happily persist its
