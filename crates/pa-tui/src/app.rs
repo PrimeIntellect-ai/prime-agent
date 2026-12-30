@@ -330,36 +330,20 @@ pub(crate) fn draw(
         &view.last_painted_placements,
         &current_placements,
     );
-    // The hardware-cursor restore rides the same sync bracket, AFTER any image
-    // placement moves, so the editor caret lands at the input position and not
-    // at the last image origin regardless of showHardwareCursor.
-    if !show_hardware_cursor {
-        if let Some((row, col)) = cursor {
-            if row < height && col < width {
-                use crossterm::cursor::MoveTo;
-                crossterm::queue!(stdout(), MoveTo(col as u16, row as u16))?;
-            }
+    // The hardware-cursor restore rides the SAME sync bracket, AFTER any image
+    // placement moves, so the editor caret and IME composition anchor land at
+    // the input position in the single committed frame regardless of
+    // showHardwareCursor.
+    if let Some((row, col)) = cursor {
+        if row < height && col < width {
+            use crossterm::cursor::MoveTo;
+            crossterm::queue!(stdout(), MoveTo(col as u16, row as u16))?;
         }
     }
     // Always release the terminal's pending update, including on paint errors.
     crossterm::execute!(stdout(), terminal::EndSynchronizedUpdate)?;
     painted?;
     let painted_placements = paint_placements_result?;
-    if show_hardware_cursor && painted_placements != view.last_painted_placements {
-        // ratatui's `terminal.draw` placed the hardware cursor at the caret
-        // inside the sync bracket, but the image placements may have moved
-        // the terminal's cursor since. Reposition it now that the bracket
-        // has closed so IME composition still anchors at the input position.
-        if let Some((row, col)) = cursor {
-            if row < height && col < width {
-                use crossterm::cursor::MoveTo;
-                use std::io::Write as _;
-                let mut out = stdout();
-                crossterm::queue!(out, MoveTo(col as u16, row as u16))?;
-                out.flush()?;
-            }
-        }
-    }
     view.last_painted_placements = painted_placements;
     if mounting {
         // Mode setup flushes stdout, so it must follow the completed first paint.

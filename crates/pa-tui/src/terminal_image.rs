@@ -715,6 +715,25 @@ impl KittyImageCache {
     /// (possibly evicting the LRU entries past `capacity`) and
     /// returns `is_new = true` so the caller transmits the bytes.
     pub fn ensure(&mut self, path: &std::path::Path, identity: ImageIdentity) -> KittyCacheHit {
+        if let Some(image_id) = self.lookup(path, identity) {
+            return KittyCacheHit {
+                image_id,
+                is_new: false,
+                evicted: Vec::new(),
+            };
+        }
+        let image_id = self.allocate_id();
+        let evicted = self.commit(path, identity, image_id, &[]);
+        KittyCacheHit {
+            image_id,
+            is_new: true,
+            evicted,
+        }
+    }
+
+    /// Look up `(path, identity)` and promote to MRU on hit without
+    /// allocating or evicting on miss.
+    pub fn lookup(&mut self, path: &std::path::Path, identity: ImageIdentity) -> Option<u32> {
         if let Some(pos) = self
             .entries
             .iter()
@@ -723,30 +742,50 @@ impl KittyImageCache {
             if let Some(entry) = self.entries.remove(pos) {
                 let image_id = entry.2;
                 self.entries.push_back(entry);
-                return KittyCacheHit {
-                    image_id,
-                    is_new: false,
-                    evicted: Vec::new(),
-                };
+                return Some(image_id);
             }
         }
+        None
+    }
+
+    /// Allocate the next positive Kitty image id without mutating the
+    /// cached entries; call [`Self::commit`] only after the upload
+    /// succeeds so a failed read or write never poisons the cache.
+    pub fn allocate_id(&mut self) -> u32 {
         let image_id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        image_id
+    }
+
+    /// Commit a successfully-uploaded `(path, identity) -> image_id`
+    /// entry, evicting only LRU entries that are NOT in `pinned`
+    /// (the current frame's visible placements) so a frame with more
+    /// than `capacity` distinct visible images never evicts an image it
+    /// is about to place.
+    pub fn commit(
+        &mut self,
+        path: &std::path::Path,
+        identity: ImageIdentity,
+        image_id: u32,
+        pinned: &[(&std::path::Path, ImageIdentity)],
+    ) -> Vec<u32> {
         let mut evicted = Vec::new();
         while self.entries.len() >= self.capacity {
-            if let Some((_, _, old)) = self.entries.pop_front() {
-                evicted.push(old);
-            } else {
+            let evict_pos = self.entries.iter().position(|(p, id, _)| {
+                !pinned
+                    .iter()
+                    .any(|(pp, pid)| p.as_path() == *pp && *id == *pid)
+            });
+            let Some(pos) = evict_pos else {
                 break;
+            };
+            if let Some((_, _, old)) = self.entries.remove(pos) {
+                evicted.push(old);
             }
         }
         self.entries
             .push_back((path.to_path_buf(), identity, image_id));
-        KittyCacheHit {
-            image_id,
-            is_new: true,
-            evicted,
-        }
+        evicted
     }
 
     /// Drop every entry and emit `kitty_delete_all()` on the caller's
@@ -798,33 +837,38 @@ pub fn paint_image_placements(
 fn paint_kitty_placements(
     out: &mut impl std::io::Write,
     cache: &mut KittyImageCache,
-    previous: &[ScreenImagePlacement],
+    _previous: &[ScreenImagePlacement],
     placements: &[ScreenImagePlacement],
 ) -> std::io::Result<()> {
-    // Upload any still-missing images BEFORE clearing placements so
-    // the atomic frame shows the fresh image the moment its placement
-    // lands (otherwise one frame would show blank cells where the
-    // text cleared the old image but no new image has arrived yet).
+    let pinned: Vec<(&std::path::Path, ImageIdentity)> = placements
+        .iter()
+        .map(|p| (p.path.as_path(), p.identity))
+        .collect();
+    // Upload any still-missing images BEFORE clearing placements, and
+    // commit each id ONLY after both the bounded read and upload write
+    // succeed so a transient failure never leaves a ghost id in cache.
+    let mut resolved: Vec<(&ScreenImagePlacement, u32)> = Vec::with_capacity(placements.len());
     for placement in placements {
-        let hit = cache.ensure(&placement.path, placement.identity);
-        for evicted in hit.evicted {
-            out.write_all(kitty_delete_image(evicted).as_bytes())?;
+        if let Some(image_id) = cache.lookup(&placement.path, placement.identity) {
+            resolved.push((placement, image_id));
+            continue;
         }
-        if hit.is_new {
-            let Some(bytes) = read_image_bytes_bounded(&placement.path) else {
-                continue;
-            };
-            out.write_all(kitty_upload_png(hit.image_id, &bytes).as_bytes())?;
+        let Some(bytes) = read_image_bytes_bounded(&placement.path) else {
+            continue;
+        };
+        let image_id = cache.allocate_id();
+        out.write_all(kitty_upload_png(image_id, &bytes).as_bytes())?;
+        let evicted = cache.commit(&placement.path, placement.identity, image_id, &pinned);
+        for old in evicted {
+            out.write_all(kitty_delete_image(old).as_bytes())?;
         }
+        resolved.push((placement, image_id));
     }
-    // Clear the previously-visible placements once per frame; keeps
-    // the uploaded image store warm so the fresh placements below hit
-    // the uploaded id without re-transmitting bytes.
-    if !previous.is_empty() {
-        out.write_all(kitty_delete_placements().as_bytes())?;
-    }
-    for placement in placements {
-        let hit = cache.ensure(&placement.path, placement.identity);
+    // Always clear prior on-screen placements whenever the placement
+    // set changed (including after a resize cleared `previous`), while
+    // keeping uploaded image data warm in terminal memory (`d=a`).
+    out.write_all(kitty_delete_placements().as_bytes())?;
+    for (placement, image_id) in resolved {
         write!(
             out,
             "\x1b[{row};{col}H",
@@ -833,7 +877,7 @@ fn paint_kitty_placements(
         )?;
         out.write_all(
             kitty_place_uploaded(
-                hit.image_id,
+                image_id,
                 placement.placement_id,
                 placement.cols,
                 placement.rows,
