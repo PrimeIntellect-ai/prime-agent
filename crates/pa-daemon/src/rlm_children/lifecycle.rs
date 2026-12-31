@@ -643,6 +643,11 @@ impl SupervisorChildSessionsInner {
                 if busy {
                     continue;
                 }
+                // If `notify_child_terminated` already claimed terminal
+                // ownership, exit cleanly without duplicating the settle tail.
+                if record.lock().await.terminated_by_supervisor {
+                    return;
+                }
                 // TS records the return before delivering the notice: the
                 // pending edge must be on the parent's ledger before the
                 // notice's follow-up turn mints its own request.
@@ -744,17 +749,21 @@ impl SupervisorChildSessionsInner {
             return;
         };
         let (child_session_id, child_dir) = {
-            let record = record.lock().await;
+            let mut record = record.lock().await;
             // A delete in flight owns this child's terminal edge: the
             // delete records a cancel line, so a watcher that wakes inside
             // the kill window must not append a clean return beside it.
-            if record.retirement.retiring()
+            if record.return_recorded
+                || record.retirement.retiring()
                 || !matches!(
                     record.run.verdict(),
                     Some(RunVerdict::Done | RunVerdict::Error(_))
                 )
             {
                 return;
+            }
+            if record.session_id.is_some() {
+                record.return_recorded = true;
             }
             (record.session_id.clone(), record.session_dir.clone())
         };
@@ -818,7 +827,10 @@ impl SupervisorChildSessionsInner {
             let mut record = record.lock().await;
             // A refinement child's end reaches its parent engine even when
             // it messaged the parent: its final message is the proposal.
-            if record.notice_delivered || (record.replied_since_task && !record.refine_child) {
+            if record.run.is_running()
+                || record.notice_delivered
+                || (record.replied_since_task && !record.refine_child)
+            {
                 return;
             }
             record.notice_delivered = true;
@@ -901,9 +913,27 @@ impl SupervisorChildSessionsInner {
                 &error,
                 now_ms(),
             );
+            let error_for_disk = error.clone();
             record.run.apply(RunEvent::Failed(error));
-            message
+            (
+                message,
+                record.session_dir.clone(),
+                record.rlm_child_id.clone(),
+                error_for_disk,
+            )
         };
+        let (message, session_dir, child_id, error_for_disk) = message;
+        if !session_dir.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::rlm_ledger::record_rlm_subagent_display_error(
+                    Path::new(&session_dir),
+                    &child_id,
+                    &error_for_disk,
+                    None,
+                )
+            })
+            .await;
+        }
         self.emit_child_update(record).await;
         // TS records a failed child's return too (`recordChildReturned` in
         // the thrown-run arm): a child that committed requests before
@@ -929,6 +959,161 @@ impl SupervisorChildSessionsInner {
     /// refinement child's terminal outcome goes to the engine's refine
     /// terminal hook instead: the child's end is its refinement's outcome,
     /// never a conversation turn.
+    pub(super) async fn notify_child_terminated<F>(
+        &self,
+        child_id: &str,
+        active_session_id: &str,
+        session_name: &str,
+        kind: &str,
+        reason: &str,
+        admit_notice: F,
+    ) -> bool
+    where
+        F: FnOnce(CustomMessage) -> bool,
+    {
+        let record = {
+            let children = self.children.lock().await;
+            let mut found = None;
+            for candidate in children.iter() {
+                let guard = candidate.lock().await;
+                if (!child_id.is_empty() && guard.rlm_child_id == child_id)
+                    || (!active_session_id.is_empty()
+                        && guard.active_session_id == active_session_id)
+                {
+                    found = Some(Arc::clone(candidate));
+                    break;
+                }
+            }
+            found
+        };
+        let Some(record) = record else {
+            return false;
+        };
+        let (session_file_for_text, pre_session_dir, pre_child_id) = {
+            let guard = record.lock().await;
+            let file = if guard.answer_captured && guard.answer_preview.is_some() {
+                None
+            } else {
+                guard.session_file.clone().filter(|path| !path.is_empty())
+            };
+            (file, guard.session_dir.clone(), guard.rlm_child_id.clone())
+        };
+        let exit_text = match session_file_for_text {
+            Some(path) => tokio::task::spawn_blocking(move || last_assistant_text_from_file(&path))
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        // Serialize with detached kickoff prompt admission (`rename_lock`) so a
+        // deferred spawn kickoff cannot revive an externally terminated child.
+        let rename_lock = record.lock().await.rename_lock.clone();
+        let (claimed, session_dir, resolved_child_id, is_factory, is_refine, message) = {
+            let _prompt_gate = rename_lock.lock().await;
+            let mut guard = record.lock().await;
+            if !should_mark_error(&guard)
+                || guard.notice_delivered
+                || guard.terminated_by_supervisor
+            {
+                (
+                    false,
+                    pre_session_dir,
+                    pre_child_id,
+                    guard.factory,
+                    guard.refine_child,
+                    None,
+                )
+            } else {
+                guard.notice_delivered = true;
+                guard.terminated_by_supervisor = true;
+                if let Some(text) = exit_text {
+                    if !guard.answer_captured || guard.answer_preview.is_none() {
+                        guard.answer_preview = Some(compact_rlm_text(&text));
+                        guard.answer_text = Some(cap_text(&text, ANSWER_TEXT_MAX_CHARS));
+                        guard.answer_captured = true;
+                    }
+                }
+                guard.run.apply(RunEvent::Failed(reason.to_string()));
+                let effective_name = if guard.session_name.is_empty() {
+                    session_name
+                } else {
+                    guard.session_name.as_str()
+                };
+                let message = if guard.factory || guard.refine_child {
+                    None
+                } else if kind == "exited" {
+                    let notice = RlmChildTerminalNotice::Cancelled {
+                        child_id: guard.rlm_child_id.clone(),
+                        session_name: effective_name.to_string(),
+                        reason: Some(reason.to_string()),
+                    };
+                    Some(create_rlm_child_terminal_notice(&notice, now_ms()))
+                } else {
+                    Some(create_rlm_child_failure_message(
+                        &guard.rlm_child_id,
+                        effective_name,
+                        reason,
+                        now_ms(),
+                    ))
+                };
+                (
+                    true,
+                    guard.session_dir.clone(),
+                    guard.rlm_child_id.clone(),
+                    guard.factory,
+                    guard.refine_child,
+                    message,
+                )
+            }
+        };
+        if !claimed {
+            if !session_dir.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
+                        Path::new(&session_dir),
+                        &resolved_child_id,
+                    );
+                })
+                .await;
+            }
+            return false;
+        }
+        // Mirror `watch_child_settle` ordering: record the return edge and
+        // publish the roster update BEFORE admitting the parent notice (which
+        // can wake an idle parent turn), and admit the notice BEFORE firing
+        // the settle hook.
+        self.record_child_return(&record).await;
+        self.emit_child_update(&record).await;
+        if is_refine && !is_factory {
+            let _ = self.deliver_refine_outcome(&record).await;
+        }
+        let admitted = message.is_some_and(admit_notice);
+        let keep_pending = !admitted && !is_factory && !is_refine;
+        if !session_dir.is_empty() {
+            let reason_owned = reason.to_string();
+            let pending_kind = keep_pending.then(|| kind.to_string());
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::rlm_ledger::record_rlm_subagent_display_error(
+                    Path::new(&session_dir),
+                    &resolved_child_id,
+                    &reason_owned,
+                    pending_kind.as_deref(),
+                );
+                if !keep_pending {
+                    let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
+                        Path::new(&session_dir),
+                        &resolved_child_id,
+                    );
+                }
+            })
+            .await;
+        }
+        self.fire_settle_hook(&record).await;
+        self.settle_notify.notify_waiters();
+        self.retire_refine_child_record(&record).await;
+        admitted
+    }
+
     pub(super) async fn deliver_terminal_notice(
         &self,
         record: &Arc<Mutex<ChildRecord>>,

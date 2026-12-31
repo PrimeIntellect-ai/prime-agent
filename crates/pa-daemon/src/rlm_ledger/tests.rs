@@ -1007,6 +1007,9 @@ fn display_entries_round_trip_and_tombstones_stick() {
         model: Some(json!({"provider": "p", "modelId": "m"})),
         status: "running".into(),
         created_at: 1,
+        error: None,
+        pending_parent_notice: false,
+        pending_parent_notice_kind: None,
     };
     assert!(write_rlm_subagent_display(&entry).unwrap());
     let read = read_rlm_subagent_display(&child_dir).unwrap();
@@ -1035,6 +1038,9 @@ fn display_entry_file_is_owner_only() {
         model: None,
         status: "running".into(),
         created_at: 1,
+        error: None,
+        pending_parent_notice: false,
+        pending_parent_notice_kind: None,
     };
     assert!(write_rlm_subagent_display(&entry).unwrap());
     // The TS display writer creates its temp 0o600; the rename carries

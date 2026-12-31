@@ -199,6 +199,8 @@ struct ChildRecord {
     /// The terminal notice was claimed: exactly one of the settle watcher,
     /// the delete path, or a late natural settle delivers it.
     notice_delivered: bool,
+    terminated_by_supervisor: bool,
+    return_recorded: bool,
     /// A factory state's child: the factory reads its settle through
     /// collect, so no terminal notice reaches the parent conversation.
     factory: bool,
@@ -870,8 +872,34 @@ impl SupervisorChildSessions {
 
     /// Rebuild the children registry from the spawn ledger (a restarted
     /// parent lists its ledger children again).
-    pub async fn reseed_from_ledger(&self) {
-        self.inner.reseed_from_ledger().await;
+    pub async fn reseed_from_ledger(
+        &self,
+    ) -> Vec<(std::path::PathBuf, String, pa_types::session::CustomMessage)> {
+        self.inner.reseed_from_ledger().await
+    }
+
+    pub async fn notify_child_terminated<F>(
+        &self,
+        child_id: &str,
+        active_session_id: &str,
+        session_name: &str,
+        kind: &str,
+        reason: &str,
+        admit_notice: F,
+    ) -> bool
+    where
+        F: FnOnce(pa_types::session::CustomMessage) -> bool,
+    {
+        self.inner
+            .notify_child_terminated(
+                child_id,
+                active_session_id,
+                session_name,
+                kind,
+                reason,
+                admit_notice,
+            )
+            .await
     }
 
     /// The inherited RLM depth bound (TS `getRlmMaxDepthStatus().maxDepth`
@@ -1139,6 +1167,8 @@ impl SupervisorChildSessions {
                 live_observation: None,
                 direct_observation: Arc::new(Mutex::new(())),
                 notice_delivered: false,
+                terminated_by_supervisor: false,
+                return_recorded: false,
                 factory: false,
                 factory_task_busy: None,
                 refine_child: false,
