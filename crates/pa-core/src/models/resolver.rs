@@ -179,6 +179,9 @@ pub fn build_fallback_model(
     };
     model.id = model_id.to_string();
     model.name = model_id.to_string();
+    // Unlisted fallback IDs must not inherit vision/video modalities from a
+    // multimodal template, which would falsely advertise image/video input.
+    model.input = vec![pa_types::ai::ModelInput::Text];
     Some(model)
 }
 
