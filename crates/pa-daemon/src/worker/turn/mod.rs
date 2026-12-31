@@ -82,12 +82,8 @@ impl TurnRunner {
                     inbox_hold = Some(due);
                     None
                 } else if core.steering.front().is_some() {
-                    let has_durable_store = core
-                        .store
-                        .as_ref()
-                        .is_some_and(|store| !store.path.as_os_str().is_empty());
                     let picked = self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline);
-                    if picked.len() > 1 || (!has_durable_store && !picked.is_empty()) {
+                    if picked.len() > 1 {
                         core.unaccepted_turn_tail = Some((
                             Lane::Steering,
                             crate::worker::queue::queue_item_records(&picked)
@@ -98,12 +94,8 @@ impl TurnRunner {
                     }
                     Some((Lane::Steering, picked))
                 } else if core.follow_up.front().is_some() {
-                    let has_durable_store = core
-                        .store
-                        .as_ref()
-                        .is_some_and(|store| !store.path.as_os_str().is_empty());
                     let picked = self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline);
-                    if picked.len() > 1 || (!has_durable_store && !picked.is_empty()) {
+                    if picked.len() > 1 {
                         core.unaccepted_turn_tail = Some((
                             Lane::FollowUp,
                             crate::worker::queue::queue_item_records(&picked)
