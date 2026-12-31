@@ -70,7 +70,7 @@ def is_guaranteed_metadata(path: str) -> bool:
 # The changes job must select without installing Rust or running Cargo.
 WORKSPACE_DEPS = {
     "pa-types": set(),
-    "pa-telemetry": set(),
+    "pa-telemetry": {"pa-types"},
     "pa-ai": {"pa-types"},
     "pa-models": {"pa-ai", "pa-types"},
     "pa-agent": {"pa-ai", "pa-types"},
@@ -145,7 +145,7 @@ def select_crates(rows: list[tuple[str, str]]) -> list[str] | None:
         print("no crate paths in the change list: the full selection runs")
         return None
     # pa-types owns the shared wire vocabulary: run every workspace test for
-    # its changes, including the independent pa-telemetry leaf crate.
+    # its changes, including the independent pa-factory leaf crate.
     if "pa-types" in crates:
         return sorted(WORKSPACE_DEPS)
     # Walk upward through the DAG until no dependent is left unselected.
