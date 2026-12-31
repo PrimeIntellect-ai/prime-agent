@@ -462,3 +462,179 @@ async fn a_retried_turn_broadcasts_one_agent_end_per_run() {
         "no bare agent_end frames: {events:?}"
     );
 }
+
+struct UserAndAssistantEngine {
+    aborted_called: Arc<std::sync::atomic::AtomicBool>,
+    assistant_emitted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SessionEngine for UserAndAssistantEngine {
+    fn run_prompt(
+        &self,
+        _prompt_index: usize,
+        _request: PromptRequest,
+        aborted: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(EngineEvent) -> bool,
+    ) {
+        if !emit(EngineEvent::UserMessage(json!({
+            "role": "user",
+            "content": "unsaved prompt",
+            "timestamp": 1,
+        }))) {
+            return;
+        }
+        if aborted() {
+            return;
+        }
+        self.assistant_emitted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = emit(EngineEvent::AssistantMessage(json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "must not appear" }],
+            "stopReason": "stop",
+            "timestamp": 2,
+        })));
+        let _ = emit(EngineEvent::Done(Ok(())));
+    }
+
+    fn abort_in_flight_turn(&self) {
+        self.aborted_called
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn run_side_question(
+        &self,
+        _request: SideQuestionRequest,
+        _signal: &pa_agent::abort::AbortSignal,
+        _sink: &pa_core::session_engine::side_question::SideQuestionSink,
+    ) -> SideQuestionOutcome {
+        SideQuestionOutcome::Failed {
+            answer: String::new(),
+            error: "unsupported".to_string(),
+        }
+    }
+
+    fn run_compaction(
+        &self,
+        _request: CompactionRequest,
+        _signal: &pa_agent::abort::AbortSignal,
+    ) -> CompactionOutcome {
+        CompactionOutcome::Skipped {
+            message: "nothing to compact".to_string(),
+        }
+    }
+
+    fn run_branch_summary(
+        &self,
+        _request: crate::engine::BranchSummaryRequest,
+        _signal: &pa_agent::abort::AbortSignal,
+    ) -> crate::engine::BranchSummaryOutcome {
+        crate::engine::BranchSummaryOutcome::Failed {
+            error: "unsupported".to_string(),
+        }
+    }
+
+    fn rebuild_session_context(
+        &self,
+        _branch_entries: Vec<pa_types::session::FileEntry>,
+        _goal_reload: pa_core::session_engine::goal_driver::GoalBranchReload,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn transcript_persistence_error_aborts_turn_and_surfaces_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let aborted_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let assistant_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine: Arc<dyn SessionEngine> = Arc::new(UserAndAssistantEngine {
+        aborted_called: Arc::clone(&aborted_called),
+        assistant_emitted: Arc::clone(&assistant_emitted),
+    });
+    let runner = burst_runner(Arc::clone(&engine));
+    let session_path = dir.path().join("persist-fail.jsonl");
+    // Creating a directory at the session file path guarantees EISDIR on append even as root.
+    std::fs::create_dir(&session_path).expect("create dir at session path");
+    let mut store =
+        crate::session_store::SessionFile::create(&dir.path().to_string_lossy(), None, 0);
+    store.path = session_path;
+    runner.core.lock().unwrap().store = Some(store);
+
+    let mut rx = runner.events.subscribe();
+    let (done_tx, done_rx) = oneshot::channel();
+    runner
+        .run_turn(
+            engine,
+            Lane::Steering,
+            vec![QueuedItem {
+                priority: QueuePriority::Human,
+                preview: None,
+                message: "unsaved prompt".to_string(),
+                custom_message: None,
+                agent_message: None,
+                queue_key: None,
+                admission_id: None,
+                images: Vec::new(),
+                queue_visible: true,
+                policy: TurnPolicy::Queued,
+                forced_batch: false,
+                done: Some(TurnWaiter::Settled(done_tx)),
+            }],
+        )
+        .await;
+
+    let settle = done_rx.await.expect("turn settle outcome");
+    match settle {
+        TurnSettle::Failed(message) => {
+            assert!(
+                message.contains("Failed to persist session transcript (message)"),
+                "unexpected failure message: {message}"
+            );
+        }
+        other => panic!("expected TurnSettle::Failed, got {other:?}"),
+    }
+    assert!(aborted_called.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!assistant_emitted.load(std::sync::atomic::Ordering::SeqCst));
+    {
+        let core = runner.core.lock().unwrap();
+        assert!(!core.turn_completed);
+        assert!(
+            core.last_turn_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Failed to persist session transcript (message)")),
+            "last_turn_error missing: {:?}",
+            core.last_turn_error
+        );
+    }
+
+    let mut saw_turn_end_error = false;
+    let mut saw_agent_end = false;
+    while let Ok(frame) = rx.try_recv() {
+        let Ok(parsed) = serde_json::from_slice::<Value>(&frame.payload) else {
+            continue;
+        };
+        let Some(event) = parsed.get("event") else {
+            continue;
+        };
+        if event.get("type").and_then(Value::as_str) == Some("turn_end")
+            && event
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.contains("Failed to persist session transcript (message)"))
+        {
+            saw_turn_end_error = true;
+        }
+        if event.get("type").and_then(Value::as_str) == Some("agent_end") {
+            saw_agent_end = true;
+        }
+    }
+    assert!(
+        saw_turn_end_error,
+        "expected turn_end event with persistence error"
+    );
+    assert!(
+        saw_agent_end,
+        "expected agent_end event after persistence failure"
+    );
+}
