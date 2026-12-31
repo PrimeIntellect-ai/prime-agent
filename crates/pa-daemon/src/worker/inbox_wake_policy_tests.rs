@@ -635,8 +635,7 @@ fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_background_notices_o
     );
 
     // A disarmed inbox reminder must stay disarmed across partial-read refreshes.
-    let dir = tempfile::tempdir().unwrap();
-    let (worker, inbox, arrivals, notify) = routing_state(&dir);
+    let (worker, inbox, arrivals, notify) = routing_state();
     inbox.push(
         InboxNotice {
             class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
