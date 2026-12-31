@@ -358,7 +358,11 @@ pub(super) fn drive_engine_events(
                 }
                 action_frame = Some(session_snapshot(&core));
             }
-            if row_persisted && !is_session_command {
+            let has_durable_store = core
+                .store
+                .as_ref()
+                .is_some_and(|store| !store.path.as_os_str().is_empty());
+            if row_persisted && has_durable_store && !is_session_command {
                 if let Some((_, tail)) = core.unaccepted_turn_tail.as_mut() {
                     if let Some(slot) = tail.get_mut(accepted_rows - 1) {
                         *slot = None;
