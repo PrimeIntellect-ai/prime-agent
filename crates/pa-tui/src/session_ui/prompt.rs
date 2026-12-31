@@ -11,6 +11,7 @@ use super::{
 mod draft;
 mod side_question;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SubmitBehavior {
     Steer,
     /// The follow-up key (`alt+enter`): parks on the follow-up lane and
@@ -166,9 +167,7 @@ impl SessionUi {
         }
         self.send_prompt(text, behavior, view)
     }
-}
 
-impl SessionUi {
     pub(super) fn send_prompt(
         &mut self,
         text: &str,

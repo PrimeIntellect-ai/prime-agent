@@ -7,8 +7,6 @@
 use std::collections::VecDeque;
 
 use pa_types::daemon::TranscriptPage;
-#[cfg(all(test, unix))]
-use serde_json::Value;
 
 use super::{last_assistant_text_of, ui_request, RebuildKind, SessionUi, UI_REQUEST_TIMEOUT_MS};
 use crate::chat::{ChatEntry, StatusKind};

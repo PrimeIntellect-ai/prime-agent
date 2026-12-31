@@ -16,6 +16,7 @@ const PAGE_UP: &[u8] = b"\x1b[5~";
 /// The product's default `tui.viewport.top` key (shift+alt+up).
 const VIEWPORT_TOP: &[u8] = b"\x1b[1;4A";
 
+/// The resume target + first needle per scenario, then the spawn.
 pub(super) fn spawn_for_scenario(
     ctx: &RunCtx,
     socket: &Path,

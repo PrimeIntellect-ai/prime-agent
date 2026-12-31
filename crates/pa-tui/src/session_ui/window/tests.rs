@@ -2,7 +2,7 @@ use super::*;
 use crate::daemon_client::DaemonClient;
 use crate::interactive::SessionSelection;
 use crate::session_ui::ActivityUpdates;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
