@@ -636,26 +636,63 @@ fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_background_notices_o
 
     // A disarmed inbox reminder must stay disarmed across partial-read refreshes.
     let dir = tempfile::tempdir().unwrap();
-    let inbox = std::sync::Arc::new(SessionInbox::open(dir.path().join("inbox.jsonl")).unwrap());
-    let first = inbox
-        .enqueue("bash-done", "bash", Some("k1"), "first done")
-        .unwrap();
-    let _second = inbox
-        .enqueue("bash-done", "bash", Some("k2"), "second done")
-        .unwrap();
-    let arrivals = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    core.steering.clear();
-    core.follow_up.clear();
-    core.busy = true;
-    queue::admit_inbox_reminder(&mut core, &inbox, 2);
-    assert!(core.steering.iter().any(row_wakes_a_cell));
-    queue::disarm_background_wake_rows(&mut core);
-    assert!(!core.steering.iter().any(row_wakes_a_cell));
-    let _ = inbox.read(None, None, None, None, Some("k1"));
-    assert_eq!(first.class, "bash-done");
-    queue::refresh_inbox_wake_rows_locked(&mut core, &arrivals, &inbox);
+    let (worker, inbox, arrivals, notify) = routing_state(&dir);
+    inbox.push(
+        InboxNotice {
+            class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+            sender: None,
+            text: "first done".to_string(),
+            meta: Map::new(),
+        },
+        1_000,
+    );
+    inbox.push(
+        InboxNotice {
+            class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+            sender: None,
+            text: "second done".to_string(),
+            meta: Map::new(),
+        },
+        2_000,
+    );
+    worker.core.lock().unwrap().busy = true;
+    assert!(queue::admit_inbox_reminder(
+        &worker.recovery,
+        &worker.core,
+        &notify,
+        &inbox,
+        || false,
+        None,
+    ));
+    assert!(worker
+        .core
+        .lock()
+        .unwrap()
+        .steering
+        .iter()
+        .any(row_wakes_a_cell));
+    queue::disarm_background_wake_rows(&mut worker.core.lock().unwrap());
+    assert!(!worker
+        .core
+        .lock()
+        .unwrap()
+        .steering
+        .iter()
+        .any(row_wakes_a_cell));
+    let drained = inbox.read(&pa_core::session_engine::inbox::InboxReadFilter {
+        before_ms: Some(1_500),
+        ..Default::default()
+    });
+    assert_eq!(drained.len(), 1);
+    queue::refresh_inbox_wake_rows_locked(&mut worker.core.lock().unwrap(), &arrivals, &inbox);
     assert!(
-        !core.steering.iter().any(row_wakes_a_cell),
+        !worker
+            .core
+            .lock()
+            .unwrap()
+            .steering
+            .iter()
+            .any(row_wakes_a_cell),
         "refreshing a disarmed reminder after a partial read must not re-arm it"
     );
 }
