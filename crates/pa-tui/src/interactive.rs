@@ -155,8 +155,7 @@ pub struct ModelSelection {
 /// options and session UI), so the async methods return boxed futures with an
 /// explicit `Send` bound instead of RPITIT.
 pub trait InteractionTelemetry: Send + Sync {
-    /// The first transcript scroll action of a run: `action` is `page_up` / `page_down` / `top` /
-    /// `follow`.
+    /// The first scroll action of a run: `action` is a transcript key or overlay wheel action.
     fn scroll_used(
         &self,
         action: &'static str,

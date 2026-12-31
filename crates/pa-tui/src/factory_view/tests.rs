@@ -11,6 +11,8 @@ use crate::keybindings::KeybindingsManager;
 use crate::theme::{ColorMode, Theme};
 use serde_json::json;
 
+mod scroll;
+
 fn theme() -> Theme {
     Theme::builtin("prime", ColorMode::TrueColor)
 }
