@@ -6963,3 +6963,42 @@ async fn prune_with_pending_head_drops_already_deleted_older_checkpoint_ids() {
         "already-deleted older checkpoint ids are dropped even while the new head is pending"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn prune_sweeps_superseded_failed_checkpoints_while_keeping_newest_failed_guard() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+
+    let durable = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    platform.state().pause_checkpoints_pending = true;
+    manager.ensure_running(&bot_id).await.unwrap();
+    let failed1 = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    platform.state().pending_checkpoints.remove(&failed1);
+    platform.state().failed_checkpoints.insert(failed1.clone());
+    manager.ensure_running(&bot_id).await.unwrap();
+    let failed2 = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    platform.state().pending_checkpoints.remove(&failed2);
+    platform.state().failed_checkpoints.insert(failed2.clone());
+    manager.ensure_running(&bot_id).await.unwrap();
+    let failed3 = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    platform.state().pending_checkpoints.remove(&failed3);
+    platform.state().failed_checkpoints.insert(failed3.clone());
+
+    manager.reconcile_on_boot().await.unwrap();
+
+    let rec = manager.get(&bot_id).unwrap();
+    assert_eq!(rec.checkpoint_id.as_deref(), Some(failed3.as_str()));
+    assert_eq!(
+        rec.older_checkpoint_ids,
+        vec![durable.clone()],
+        "superseded FAILED checkpoints are pruned from older_checkpoint_ids while durable fallback stays"
+    );
+    assert!(platform.state().checkpoints.contains_key(&durable));
+    assert!(!platform.state().checkpoints.contains_key(&failed1));
+    assert!(!platform.state().checkpoints.contains_key(&failed2));
+    assert!(
+        platform.state().checkpoints.contains_key(&failed3),
+        "the single newest FAILED checkpoint stays as the rollback guard for a paused sandbox"
+    );
+}
