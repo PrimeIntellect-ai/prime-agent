@@ -155,6 +155,28 @@ fn wait_roster(ctx: &RunCtx, child: &mut PtyChild, expected: usize) -> anyhow::R
     )
 }
 
+pub(super) fn switch_picker_settled(screen: &str, query: &str, row: &str) -> bool {
+    let query = query.trim();
+    let prompt_matched = screen.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix('>')
+            .is_some_and(|rest| rest.trim() == query)
+    });
+    let has_section_heading = screen.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("Running (")
+            || trimmed.starts_with("Idle (")
+            || trimmed.starts_with("Inactive (")
+    });
+    if !prompt_matched || has_section_heading {
+        return false;
+    }
+    let mut rows = screen
+        .lines()
+        .filter(|line| line.trim_start().starts_with('\u{2022}'));
+    rows.next().is_some_and(|line| line.contains(row)) && rows.next().is_none()
+}
+
 /// From the opened session A: open the agents view, uniquely filter to
 /// switch-b, and time enter -> B's transcript marker. The `zq` token in
 /// switch-b's name matches no other row (no generated text carries the
@@ -169,13 +191,16 @@ fn switch_to_target_b(ctx: &RunCtx, child: &mut PtyChild) -> anyhow::Result<Meas
     // remaining sessions.
     wait_roster(ctx, child, ctx.manifest.markers.roster_inactive - 1)?;
     child.write(ctx.manifest.markers.switch_query.as_bytes())?;
-    // The echoed query does not contain the row's "switch" prefix, so this
-    // needle is the picker's result row, not the echo.
-    child.wait_from(
-        child.mark(),
-        ctx.manifest.markers.switch_row.as_bytes(),
+    child.wait_screen(
         "the switch-b picker row",
         Instant::now() + ctx.liveness,
+        |screen| {
+            switch_picker_settled(
+                screen,
+                &ctx.manifest.markers.switch_query,
+                &ctx.manifest.markers.switch_row,
+            )
+        },
     )?;
     let mark = child.mark();
     let started = Instant::now();

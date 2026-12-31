@@ -1,4 +1,5 @@
 use super::launch::{protocol_shutdown, run_socket, DaemonChild};
+use super::scenarios::switch_picker_settled;
 
 use super::*;
 
@@ -171,5 +172,77 @@ fn a_daemon_that_never_sends_hello_cannot_hang_shutdown() {
     assert!(
         elapsed < Duration::from_secs(7),
         "hello blocked for {elapsed:?}"
+    );
+}
+
+#[test]
+fn switch_picker_settled_recognizes_differential_repaints_and_rejects_partial_frames() {
+    let query = "target zqmark";
+    let row = "switch target zqmark";
+    let mut parser = vt100::Parser::new(36, 120, 0);
+
+    let initial = concat!(
+        "\x1b[2J",
+        "\x1b[10;1H >   Search sessions",
+        "\x1b[14;1HIdle (1)",
+        "\x1b[15;1H\u{2022} switch target a",
+        "\x1b[17;1HInactive (9)",
+        "\x1b[18;1H\u{2022} huge corpus session",
+        "\x1b[19;1H\u{2022}\x1b[19;3Hswitch\x1b[19;10Htarget\x1b[19;17Hzqmark"
+    );
+    parser.process(initial.as_bytes());
+    assert!(
+        !switch_picker_settled(parser.screen().contents().trim_end(), query, row),
+        "unfiltered roster already showing switch-b must not settle before typing"
+    );
+
+    let mut after_mark = Vec::new();
+    let mut feed = |chunk: &str| {
+        after_mark.extend_from_slice(chunk.as_bytes());
+        parser.process(chunk.as_bytes());
+        parser.screen().contents().trim_end().to_string()
+    };
+
+    let screen = feed(concat!(
+        "\x1b[10;5Htarget          ",
+        "\x1b[14;1H\u{2022} switch target a    ",
+        "\x1b[15;1H\u{2022}\x1b[15;17Hzqmark",
+        "\x1b[17;1H            ",
+        "\x1b[18;1H                      ",
+        "\x1b[19;1H                       "
+    ));
+    assert!(
+        !switch_picker_settled(&screen, query, row),
+        "partial query with switch-a still selected must not settle"
+    );
+
+    let screen = feed(concat!(
+        "\x1b[10;12Hz",
+        "\x1b[14;17Hzqmark",
+        "\x1b[15;1H                       "
+    ));
+    assert!(
+        !switch_picker_settled(&screen, query, row),
+        "incomplete query must wait for the remaining typed characters"
+    );
+
+    let screen = feed("\x1b[10;13Hqmark");
+    assert!(
+        !after_mark
+            .windows(row.len())
+            .any(|window| window == row.as_bytes()),
+        "differential repaint stream never emitted the contiguous row needle"
+    );
+    assert!(
+        switch_picker_settled(&screen, query, row),
+        "decoded screen settled on switch-b as the sole filtered row"
+    );
+
+    let mut split = vt100::Parser::new(36, 120, 0);
+    split.process(initial.as_bytes());
+    split.process(b"\x1b[10;5Htarget zqmark   ");
+    assert!(
+        !switch_picker_settled(split.screen().contents().trim_end(), query, row),
+        "prompt update alone must not settle while unfiltered rows remain on screen"
     );
 }
