@@ -1,4 +1,3 @@
-#[cfg(test)]
 mod semantic_edges_export_tests {
     use super::super::children::collect_and_fold_semantic_edges;
     use pa_core::session_engine::semantic_edges::{
@@ -310,7 +309,6 @@ mod semantic_edges_export_tests {
     }
 }
 
-#[cfg(test)]
 mod subagent_effort_resolution_tests {
     use super::super::children::resolve_session_subagent_effort;
     use pa_core::settings::{Settings, SettingsManager};

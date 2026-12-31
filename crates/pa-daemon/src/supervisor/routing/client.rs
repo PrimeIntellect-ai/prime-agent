@@ -22,7 +22,11 @@ impl Supervisor {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // Separate inputs preserve the existing enqueue acknowledgment borrow boundary.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The ordered route retains distinct request and enqueue borrow lifetimes."
+    )]
     pub(crate) async fn route_client_command_ordered(
         self: &Arc<Self>,
         command: &DaemonCommand,

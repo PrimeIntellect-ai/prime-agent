@@ -26,6 +26,7 @@ use prompt::prompt;
 use resources::resources;
 
 // The trait has one impl; these groups expand its unchanged methods here.
+// rustfmt skips macro bodies containing `json!`, so those bodies stay manually aligned.
 impl SessionEngine for AgentSessionEngine {
     controls!();
     models!();

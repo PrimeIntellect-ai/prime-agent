@@ -178,7 +178,13 @@ pub(super) fn probe_effective_uid(dir: &std::path::Path) -> Option<u32> {
 /// The fence's verdict for one send.
 // Only `Accepted` is constructed on Windows (named pipes keep their
 // connect-time ACL model; the fence is unix-only).
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "Windows uses named-pipe ACLs, so the Unix fence verdicts are unused."
+    )
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FenceVerdict {
     /// The target is this process's own socket: the send may connect.
@@ -215,7 +221,10 @@ pub(super) async fn pane_socket_acceptable(socket_target: &str) -> FenceVerdict 
 #[cfg(windows)]
 // The async stays for the shared call site (the unix arm awaits); the
 // windows pipe arm needs no await for its connect-time ACL verdict.
-#[allow(clippy::unused_async)]
+#[allow(
+    clippy::unused_async,
+    reason = "The shared call site awaits the Unix fence; Windows has no asynchronous fence work."
+)]
 pub(super) async fn pane_socket_acceptable(_socket_target: &str) -> FenceVerdict {
     // Named pipes carry their own ACL model at connect time.
     FenceVerdict::Accepted
