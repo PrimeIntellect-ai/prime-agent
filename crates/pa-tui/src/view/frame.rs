@@ -15,6 +15,17 @@ use ratatui::style::{Modifier, Style};
 impl AgentView {
     /// Compose the fullscreen frame: top bar, transcript window, dock —
     /// exactly `height` rows.
+    pub(crate) fn with_image_mode<T>(&mut self, render: impl FnOnce(&mut Self) -> T) -> T {
+        if matches!(
+            self.image_protocol,
+            crate::terminal_image::ImageProtocol::None
+        ) {
+            crate::image_component::with_fullscreen_image_fallback(|| render(self))
+        } else {
+            render(self)
+        }
+    }
+
     pub fn render_frame(&mut self, width: usize, height: usize) -> Vec<Line> {
         if self.terminal_rows != height as u16 {
             self.set_terminal_rows(height as u16);
@@ -30,16 +41,7 @@ impl AgentView {
         //
         // `render_frame_inner` records `self.frame_image_placements` itself: it collects the
         // placements BEFORE the toast overlay rewrites covered rows (see the comment there).
-        let frame = if matches!(
-            self.image_protocol,
-            crate::terminal_image::ImageProtocol::None
-        ) {
-            crate::image_component::with_fullscreen_image_fallback(|| {
-                self.render_frame_inner(width, height)
-            })
-        } else {
-            self.render_frame_inner(width, height)
-        };
+        let frame = self.with_image_mode(|view| view.render_frame_inner(width, height));
         // The composed frame is the click surface (TS `hyperlinkAt` reads the last painted
         // frame's OSC 8 sequences): one scan serves every pane.
         self.frame_links = crate::hyperlinks::frame_link_ranges(&frame);

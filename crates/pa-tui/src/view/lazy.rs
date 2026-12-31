@@ -398,9 +398,7 @@ impl AgentView {
         self.detail_transition = self.detail_transition || window.detail != self.detail;
         let detail = self.detail;
         self.detail = window.detail;
-        let layout = crate::image_component::with_fullscreen_image_fallback(|| {
-            self.layout_pass(window.width)
-        });
+        let layout = self.with_image_mode(|view| view.layout_pass(window.width));
         let total = layout.total;
         self.detail = detail;
         if matches!(window.anchor, Anchor::Tail(_)) {

@@ -700,6 +700,9 @@ fn entry_image_fingerprint(entry: &ChatEntry, base: Option<&url::Url>) -> u64 {
             match std::fs::metadata(&path) {
                 Ok(meta) => {
                     1u8.hash(&mut hasher);
+                    if let Ok(canonical) = std::fs::canonicalize(&path) {
+                        canonical.hash(&mut hasher);
+                    }
                     meta.len().hash(&mut hasher);
                     if let Ok(mtime) = meta.modified() {
                         if let Ok(d) = mtime.duration_since(std::time::UNIX_EPOCH) {
