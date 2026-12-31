@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+from importlib.machinery import PathFinder as _PathFinder
 import sys as _sys
 import types as _types
 
 from . import execute, host, loop, protocol, snapshot, state
+
+_main_spec = _PathFinder.find_spec(f"{__name__}.__main__", __path__)
+if _main_spec is None or _main_spec.loader is None:
+    raise ImportError(f"{__name__} package has no executable __main__ module")
+del _main_spec
+del _PathFinder
 
 _OWNERS = {
     '_thread': execute,
