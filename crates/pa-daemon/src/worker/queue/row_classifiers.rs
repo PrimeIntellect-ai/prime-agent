@@ -1,4 +1,4 @@
-use super::super::{SessionCore, Value, AUTONOMOUS_QUEUE_KEY};
+use super::super::{json, SessionCore, Value, AUTONOMOUS_QUEUE_KEY};
 use super::types::{
     QueuedItem, TurnPolicy, INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY,
     KERNEL_NOTICE_QUEUE_KEY,
@@ -184,10 +184,32 @@ fn is_bash_completion_row(row: &Value) -> bool {
 /// does not concern it and is read after it); an inbox arrival row carries
 /// its stored eligibility bit (a restored row without the bit is
 /// conservatively wakeable — one extra detach, never a lost steer).
+pub(crate) fn disarm_background_wake_rows(core: &mut SessionCore) {
+    for item in &mut core.steering {
+        if item.admission_id.is_some() || item.agent_message.is_some() {
+            continue;
+        }
+        let Some(row) = item.custom_message.as_mut() else {
+            continue;
+        };
+        if let Some(object) = row.as_object_mut() {
+            let details = object
+                .entry("details".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(details_map) = details.as_object_mut() {
+                details_map.insert("wakesCell".to_string(), json!(false));
+            }
+        }
+    }
+}
+
 pub(crate) fn row_wakes_a_cell(item: &QueuedItem) -> bool {
     let Some(row) = item.custom_message.as_ref() else {
         return true;
     };
+    if row.pointer("/details/wakesCell").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
     let custom_type = row
         .get("customType")
         .and_then(Value::as_str)
@@ -196,15 +218,6 @@ pub(crate) fn row_wakes_a_cell(item: &QueuedItem) -> bool {
         == pa_core::session_engine::messages::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
     {
         return false;
-    }
-    if custom_type == pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE
-        && row.pointer("/details/class").and_then(Value::as_str)
-            == Some(pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL)
-    {
-        return row
-            .pointer("/details/wakesCell")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
     }
     true
 }

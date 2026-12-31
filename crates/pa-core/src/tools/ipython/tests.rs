@@ -357,3 +357,20 @@ async fn ipython_busy_wait_streak_warns_at_four_and_ends_the_turn_at_six() {
         SpinAction::None
     );
 }
+
+#[test]
+fn interrupted_background_cell_message_points_to_inbox_read() {
+    let interrupted = background_cell_message(&crate::kernel::shared::DetachedCell {
+        cell_id: "cell-1".to_string(),
+        reason: crate::kernel::shared::DetachReason::Interrupted,
+    });
+    assert!(interrupted.contains("A new message interrupted the wait"));
+    assert!(interrupted.contains("await rlm.inbox.read()"));
+
+    let budget = background_cell_message(&crate::kernel::shared::DetachedCell {
+        cell_id: "cell-2".to_string(),
+        reason: crate::kernel::shared::DetachReason::WaitBudget(60_000),
+    });
+    assert!(budget.contains("wait budget"));
+    assert!(!budget.contains("await rlm.inbox.read()"));
+}

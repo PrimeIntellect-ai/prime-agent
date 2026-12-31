@@ -26,8 +26,8 @@ pub(crate) use mechanics::{
     release_start_waiters, restore_queue_snapshot, restored_turn_policy,
 };
 pub(crate) use row_classifiers::{
-    continues_session_work, inbox_wake_delivers_agent_message, queued_completion_delivery_rows,
-    row_wakes_a_cell, steering_cuts_run,
+    continues_session_work, disarm_background_wake_rows, inbox_wake_delivers_agent_message,
+    queued_completion_delivery_rows, row_wakes_a_cell, steering_cuts_run,
 };
 pub(crate) use row_classifiers::{inbox_notice_intake_error, is_inbox_notice_custom_type};
 pub(super) use row_classifiers::{

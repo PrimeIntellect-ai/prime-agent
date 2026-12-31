@@ -620,6 +620,9 @@ impl ReplKernelManager {
                             }
                             () = settle => {
                                 if pending() {
+                                    if let Some(wake) = execution.opts.wake.as_ref() {
+                                        wake.notify_interrupted();
+                                    }
                                     break Wait::Detach(
                                         crate::kernel::shared::DetachReason::Interrupted,
                                     );
@@ -639,6 +642,9 @@ impl ReplKernelManager {
                     }
                     () = awakened(wake_rx.as_mut()) => {
                         if wake_pending.is_none() {
+                            if let Some(wake) = execution.opts.wake.as_ref() {
+                                wake.notify_interrupted();
+                            }
                             break Wait::Detach(
                                 crate::kernel::shared::DetachReason::Interrupted,
                             );

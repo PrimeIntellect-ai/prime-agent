@@ -14,6 +14,7 @@ use tokio::sync::watch;
 /// still detaches. The predicate reads live state; it performs no IO and
 /// never mutates the queue.
 pub type CellWakePending = Arc<dyn Fn() -> bool + Send + Sync>;
+pub type CellWakeOnInterrupt = Arc<dyn Fn() + Send + Sync>;
 
 /// A shared wake source. [`CellWake::request`] bumps the generation; every
 /// receiver created by [`CellWake::subscribe`] fires on the first bump after
@@ -24,12 +25,14 @@ pub type CellWakePending = Arc<dyn Fn() -> bool + Send + Sync>;
 pub struct CellWake {
     sender: watch::Sender<u64>,
     pending: Option<CellWakePending>,
+    on_interrupt: Option<CellWakeOnInterrupt>,
 }
 
 impl std::fmt::Debug for CellWake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CellWake")
             .field("pending", &self.pending.is_some())
+            .field("on_interrupt", &self.on_interrupt.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -41,6 +44,7 @@ impl Clone for CellWake {
         Self {
             sender: self.sender.clone(),
             pending: self.pending.clone(),
+            on_interrupt: self.on_interrupt.clone(),
         }
     }
 }
@@ -57,6 +61,7 @@ impl CellWake {
         Self {
             sender: watch::channel(0_u64).0,
             pending: None,
+            on_interrupt: None,
         }
     }
 
@@ -69,6 +74,19 @@ impl CellWake {
         Self {
             sender: watch::channel(0_u64).0,
             pending: Some(pending),
+            on_interrupt: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_on_interrupt(mut self, on_interrupt: CellWakeOnInterrupt) -> Self {
+        self.on_interrupt = Some(on_interrupt);
+        self
+    }
+
+    pub fn notify_interrupted(&self) {
+        if let Some(on_interrupt) = &self.on_interrupt {
+            on_interrupt();
         }
     }
 
