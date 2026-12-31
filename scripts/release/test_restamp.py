@@ -115,8 +115,9 @@ class ContinuousFixture:
         runtime = root / "runtime"
         runtime.mkdir()
         (runtime / "pyproject.toml").write_text("[project]\nname='rlm'\n")
-        (runtime / "src" / "rlm").mkdir(parents=True)
-        (runtime / "src" / "rlm" / "repl.py").write_text("# fixture REPL\n")
+        (runtime / "src" / "rlm" / "repl").mkdir(parents=True)
+        (runtime / "src" / "rlm" / "repl" / "__init__.py").write_text("def main(): pass\n")
+        (runtime / "src" / "rlm" / "repl" / "__main__.py").write_text("from . import main\nmain()\n")
         (root / "prime-agent-runtime").mkdir()
         (root / "prime-agent-runtime" / "pyproject.toml").write_text("[project]\nname='rlm'\n")
 
