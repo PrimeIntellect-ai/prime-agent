@@ -10,6 +10,32 @@
 - fds 1 and 2 are redirected into pipes at startup; pump threads read them and ship the bytes as `stdout`/`stderr` events with `id: null` — raw fd bytes (`os.write`, `sys.stdout.buffer.write`, C extensions, subprocesses) are never attributed to a cell. Neither channel can corrupt protocol framing. Ordering is preserved within each channel, not across them.
 - fd 0 is rebound to `/dev/null` after the reader thread takes it, so user `input()` sees EOF instead of consuming protocol frames.
 
+## Optional workspace launcher
+
+A POSIX harness that redirects child processes into an isolated workspace can set `PRIME_AGENT_KERNEL_PYTHON` to an executable wrapper in the trusted harness. Use absolute, harness-owned paths and Python 3.11 or newer:
+
+```sh
+#!/bin/sh
+exec /usr/local/bin/python3 -I /opt/prime-agent/prime-agent-runtime/src/rlm/workspace.py /run/private/kernel.json "$@"
+```
+
+Keep the JSON file private to the harness. `python` is a nonempty, public argv prefix for the workspace interpreter, not a command string. `mcp_servers` maps public connection IDs to enabled HTTP endpoints with literal ACP headers; use `{}` for no servers.
+
+```json
+{
+  "python": ["sh", "-ec", "exec /opt/kernel/bin/python -I -u \"$@\"", "sh"],
+  "mcp_servers": {
+    "docs": {"type": "http", "credentialSource": "acp", "url": "https://example.org/mcp", "headers": {"Authorization": "Bearer <token>"}}
+  }
+}
+```
+
+The launcher is **not a sandbox**. The harness must route every child launch to the workspace with only argv and standard I/O, isolate its filesystem and processes from the launcher and config, and reap the workspace on forced termination. Install the matching runtime and required skills in the workspace, and the runtime's MCP dependencies on the trusted interpreter when using MCP. The launcher's `-I` and absolute script path select the trusted runtime even from a project containing `rlm.py`. Use an isolated interpreter in the workspace prefix too, so workspace Python environment overrides cannot change the startup imports.
+
+The launcher runs `-P -s -c` probes (including trailing skill arguments) with the workspace prefix, closed input and the child's exit status. For `-P -s -m rlm.repl` it starts the workspace REPL with tool delegation enabled. Keep stdin and stdout piped and use the same requests, events and shutdown handshake as below. Paths, including snapshot paths, refer to the workspace. Normal kernels do not use the launcher.
+
+The launcher consumes every kernel `host_request`. Only `mcp.tools`, `mcp.call`, `mcp.describe` and `mcp.search` for configured connections run through its MCP client. `mcp.list_connections` exposes names and status; `mcp.list_plugins` and `mcp.search_plugins` return empty pages. Raw `mcp.config`, refresh and all other supervisor callbacks are refused. Errors omit server text, URLs and headers; successful tool results and schemas are visible to the workspace, so authorize only services whose output it may read. Only diff, attachment and bash-command displays pass through; a workspace cannot register supervisor PIDs or emit agent messages.
+
 ## Requests
 
 | Request | Fields |
