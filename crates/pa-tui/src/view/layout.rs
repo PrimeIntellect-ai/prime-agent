@@ -3,7 +3,7 @@
 //! `transcript_window`).
 
 use super::AgentView;
-use crate::chat::{render_loader, ChatEntry};
+use crate::chat::{render_loader, render_text_loader, ChatEntry};
 use crate::chrome::render_splash;
 use crate::Line;
 
@@ -403,9 +403,15 @@ impl AgentView {
                 ));
             }
         }
-        // The retry loader owns the status area, a compaction run next;
-        // the working loader renders only when neither is active.
-        if let Some(retry) = &self.retry {
+        // Update progress takes the status area without changing the loader state underneath it.
+        if let Some(message) = self.update_progress.message() {
+            tail.extend(render_text_loader(
+                message,
+                self.pulse_frame,
+                &self.theme,
+                width,
+            ));
+        } else if let Some(retry) = &self.retry {
             tail.extend(crate::chat::render_retry(
                 retry,
                 self.pulse_frame,

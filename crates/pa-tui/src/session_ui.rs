@@ -309,7 +309,6 @@ pub(crate) struct SessionUi {
     auth_panel_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     update_commands: Option<crate::update_command::UpdateCommandsHandle>,
     update_notes: mpsc::UnboundedSender<UpdateNote>,
-    update_in_flight: bool,
     pub(crate) exit_requested: bool,
     pub(crate) open_agents_view: bool,
     pub(crate) scoped_agents_view: Option<crate::agents_view::AgentsViewScope>,

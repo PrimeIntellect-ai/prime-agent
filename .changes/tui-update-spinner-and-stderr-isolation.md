@@ -1,0 +1,1 @@
+- Replace stacked update banners with one animated status line and isolate stderr while the fullscreen terminal is mounted.

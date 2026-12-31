@@ -192,7 +192,7 @@ fn ctrl_g_hands_the_terminal_to_the_external_editor() {
     let editor = dir.path().join("editor.sh");
     std::fs::write(
         &editor,
-        "#!/bin/sh\ntrap '' INT\nkill -INT 0\nprintf 'edited externally\n' > \"$1\"\n",
+        "#!/bin/sh\ntrap '' INT\nkill -INT 0\nprintf 'EDITOR_STDERR_MARKER\n' >&2\nprintf 'edited externally\n' > \"$1\"\n",
     )
     .expect("write editor script");
     std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755))
@@ -216,8 +216,21 @@ fn ctrl_g_hands_the_terminal_to_the_external_editor() {
     harness.write(&[0x07]);
     harness.wait_from(
         mark_edit,
+        "EDITOR_STDERR_MARKER",
+        "the editor receives the restored stderr descriptor",
+    );
+    harness.wait_from(
+        mark_edit,
         "edited externally",
         "the editor child's text replaced the draft",
+    );
+    let handoff = harness.region_since(mark_edit);
+    let left = find_subsequence(&handoff, b"\x1b[?1049l").expect("alternate screen left");
+    let marker = find_subsequence(&handoff, b"EDITOR_STDERR_MARKER").expect("editor stderr");
+    let resumed = find_subsequence(&handoff, b"\x1b[?1049h").expect("alternate screen resumed");
+    assert!(
+        left < marker && marker < resumed,
+        "editor stderr lands outside the fullscreen surface"
     );
 
     // The strip proof: one newline removed, so the caret parks at the end of the

@@ -21,6 +21,14 @@ struct Reader {
 
 static PREVIOUS_READER: Mutex<Option<Reader>> = Mutex::new(None);
 
+#[cfg(all(test, unix))]
+pub(crate) fn with_reader_registry_locked_for_test<T>(operation: impl FnOnce() -> T) -> T {
+    let _guard = PREVIOUS_READER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    operation()
+}
+
 /// The bounded-poll cadence for the windows where the reader must share crossterm's
 /// process-global event-reader lock with another bounded poller (the kitty probe's answer window
 /// — an indefinite park would starve its slices), and the fallback when no wake handle exists.
@@ -45,7 +53,7 @@ pub(crate) fn stop_reader() {
     request_reader_stop();
     let reader = PREVIOUS_READER
         .lock()
-        .expect("the input-reader registry lock is poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     if let Some(reader) = reader {
         let _ = reader.handle.join();
@@ -59,7 +67,7 @@ pub(crate) fn stop_reader() {
 pub(crate) fn request_reader_stop() {
     let guard = PREVIOUS_READER
         .lock()
-        .expect("the input-reader registry lock is poisoned");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(reader) = guard.as_ref() {
         // The flag is released before the wake: the reader's drain of the wake pipe is a kernel
         // round-trip whose completion orders the reader's (acquire) flag load after this store.
@@ -103,7 +111,7 @@ where
 {
     let mut previous = PREVIOUS_READER
         .lock()
-        .expect("the input-reader registry lock is poisoned");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(reader) = previous.take() {
         // The same release-before-wake protocol as [`request_reader_stop`]: the join below returns
         // within one loop-top check of the drained wake.

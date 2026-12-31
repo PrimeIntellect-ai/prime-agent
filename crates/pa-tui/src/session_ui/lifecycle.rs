@@ -289,7 +289,6 @@ impl SessionUi {
             auth_panel_cancel: None,
             update_commands: options.update_commands.clone(),
             update_notes,
-            update_in_flight: false,
             exit_requested: false,
             open_agents_view: false,
             scoped_agents_view: None,
@@ -404,17 +403,6 @@ impl SessionUi {
         // lives INSIDE this function — a caller-side timeout would cancel this future mid-attach
         // and skip the failure-path `close()`, leaking the half-installed client's connection.
         const REATTACH_BUDGET: Duration = Duration::from_secs(30);
-        let hello_resume = client
-            .hello()
-            .get("updateResume")
-            .cloned()
-            .unwrap_or(Value::Null);
-        let complete = hello_resume.get("complete").and_then(Value::as_bool);
-        let update_id = hello_resume
-            .get("updateId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
         self.client = client;
         let durable = self.session_id.clone();
         if durable.is_empty() {
@@ -447,28 +435,18 @@ impl SessionUi {
                 return Ok(ReattachOutcome::AttachBudgetExceeded);
             }
         }
-        // Flush the attach snapshot BEFORE the banner lands: the rebuild replaces the transcript
-        // from the snapshot, so the banner must come after it to survive the rebuild.
         self.resync_view(anchor, view).await;
+        if matches!(kind, RecoveryKind::Update) {
+            let transition = view.transition_update_progress(
+                crate::update_progress::UpdateProgressEvent::Reattached,
+            )?;
+            self.dirty |= transition.changed;
+            if let Some(outcome) = transition.settled {
+                self.emit_update_note(outcome, view);
+            }
+        }
         match kind {
-            RecoveryKind::Update => match complete {
-                Some(false) => view.push_entry(crate::chat::ChatEntry::Status {
-                    text: "Reconnected — the daemon is finishing its restore; queued work resumes when the session comes up.".to_string(),
-                    kind: crate::chat::StatusKind::Info,
-                }),
-                // A supervisor that kept serving (an abandoned update) names no update.
-                _ => view.push_entry(crate::chat::ChatEntry::Status {
-                    text: if update_id.is_empty() {
-                        "Reconnected to Prime Agent — your session and queued work resumed."
-                            .to_string()
-                    } else {
-                        format!(
-                            "Reconnected to Prime Agent (update {update_id}) — your session and queued work resumed."
-                        )
-                    },
-                    kind: crate::chat::StatusKind::Info,
-                }),
-            },
+            RecoveryKind::Update => {}
             RecoveryKind::Lost | RecoveryKind::Shutdown => {
                 // TS `formatDaemonReconnectBanner`: the recovered window reports the restart
                 // version-honestly.

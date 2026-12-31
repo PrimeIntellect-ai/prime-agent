@@ -901,6 +901,7 @@ async fn run_interactive_surface(
     // Whether the Ctrl+C exit hint painted a frame that the expiry must clear.
     let mut hint_painted = false;
     let mut running = true;
+    let mut terminal_resume_failed = false;
     let mut wait_idle_deadline: Option<Instant> = None;
     // The headless `SubmitAndSettle` barrier's target and deadline.
     let mut settle_target: Option<(u64, Instant)> = None;
@@ -1167,9 +1168,11 @@ async fn run_interactive_surface(
                                 Err(error) => {
                                     session.track_suspend_used("failed");
                                     session.error_row(&format!("{error:#}"), &mut view);
-                                    // Try to take the terminal back so the run stays usable; if
-                                    // that also fails, the draw below surfaces the broken frame.
-                                    let _ = renderer.resume();
+                                    if let Err(resume_error) = renderer.resume() {
+                                        session.error_row(&format!("{resume_error:#}"), &mut view);
+                                        terminal_resume_failed = true;
+                                        session.exit_requested = true;
+                                    }
                                 }
                             }
                         }
@@ -1228,8 +1231,11 @@ async fn run_interactive_surface(
                                 .resume();
                                 if let Err(error) = resumed {
                                     session.error_row(&format!("{error:#}"), &mut view);
+                                    terminal_resume_failed = true;
+                                    session.exit_requested = true;
+                                } else {
+                                    spawn_session_reader(ui_tx, exit_guard);
                                 }
-                                spawn_session_reader(ui_tx, exit_guard);
                                 session.apply_external_editor_outcome(outcome, &mut view);
                             }
                         }
@@ -1299,7 +1305,7 @@ async fn run_interactive_surface(
                 // handoff paints nothing: the next surface owns the pane.
                 if let Some(renderer) = renderer
                     .is_terminal_mut()
-                    .filter(|_| !chunk_end || session.dirty)
+                    .filter(|_| !terminal_resume_failed && (!chunk_end || session.dirty))
                 {
                     if !session.open_agents_view && session.pending_selection.is_none() {
                         // The inline paint must reflect tray state the handled key just armed (the
@@ -1583,7 +1589,7 @@ async fn run_interactive_surface(
             }
             maybe_update = update_rx.recv() => {
                 if let Some(outcome) = maybe_update {
-                    session.apply_update_note(outcome, &mut view);
+                    session.apply_update_note(outcome, &mut view)?;
                 }
             }
             maybe_reload = reload_rx.recv() => {
@@ -1872,6 +1878,7 @@ async fn run_interactive_surface(
         // Spinner animation: the wall clock drives the phase, not the render rate — the frame gate
         // below caps renders, and only a phase change dirties the frame.
         let animating = session.run_busy()
+            || view.update_progress.message().is_some()
             || view.retry.is_some()
             || view.compaction.is_some()
             || matches!(view.overlay, Some(crate::view::Overlay::ShareLoader(_)));
@@ -1919,7 +1926,9 @@ async fn run_interactive_surface(
         // the window coalesces into the next frame (a stream burst renders at most one frame per
         // tick), and a dirty state waits for the deadline arm above instead of burning a render
         // now.
-        if session.dirty {
+        if session.dirty && terminal_resume_failed {
+            session.dirty = false;
+        } else if session.dirty {
             if let Some(renderer) = renderer.is_terminal_mut() {
                 let interval_elapsed =
                     last_render_at.is_none_or(|at| at.elapsed() >= MIN_RENDER_INTERVAL);

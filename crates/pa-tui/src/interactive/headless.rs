@@ -88,6 +88,7 @@ pub(super) struct HeadlessSettle {
     pub(super) idle_barrier: bool,
     pub(super) dirty: bool,
     pub(super) share_pending: bool,
+    pub(super) update_pending: bool,
     pub(super) reload_pending: bool,
     pub(super) traces_upload_pending: bool,
     pub(super) auth_panel_open: bool,
@@ -118,6 +119,7 @@ impl HeadlessSettle {
             idle_barrier,
             dirty: session.dirty,
             share_pending: session.share_pending(),
+            update_pending: view.update_progress.local_result_pending(),
             reload_pending: session.reload_pending(),
             traces_upload_pending: session.traces_upload_pending(),
             auth_panel_open: matches!(view.overlay, Some(crate::view::Overlay::AuthPanel(_))),
@@ -164,6 +166,9 @@ impl HeadlessSettle {
         }
         if self.share_pending {
             blockers.push("a share upload in flight".to_string());
+        }
+        if self.update_pending {
+            blockers.push("an update in flight".to_string());
         }
         if self.reload_pending {
             blockers.push("a reload in flight".to_string());

@@ -207,13 +207,16 @@ impl Connection {
         use ConnectionEvent as Event;
         let now = tokio::time::Instant::now();
         match (event, &mut *self) {
+            (Event::UpdateNotice, Connection::Recovering(driver))
+                if driver.kind == RecoveryKind::Update =>
+            {
+                ConnectionEffect::None
+            }
             // An update closing outranks a shutdown or hiccup recovery in flight (TS #2458): the
             // §10.2 resume contract replaces it.
             (Event::UpdateNotice, _) => {
                 *self = Connection::Recovering(ReconnectLoop::start_update());
-                ConnectionEffect::Note(
-                    "the daemon is restarting for an update — reconnecting…".to_string(),
-                )
+                ConnectionEffect::None
             }
             // TS #2458 `reconnectAfterShutdown`: the announced closing keeps the pane mounted and
             // waits bounded (the recovery never relaunches the daemon — an explicit stop stays
@@ -304,9 +307,15 @@ impl Connection {
                 self.back_off();
                 ConnectionEffect::None
             }
-            (Event::RestoreRetry, Connection::Recovering(_)) => {
+            (Event::RestoreRetry, Connection::Recovering(driver)) => {
+                let kind = driver.kind;
                 self.back_off();
-                ConnectionEffect::Note("the daemon is still restoring — retrying…".to_string())
+                match kind {
+                    RecoveryKind::Update => ConnectionEffect::None,
+                    RecoveryKind::Lost | RecoveryKind::Shutdown => ConnectionEffect::Note(
+                        "the daemon is still restoring — retrying…".to_string(),
+                    ),
+                }
             }
             // A failed reattach retries through the recovery window: the worker may still be
             // respawning (after an abandoned update, the old supervisor relaunches it). The
@@ -329,6 +338,10 @@ impl Connection {
             }
             _ => ConnectionEffect::None,
         }
+    }
+
+    pub(crate) fn update_recovering(&self) -> bool {
+        matches!(self, Connection::Recovering(driver) if driver.kind == RecoveryKind::Update)
     }
 
     fn back_off(&mut self) {

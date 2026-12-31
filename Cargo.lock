@@ -1740,6 +1740,7 @@ dependencies = [
  "emojis",
  "fancy-regex",
  "ignore",
+ "nix",
  "notify",
  "pa-types",
  "proptest",

@@ -303,6 +303,10 @@ fn the_headless_settle_names_every_stuck_member() {
             ..Default::default()
         },
         HeadlessSettle {
+            update_pending: true,
+            ..Default::default()
+        },
+        HeadlessSettle {
             reload_pending: true,
             ..Default::default()
         },
@@ -354,6 +358,7 @@ fn the_headless_settle_names_every_stuck_member() {
         idle_barrier: true,
         dirty: true,
         share_pending: true,
+        update_pending: true,
         reload_pending: true,
         traces_upload_pending: true,
         auth_panel_open: true,
@@ -361,7 +366,7 @@ fn the_headless_settle_names_every_stuck_member() {
         mcp_auth_pending: true,
         anthropic_warning_mark_pending: true,
     };
-    assert_eq!(all.blockers().len(), 14);
+    assert_eq!(all.blockers().len(), 15);
     assert!(
         all.blockers()
             .iter()
