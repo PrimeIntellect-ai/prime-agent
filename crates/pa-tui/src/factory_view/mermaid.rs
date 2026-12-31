@@ -16,7 +16,7 @@ use crate::{Line, Span};
 /// One mermaid block: a graph the block-diagram renderer can draw, or a
 /// diagram type it cannot.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum Mermaid {
+pub(crate) enum Mermaid {
     Diagram {
         states: Vec<FactoryState>,
         transitions: Vec<FactoryTransition>,
@@ -40,7 +40,7 @@ fn kind_word(text: &str) -> Option<&str> {
 /// `flowchart`/`graph` answer the graph the renderer draws; every other
 /// type answers [`Mermaid::Unsupported`] by its type word, and text with
 /// no type word answers `None` (an empty fence renders nothing).
-pub(super) fn parse_mermaid(text: &str) -> Option<Mermaid> {
+pub(crate) fn parse_mermaid(text: &str) -> Option<Mermaid> {
     let kind = kind_word(text)?;
     if kind.starts_with("stateDiagram") {
         return Some(parse_state_diagram(text));
@@ -373,6 +373,53 @@ pub(super) fn mermaid_block_lines(theme: &Theme, text: &str) -> Vec<Line> {
     }
 }
 
+/// Upper bounds for inline chat Mermaid diagrams: graphs above these limits
+/// cannot fit a terminal width cleanly anyway, and rejecting them before
+/// parsing or `block_diagram` prevents quadratic ID scans and O(layers *
+/// segments) layout work from stalling the TUI on adversarial or huge LLM
+/// fences.
+const MAX_CHAT_MERMAID_SOURCE_BYTES: usize = 16 * 1024;
+const MAX_CHAT_MERMAID_STATES: usize = 48;
+const MAX_CHAT_MERMAID_TRANSITIONS: usize = 96;
+
+/// Chat-markdown mermaid: the SAME parse + block renderer the factory view
+/// uses, returning `Some(lines)` only when the fence parses to a supported
+/// graph, the renderer paints at least one line, and every line fits in
+/// `width` (an exact `== width` fit renders; `> width` falls back so the
+/// box borders never wrap into gibberish). Unparseable, unsupported, or
+/// empty fences answer `None` so chat renders the raw code block instead
+/// of the factory view's `[mermaid ... not rendered]` placeholder.
+pub(crate) fn chat_mermaid_lines(theme: &Theme, text: &str, width: usize) -> Option<Vec<Line>> {
+    if text.len() > MAX_CHAT_MERMAID_SOURCE_BYTES {
+        return None;
+    }
+    let Mermaid::Diagram {
+        states,
+        transitions,
+    } = parse_mermaid(text)?
+    else {
+        return None;
+    };
+    if states.is_empty()
+        || states.len() > MAX_CHAT_MERMAID_STATES
+        || transitions.len() > MAX_CHAT_MERMAID_TRANSITIONS
+    {
+        return None;
+    }
+    let diagram = block_diagram(theme, &states, &transitions, None, None);
+    if diagram.too_large || diagram.lines.is_empty() {
+        return None;
+    }
+    let lines = diagram.lines;
+    if lines
+        .iter()
+        .any(|line| crate::width::line_width(line) > width)
+    {
+        return None;
+    }
+    Some(lines)
+}
+
 /// One rendered piece of a Markdown file: prose, or a `` ```mermaid `` fence.
 pub(super) enum FileSegment {
     Text(String),
@@ -486,5 +533,19 @@ mod tests {
             "decode took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn oversized_chat_mermaid_graph_returns_none_before_layout() {
+        use std::fmt::Write;
+        let mut src = String::from("flowchart TD\n");
+        for i in 0..80 {
+            let _ = writeln!(src, "    n{i} --> n{}", i + 1);
+        }
+        let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        assert!(super::chat_mermaid_lines(&theme, &src, 500).is_none());
+
+        let huge = format!("flowchart TD\n    a --> b\n{}", " ".repeat(20_000));
+        assert!(super::chat_mermaid_lines(&theme, &huge, 500).is_none());
     }
 }

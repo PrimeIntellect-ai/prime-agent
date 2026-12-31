@@ -34,12 +34,7 @@ const MAX_CLIENT_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// connection open past this bound.
 const OVERSIZED_LINE_DRAIN: Duration = Duration::from_secs(5);
 
-/// Read one newline-terminated command line into `line`, bounded: the
-/// buffer stops at `MAX_CLIENT_LINE_BYTES + 1` bytes, so a newline-free
-/// stream cannot grow memory without limit. The caller treats a line
-/// longer than `MAX_CLIENT_LINE_BYTES` as a protocol violation, answers
-/// with a `command too large` failure, and resumes serving once the
-/// rejected line's tail is drained (closing when the tail never ends).
+/// Read one client line under the supervisor's protocol cap.
 async fn read_client_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     line: &mut Vec<u8>,
@@ -195,9 +190,7 @@ fn parse_error_outbound(line: &str, error: &EnvelopeParseError) -> Outbound {
 
 async fn write_line<W: AsyncWriteExt + Unpin>(writer: &mut W, value: &Value) -> Result<usize> {
     let mut line = serde_json::to_string(value)?;
-    line.push('\n');
-    let bytes = line.len();
-    writer.write_all(line.as_bytes()).await?;
+    let bytes = crate::framing::write_json_line(writer, &mut line).await?;
     writer.flush().await?;
     Ok(bytes)
 }
@@ -818,7 +811,7 @@ impl Supervisor {
     /// whether this client connection should stop.
     // The per-connection stream sender rides the same context bundle (lint budget +1).
     #[allow(clippy::too_many_arguments)]
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     async fn dispatch_client(
         self: &Arc<Self>,
         line: &str,
@@ -1642,19 +1635,15 @@ fn format_create_rejection(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::*;
-    #[cfg(unix)]
     use crate::supervisor::SupervisorOptions;
     #[cfg(unix)]
     use pa_types::daemon::DaemonWorkerDescriptor;
     #[cfg(unix)]
     use pa_types::platform::transport::TransportStream;
-    #[cfg(unix)]
     use serde_json::json;
-    #[cfg(unix)]
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1866,6 +1855,7 @@ mod tests {
             retry_response.contains("Unknown daemon command"),
             "the retry response: {retry_response}"
         );
+        drop(reader);
         drop(writer);
         served.await.expect("the serve loop exited cleanly");
     }
@@ -1945,6 +1935,7 @@ mod tests {
             retry_response.contains("\"id\":\"retry-3\""),
             "the retry response: {retry_response}"
         );
+        drop(reader);
         drop(writer);
         served.await.expect("the serve loop exited cleanly");
     }
@@ -2327,6 +2318,7 @@ mod tests {
     // first response so the envelope id is the connection's effective
     // id before it closes. "Closed" = drop the write half (EOF) and
     // await the connection task, which runs the disconnect cleanup.
+    #[cfg(unix)]
     async fn connect_as(
         supervisor: &Arc<Supervisor>,
         client_id: &str,

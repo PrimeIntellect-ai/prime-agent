@@ -13,8 +13,8 @@ Call directly from the kernel:
 children = await rlm.list_subagents()
 child = next((item for item in children if item.active_session_id), None)
 if child is not None:
-    worker = await agent_observe.get_agent(child.session_name)
-    recent = await agent_observe.recent_messages(child.session_name, limit=6)
+    worker = await agent_observe.get_agent(child.name)
+    recent = await agent_observe.recent_messages(child.name, limit=6)
     # Deletion is a parent-owned RLM operation, not an observe mutation:
     await rlm.delete_subagent(child)
 ```

@@ -17,6 +17,7 @@ pub(super) type LayoutOptions = (
     crate::terminal_image::ImageProtocol,
     (u16, u16),
     u16,
+    crate::markdown::MermaidMode,
     Option<u64>,
 );
 
@@ -353,6 +354,7 @@ impl AgentView {
             self.image_protocol,
             self.image_cell_px,
             self.image_max_rows(),
+            self.mermaid_mode,
             self.chrome.context.map(|context| context.context_window),
         );
         // Width-only changes invalidate the width-shaped row caches (entry heights, entry

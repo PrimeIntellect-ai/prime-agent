@@ -2,6 +2,8 @@ use super::*;
 use crate::theme::ColorMode;
 use serde_json::json;
 
+mod scroll;
+
 fn theme() -> Theme {
     Theme::builtin("prime", ColorMode::TrueColor)
 }

@@ -26,6 +26,7 @@ from pathlib import Path
 from uuid import uuid4
 from typing import Any, Literal
 
+from .paths import _agent_dir
 from .factory import check_factory_spec, require_factory_enabled
 
 if sys.platform == "darwin":
@@ -122,15 +123,6 @@ def _harness_query_terms(query: str) -> list[str]:
                 seen.add(term)
                 terms.append(term)
     return terms
-
-
-def _agent_dir() -> Path:
-    raw = (
-        os.environ.get("PRIME_AGENT_CODING_AGENT_DIR")
-        or os.environ.get("PI_CODING_AGENT_DIR")
-        or str(Path.home() / ".prime" / "agent")
-    )
-    return Path(raw).expanduser().resolve()
 
 
 def _require_refinements_enabled() -> None:

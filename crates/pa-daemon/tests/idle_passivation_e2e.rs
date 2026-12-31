@@ -794,7 +794,7 @@ async fn a_parent_rename_after_a_revival_and_second_passivation_reaches_the_chil
         .into_iter()
         .find(|row| row.rlm_child_id == handle.rlm_child_id)
         .expect("the child row after the rename");
-    assert_eq!(row.session_name, "renamed-lane");
+    assert_eq!(row.name, "renamed-lane");
 }
 
 /// An idle unowned ROOT passivates through the same worker-driven ask

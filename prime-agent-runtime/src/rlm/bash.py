@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from typing import Any, NoReturn, cast
 
 from . import _winjob
+from ._wirecap import binary_shrink_list, binary_trim_tail_text
 from .inbox_lifecycle import NoticeLifecycle
 
 _IS_POSIX = os.name == "posix"
@@ -293,6 +294,19 @@ def _capped(command: str) -> str:
     return command
 
 
+def _build_bash_completed_payload(
+    pid: int, command: str, result: BashResult, *, stopped: bool
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "bash.completed",
+        "pid": pid,
+        "command": _capped(command),
+        "exitCode": result.exit_code,
+        "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
+    }
+    if stopped:
+        payload["stopped"] = True
+    return payload
 
 
 def _completion_reaches(
@@ -1128,16 +1142,12 @@ class BashHandle:
             await self._awaiters_free_event().wait()
             if self._awaited_by_creating_cell or not repl.is_active() or not self._claim_notice():
                 return
-            command = _capped(self.command)
-            payload: dict[str, Any] = {
-                "type": "bash.completed",
-                "pid": self._pid,
-                "command": command,
-                "exitCode": result.exit_code,
-                "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
-            }
-            if self._stopped:
-                payload["stopped"] = True
+            payload = _build_bash_completed_payload(
+                self._pid, self.command, result, stopped=self._stopped
+            )
+            command = payload["command"]
+            # Keep the raw {"status": "ok"} ack; rlm.host_request unwraps the envelope's
+            # "result".
             reply = await repl.host_request(payload)
             if isinstance(reply, dict) and reply.get("status") == "ok":
                 # Notice accepted by the host; later reads must ask it to withdraw.
@@ -1181,6 +1191,7 @@ class BashHandle:
 
         if not repl.is_active():
             return
+        # Send synchronously so withdrawal stays ahead of the reading cell's done frame.
         repl._send(
             {
                 "event": "host_request",
@@ -1678,16 +1689,12 @@ class PersistentBashHandle(BashHandle):
             await self._awaiters_free_event().wait()
             if self._awaited_by_creating_cell or not repl.is_active() or not self._claim_notice():
                 return
-            command = _capped(self.command)
-            payload: dict[str, Any] = {
-                "type": "bash.completed",
-                "pid": self._pid,
-                "command": command,
-                "exitCode": result.exit_code,
-                "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
-            }
-            if self._stopped:
-                payload["stopped"] = True
+            payload = _build_bash_completed_payload(
+                self._pid, self.command, result, stopped=self._stopped
+            )
+            command = payload["command"]
+            # Keep the raw {"status": "ok"} ack; rlm.host_request unwraps the envelope's
+            # "result".
             reply = await repl.host_request(payload)
             if isinstance(reply, dict) and reply.get("status") == "ok":
                 self._arm_consumed_notice(command)
@@ -2241,14 +2248,12 @@ def _cap_activity_rows(
     if len(json.dumps([rows[i] for i in droppable])) < excess:
         rows[:] = [rows[eviction_order[-1]]]
         return
-    lo, hi = 1, len(droppable)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if len(json.dumps([rows[i] for i in droppable[:mid]])) >= excess:
-            hi = mid
-        else:
-            lo = mid + 1
-    drop_set = set(droppable[:lo])
+    count = binary_shrink_list(
+        len(droppable),
+        excess,
+        lambda count: len(json.dumps([rows[i] for i in droppable[:count]])),
+    )
+    drop_set = set(droppable[:count])
     rows[:] = [row for index, row in enumerate(rows) if index not in drop_set]
 
 
@@ -2259,21 +2264,7 @@ def _cap_tail_text(
     cap: int = _BASH_ACTIVITY_WIRE_CAP,
 ) -> str:
     """Trim ``tail`` from the oldest end via binary search so ``frame`` fits under ``cap``."""
-    size = len(json.dumps(frame))
-    if size <= cap or not tail:
-        return tail
-    overhead = size - len(json.dumps(tail))
-    max_encoded_tail = cap - overhead
-    if max_encoded_tail < 2:
-        return ""
-    lo, hi = 0, len(tail)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if len(json.dumps(tail[-mid:])) <= max_encoded_tail:
-            lo = mid
-        else:
-            hi = mid - 1
-    return tail[-lo:] if lo else ""
+    return binary_trim_tail_text(frame, tail, cap=cap)
 
 
 def activity_request(action: str, activity_id: str | None = None, lines: int = 50) -> dict[str, Any]:

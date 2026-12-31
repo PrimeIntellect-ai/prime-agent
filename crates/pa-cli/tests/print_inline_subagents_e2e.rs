@@ -849,11 +849,11 @@ fn print_inline_subagents_wait_for_a_retasked_child() {
     // settled child's stale first answer.
     let parent_text = serde_json::to_string(&parent_entries).unwrap();
     assert!(
-        parent_text.contains("FIRST-TASK done True kid finished the first task"),
+        parent_text.contains("FIRST-TASK completed True kid finished the first task"),
         "the collect before the follow-up read the first task's settled answer: {parent_text}"
     );
     assert!(
-        parent_text.contains("SECOND-TASK done True kid finished the second task"),
+        parent_text.contains("SECOND-TASK completed True kid finished the second task"),
         "the collect after the follow-up returned the second task's answer: {parent_text}"
     );
 }
@@ -960,7 +960,7 @@ fn print_inline_subagents_report_a_failed_child_then_a_clean_retry() {
         "the failure row (row {failure_at}) landed before the second reply (row {reply_at})"
     );
     assert!(
-        parent_text.contains("SECOND-COLLECT done None"),
+        parent_text.contains("SECOND-COLLECT completed None"),
         "the retry collected done with no stale error: {parent_text}"
     );
 }
@@ -1312,6 +1312,7 @@ alpha = await rlm.spawn("answer alpha", name="alpha")
 beta = await rlm.spawn("check self rename", name="beta")
 first = await rlm.collect([beta], timeout_ms=60000)
 assert first[0].settled and first[0].answer_text == "beta checked"
+assert first[0].status == "completed"
 try:
     await rlm.rename("alpha", session_id=beta)
 except Exception as error:
@@ -1319,9 +1320,9 @@ except Exception as error:
 else:
     raise AssertionError("parent rename accepted a duplicate sibling name")
 rows = await rlm.list_subagents()
-assert {row.rlm_child_id: row.session_name for row in rows} == {alpha.rlm_child_id: "alpha", beta.rlm_child_id: "beta"}
+assert {row.rlm_child_id: row.name for row in rows} == {alpha.rlm_child_id: "alpha", beta.rlm_child_id: "beta"}
 results = await rlm.collect(["alpha", "beta"], timeout_ms=60000)
-assert [(result.session_name, result.answer_text) for result in results] == [("alpha", "alpha answered"), ("beta", "beta checked")]
+assert [(result.name, result.answer_text) for result in results] == [("alpha", "alpha answered"), ("beta", "beta checked")]
 assert await rlm.rename("beta", session_id=beta) == "beta"
 assert await rlm.rename("gamma", session_id=beta) == "gamma"
 renamed = await rlm.collect(["gamma"], timeout_ms=60000)

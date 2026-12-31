@@ -12,10 +12,11 @@ use super::config_options::{
     config_options_value, model_value, publish_config_options, session_config_options, PickerModel,
     SessionConfigOption,
 };
-use super::daemon::{DaemonAcpState, DaemonLink};
+use super::daemon::DaemonAcpState;
 use super::jsonrpc;
 use super::producer::{self, UpdateProducer};
 use super::types;
+use crate::daemon_link::DaemonLink;
 use pa_types::daemon::DaemonCommand;
 
 /// The hosted session's picker state: the published options, the
@@ -55,11 +56,9 @@ pub(super) async fn handle_set_config_option(
             })
     };
     let Some((daemon_session_id, config, producer)) = resolved else {
-        let _ = tx.send(jsonrpc::error_response(
+        let _ = tx.send(jsonrpc::invalid_params(
             &id,
-            jsonrpc::INVALID_PARAMS,
-            "Invalid params",
-            Some(&json!({ "reason": format!("Unknown ACP session: {}", params.session_id) })),
+            &format!("Unknown ACP session: {}", params.session_id),
         ));
         return;
     };
@@ -125,17 +124,12 @@ impl WireConfigError {
     /// The JSON-RPC error frame (the TS `invalidParams` data shape).
     fn response(self, id: &Value) -> Value {
         match self {
-            WireConfigError::InvalidParams(reason) => jsonrpc::error_response(
-                id,
-                jsonrpc::INVALID_PARAMS,
-                "Invalid params",
-                Some(&json!({ "reason": reason })),
-            ),
+            WireConfigError::InvalidParams(reason) => jsonrpc::invalid_params(id, &reason),
             WireConfigError::Internal(details) => jsonrpc::error_response(
                 id,
                 jsonrpc::INTERNAL_ERROR,
                 "Internal error",
-                Some(&json!({ "details": details })),
+                Some(json!({ "details": details })),
             ),
         }
     }

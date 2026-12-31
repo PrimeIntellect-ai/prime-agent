@@ -1,7 +1,8 @@
 //! Geometry uses the same wrapping traversal as painted Markdown rows.
 use super::{
-    block_cache_key, code_rows, heading_spans, normalize_source, parse_blocks, render_inline,
-    wrapped_span_count, Block, BlockKind, MarkdownBlockCache, MarkdownStyle,
+    block_cache_key, code_rows, heading_spans, mermaid_rows_if_eligible, normalize_source,
+    parse_blocks, render_inline, wrapped_span_count, Block, BlockKind, MarkdownBlockCache,
+    MarkdownStyle,
 };
 use crate::{Line, Span};
 use ratatui::style::Style;
@@ -98,6 +99,7 @@ pub(crate) fn markdown_row_count_tagged(
                     index,
                     width,
                     style.link_base_url.as_ref(),
+                    (style.mermaid_mode, style.message_streaming),
                 )
             })
             .flatten()
@@ -114,11 +116,17 @@ pub(crate) fn markdown_row_count_tagged(
             }
             BlockKind::Hr => 1,
             BlockKind::Code { lang } => {
-                code_rows(block, lang.as_deref(), style)
-                    .iter()
-                    .map(|row| wrapped_span_count(row, width))
-                    .sum::<usize>()
-                    + usize::from(blank_after(next, false))
+                let count = if let Some(rows) =
+                    mermaid_rows_if_eligible(block, lang.as_deref(), width, style)
+                {
+                    rows.len()
+                } else {
+                    code_rows(block, lang.as_deref(), style)
+                        .iter()
+                        .map(|row| wrapped_span_count(row, width))
+                        .sum::<usize>()
+                };
+                count + usize::from(blank_after(next, false))
             }
             BlockKind::Paragraph => {
                 block

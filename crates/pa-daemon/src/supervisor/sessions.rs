@@ -8,6 +8,7 @@ use super::{
     Result, RosterFamilySeedOwner, RouteAdmission, Supervisor, Value, ROUTE_TIMEOUT_MS,
     SUMMARY_TIMEOUT_MS,
 };
+use crate::summary::summary_u64;
 
 /// One spawn-name reservation held across a fresh-launch create (TS #2396): the only
 /// cross-create serializer for a same-name admission.
@@ -1328,7 +1329,7 @@ impl Supervisor {
         for resident in &residents {
             live_worker_ids.insert(resident.worker_id.clone());
             let descriptor = resident.descriptor.lock().await;
-            let fallback_scope = descriptor_name_scope(&descriptor);
+            let fallback_scope = NameScope::from_descriptor(&descriptor);
             resident_scopes.push((resident.worker_id.clone(), fallback_scope));
         }
         let mut roster_covered_workers = std::collections::HashSet::new();
@@ -1347,7 +1348,20 @@ impl Supervisor {
                 if entry.summary.get("sessionName").is_some() {
                     roster_covered_workers.insert(worker_id.to_string());
                 }
-                if let Some(existing_scope) = summary_name_scope(&entry.summary) {
+                let existing_scope = entry
+                    .summary
+                    .get("sessionName")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| {
+                        let mut scope = NameScope::from_summary(&entry.summary, name.to_string());
+                        scope.parent_session_id =
+                            scope.parent_session_id.filter(|id| !id.is_empty());
+                        scope.parent_session_path =
+                            scope.parent_session_path.filter(|path| !path.is_empty());
+                        scope
+                    });
+                if let Some(existing_scope) = existing_scope {
                     if reservation_key(&existing_scope) == target_key {
                         return Err(anyhow!(name_unavailable_error(&scope.name, scope.depth)));
                     }
@@ -1451,11 +1465,7 @@ impl Supervisor {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             roster.by_session_file(&canonical).map(|entry| {
                 (
-                    entry
-                        .summary
-                        .get("rlmDepth")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as u32,
+                    summary_u64(&entry.summary, "rlmDepth") as u32,
                     entry
                         .summary
                         .get("parentSessionId")
@@ -1538,71 +1548,6 @@ fn create_name_scope(command: &DaemonCommand, name: &str) -> NameScope {
         parent_session_id,
         parent_session_path,
     }
-}
-
-fn summary_name_scope(summary: &Value) -> Option<NameScope> {
-    let name = summary
-        .get("sessionName")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())?
-        .to_string();
-    let depth = summary.get("rlmDepth").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let parent_session_id = summary
-        .get("parentSessionId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string);
-    let parent_session_path = summary
-        .get("parentSessionPath")
-        .and_then(Value::as_str)
-        .filter(|path| !path.is_empty())
-        .map(str::to_string);
-    Some(NameScope {
-        id: summary
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        name,
-        depth,
-        parent_session_id,
-        parent_session_path,
-    })
-}
-
-fn descriptor_name_scope(
-    descriptor: &pa_types::daemon::DaemonWorkerDescriptor,
-) -> Option<NameScope> {
-    let rest = &descriptor.create_command.rest;
-    let name = rest
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())?
-        .to_string();
-    let meta = rest.get("runtimeMetadata").and_then(Value::as_object);
-    let depth = rest
-        .get("rlmDepth")
-        .or_else(|| meta.and_then(|meta| meta.get("rlmDepth")))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-    let parent_session_id = meta
-        .and_then(|meta| meta.get("parentSessionId"))
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string);
-    let parent_session_path = rest
-        .get("parentSessionPath")
-        .or_else(|| meta.and_then(|meta| meta.get("parentSessionFile")))
-        .and_then(Value::as_str)
-        .filter(|path| !path.is_empty())
-        .map(str::to_string);
-    Some(NameScope {
-        id: descriptor.root_session_id.clone().unwrap_or_default(),
-        name,
-        depth,
-        parent_session_id,
-        parent_session_path,
-    })
 }
 
 pub(super) fn saved_session_summary(
