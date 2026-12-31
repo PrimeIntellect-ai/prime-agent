@@ -109,6 +109,15 @@ mod tests {
             "ECONNRESET: model connection reset mid-stream",
             "Connection error.",
             "Request timed out.",
+            "HTTP 502 Bad Gateway",
+            "HTTP 503 Service Unavailable",
+            "HTTP 504 Gateway Timeout",
+            "Provider server error (520)",
+            "HTTP 522 Connection Timed Out",
+            "HTTP 524 A Timeout Occurred",
+            "Provider server error (525): SSL Handshake Failed",
+            "HTTP 526 Invalid SSL Certificate",
+            "Provider overloaded (overloaded_error, 529)",
         ] {
             let data = error_data(failure);
             assert_eq!(data["kind"], "model_transport", "{failure}: {data}");
@@ -129,8 +138,13 @@ mod tests {
         // idempotent replay (#200: 400/401 are never marked retryable).
         for failure in [
             "API Error: 429 rate limit exceeded",
-            "402 insufficient credits",
             "401 unauthorized",
+            "402 insufficient credits",
+            "403 forbidden",
+            "404 not found",
+            "408 Request Timeout",
+            "413 Payload Too Large",
+            "500 Internal Server Error",
             "Provider server error",
         ] {
             let data = error_data(failure);

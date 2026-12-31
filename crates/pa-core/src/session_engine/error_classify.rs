@@ -237,20 +237,20 @@ pub struct ErrorClassification {
 }
 
 impl ErrorClassification {
-    /// The nano-rlm #200 ACP-boundary view: only the exhausted model
-    /// connection family is `model_transport` (the one class a host may
-    /// re-prompt on). HTTP status errors keep their provider categories —
-    /// a host retry is a fresh prompt, not an idempotent replay, so
-    /// `retryable` verdicts from the auto-retry policy (rate limits,
-    /// quota, balance, malformed responses) do not transfer to the
-    /// boundary.
+    /// The nano-rlm #200 ACP-boundary view: exhausted client-to-model
+    /// transport failures (connection loss, stream drop, client timeout) and
+    /// transient gateway/edge HTTP 5xx blips (`502`, `503`, `504`, `520..=526`,
+    /// `529`) are `model_transport` (the class a host may re-prompt on).
+    /// Generic HTTP `500`, all `4xx` statuses (including `408` and `429`), and
+    /// context-limit errors keep their non-transport provider categories.
     #[must_use]
     pub fn is_model_transport(&self) -> bool {
-        // An HTTP-status classification (a 408 reads as `timeout`) is a
-        // provider answer over a live connection, not a model-connection
-        // failure: the status verdicts keep their provider categories.
-        matches!(self.subtype, "network_error" | "stream_drop" | "timeout")
+        if matches!(self.subtype, "network_error" | "stream_drop" | "timeout")
             && self.http_status.is_none()
+        {
+            return true;
+        }
+        matches!(self.http_status, Some(502 | 503 | 504 | 520..=526 | 529))
     }
 }
 
@@ -537,27 +537,39 @@ mod tests {
     }
 
     #[test]
-    fn model_transport_covers_only_the_connection_family() {
-        for message in ["ECONNRESET mid-stream", "Provider dropped the response stream (stream_drop): the stream ended inside a thinking block before the stop signal"] {
+    fn model_transport_covers_connection_and_gateway_5xx_blips() {
+        for message in [
+            "ECONNRESET mid-stream",
+            "Provider dropped the response stream (stream_drop): the stream ended inside a thinking block before the stop signal",
+            "Request timed out.",
+            "HTTP 502 Bad Gateway",
+            "HTTP 503 Service Unavailable",
+            "HTTP 504 Gateway Timeout",
+            "Provider server error (520)",
+            "HTTP 521 Web Server Is Down",
+            "HTTP 522 Connection Timed Out",
+            "HTTP 523 Origin Is Unreachable",
+            "HTTP 524 A Timeout Occurred",
+            "Provider server error (525): SSL Handshake Failed",
+            "HTTP 526 Invalid SSL Certificate",
+            "Provider overloaded (overloaded_error, 529)",
+        ] {
             assert!(classify(message).is_model_transport(), "{message}");
         }
-        // HTTP status errors keep their provider categories (#200: they
-        // retain the existing behavior, so none is boundary-retryable) —
-        // including the 408, whose `timeout` subtype is a provider
-        // rejection over a live connection, not an exhausted connect.
         for message in [
             "API Error: 429 rate limit exceeded",
             "401 unauthorized",
             "402 insufficient credits",
-            "500 Internal Server Error",
+            "403 forbidden",
+            "404 not found",
             "408 Request Timeout",
+            "413 Payload Too Large",
+            "500 Internal Server Error",
             "context_length_exceeded",
         ] {
             let classification = classify(message);
             assert!(!classification.is_model_transport(), "{message}");
         }
-        // The SDK timeout disclosure (no status) is the transport family.
-        assert!(classify("Request timed out.").is_model_transport());
     }
 
     #[test]

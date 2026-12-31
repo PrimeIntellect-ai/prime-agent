@@ -815,3 +815,22 @@ async fn unsupported_tool_failures_never_retry() {
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(message.stop_reason, StopReason::Error);
 }
+
+#[test]
+fn default_provider_retry_policy_spans_one_minute_gateway_blip_window() {
+    let policy = crate::settings::SettingsManager::in_memory(&crate::settings::Settings::default())
+        .get_provider_retry_policy();
+    assert!(policy.enabled);
+    assert_eq!(policy.max_retries, 5);
+    assert_eq!(policy.base_delay_ms, 2000);
+    assert_eq!(policy.max_retry_delay_ms, 60000);
+    let total_ms: u64 = (1..=policy.max_retries)
+        .map(
+            |attempt| match provider_retry_delay(attempt, None, &policy) {
+                ProviderRetryDelay::Wait { delay_ms } => delay_ms,
+                ProviderRetryDelay::ExceedsCap { .. } => panic!("unexpected cap"),
+            },
+        )
+        .sum();
+    assert_eq!(total_ms, 62_000);
+}
