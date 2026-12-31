@@ -100,6 +100,7 @@ mod tests {
                 harness_state_path: "/tmp/harness.json".to_string(),
                 rollback_of: None,
                 scope: None,
+                evaluation: None,
             },
             rows: Vec::new(),
         }

@@ -288,6 +288,20 @@ pub struct FactorySettings {
     pub enabled: Option<bool>,
 }
 
+/// Opt-in harness evaluation gate (`harnessEval`): when enabled, every
+/// refinement commit is scored against a held-out task suite before it is
+/// persisted. Global-only and off by default.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessEvalSettings {
+    pub enabled: Option<bool>,
+    /// Suite JSON file or directory containing `suite.json`; `~` expands and
+    /// relative paths resolve against the agent directory.
+    pub suite_path: Option<String>,
+    /// Default per-task timeout in seconds when a task does not set one.
+    pub timeout_secs: Option<u64>,
+}
+
 /// Wake-row routing mode for `agentInbox`:
 /// - `auto` (default): buffer notices in the held, coalescing inbox store,
 ///   showing 1–2 items inline in the wake row (and marking them read) when
@@ -387,6 +401,8 @@ pub struct Settings {
     pub auto_refine: Option<AutoRefineSettings>,
     /// Master switch for harness creation and context loading; unset preserves enabled behavior.
     pub harness_refinements: Option<bool>,
+    /// Opt-in evaluation gate for harness refinements (default off).
+    pub harness_eval: Option<HarnessEvalSettings>,
     pub agent_traces: Option<AgentTracesSettings>,
     pub factory: Option<FactorySettings>,
     pub agent_inbox: Option<AgentInboxSettings>,

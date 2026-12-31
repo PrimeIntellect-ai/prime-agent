@@ -28,6 +28,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "compaction",
     "autoRefine",
     "harnessRefinements",
+    "harnessEval",
     "agentTraces",
     "factory",
     "telemetry",

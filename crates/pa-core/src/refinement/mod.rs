@@ -478,6 +478,23 @@ pub fn get_refinement_history_path(harness_state_dir: &Path) -> PathBuf {
     harness_state_dir.join(REFINEMENT_HISTORY_FILE_NAME)
 }
 
+/// Verdict of the opt-in harness evaluation gate for one refinement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefinementEvalSummary {
+    pub accepted: bool,
+    pub suite: String,
+    pub baseline_passed: usize,
+    pub candidate_passed: usize,
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regressions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub improvements: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// One refinement outcome (applied-edit record), persisted for rollback.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -492,6 +509,9 @@ pub struct RefinementResult {
     pub rollback_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<HarnessScope>,
+    /// Opt-in harness evaluation verdict when the gate ran for this refinement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation: Option<RefinementEvalSummary>,
 }
 
 /// One applied (or failed) edit with before/after snapshots: the TS
@@ -960,6 +980,7 @@ mod tests {
             harness_state_path: get_harness_state_path(&dir).display().to_string(),
             rollback_of: None,
             scope: None,
+            evaluation: None,
         };
         append_global_refinement(&dir, &result).unwrap();
         let loaded = load_global_refinement_history(&dir);
@@ -1005,6 +1026,7 @@ mod tests {
             harness_state_path: String::new(),
             rollback_of: None,
             scope: None,
+            evaluation: None,
         };
         let body = format_refinement_notice_body(&result);
         assert!(body.starts_with("created a memory about the flaky test"));

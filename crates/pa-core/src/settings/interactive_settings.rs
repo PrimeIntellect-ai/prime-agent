@@ -24,6 +24,13 @@ impl SettingsManager {
         self.save_global_scope(&["harnessRefinements"])
     }
 
+    /// Opt-in harness evaluation gate settings (global only; a project
+    /// settings file cannot enable a gate the user did not opt into).
+    #[must_use]
+    pub fn get_harness_eval(&self) -> Option<super::types::HarnessEvalSettings> {
+        self.global_settings().harness_eval.clone()
+    }
+
     /// The service the bundled websearch skill queries (default Serper). Global only, like the
     /// stored keys it selects between: project settings cannot switch it.
     #[must_use]

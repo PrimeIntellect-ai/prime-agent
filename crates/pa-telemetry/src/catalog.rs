@@ -1247,6 +1247,26 @@ const HARNESS_REFINEMENTS_CHANGED: EventRule = EventRule {
     properties: &[("enabled", required(boolean()))],
 };
 
+/// Adoption of the harness evaluation substrate: one event per scored suite
+/// (the opt-in refinement gate or the `eval run` CLI).
+const HARNESS_EVALUATION_RAN: EventRule = EventRule {
+    name: "harness evaluation ran",
+    since: 2,
+    properties: &[
+        ("source", required(enum_rule(&["cli", "gate"], "cli"))),
+        (
+            "outcome",
+            required(enum_rule(
+                &["completed", "accepted", "rejected"],
+                "completed",
+            )),
+        ),
+        ("passed", required(count())),
+        ("total", required(count())),
+        ("duration_ms", optional(duration())),
+    ],
+};
+
 /// Adoption of the web search provider setting: the chosen provider's id only.
 const WEB_SEARCH_PROVIDER_CHANGED: EventRule = EventRule {
     name: "web search provider changed",
@@ -1262,6 +1282,7 @@ const WEB_SEARCH_PROVIDER_CHANGED: EventRule = EventRule {
 pub fn catalog() -> Vec<&'static EventRule> {
     let mut all: Vec<&'static EventRule> = vec![
         &HARNESS_REFINEMENTS_CHANGED,
+        &HARNESS_EVALUATION_RAN,
         &WEB_SEARCH_PROVIDER_CHANGED,
         &AGENT_STARTED,
         &AGENT_RUN_COMPLETED,

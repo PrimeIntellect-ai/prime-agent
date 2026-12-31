@@ -1120,6 +1120,52 @@ fn stop_reason(last_assistant: Option<&AssistantMessage>) -> &'static str {
 /// [`telemetry_switch`] re-read before every delivery pass. Never fails: a
 /// broken install id falls back to a no-op client (TS parity: capture
 /// disables itself when the installation identity cannot be created).
+/// Primitive properties for the `harness evaluation ran` adoption event.
+#[must_use]
+pub fn harness_evaluation_properties(
+    execution_mode: &str,
+    source: &'static str,
+    outcome: &'static str,
+    passed: usize,
+    total: usize,
+    duration_ms: Option<u64>,
+) -> Properties {
+    let mut properties = base_properties(execution_mode);
+    properties.set("source", Value::from(source));
+    properties.set("outcome", Value::from(outcome));
+    properties.set(
+        "passed",
+        Value::from(u64::try_from(passed).unwrap_or(u64::MAX)),
+    );
+    properties.set(
+        "total",
+        Value::from(u64::try_from(total).unwrap_or(u64::MAX)),
+    );
+    if let Some(duration_ms) = duration_ms {
+        properties.set("duration_ms", Value::from(duration_ms));
+    }
+    properties
+}
+
+/// Fire-and-forget adoption emission for a harness evaluation gate decision.
+pub fn track_harness_evaluation(
+    settings: &crate::settings::SettingsManager,
+    agent_dir: &std::path::Path,
+    source: &'static str,
+    outcome: &'static str,
+    passed: usize,
+    total: usize,
+    duration_ms: Option<u64>,
+) {
+    if !telemetry_switch(settings).enabled() {
+        return;
+    }
+    let client = build_client(settings, agent_dir);
+    let properties =
+        harness_evaluation_properties("cli", source, outcome, passed, total, duration_ms);
+    client.track("harness evaluation ran", properties);
+}
+
 pub fn build_client(
     settings: &crate::settings::SettingsManager,
     agent_dir: &std::path::Path,

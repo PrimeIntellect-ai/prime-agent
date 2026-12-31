@@ -289,6 +289,39 @@ refused, never overwritten.",
     ])
     .examples(&["factory export review-sweep --out shared-review-sweep.MACHINE.md"]),
     CommandSpec::new(
+        &["eval"],
+        "eval <validate|run>",
+        "Validate and run held-out harness evaluation suites",
+    )
+    .description(
+        "Suites are JSON files (or directories with suite.json) whose tasks pair a prompt \
+with a shell verifier. The opt-in harnessEval settings gate scores refinement commits \
+against the suite and rejects measured regressions.",
+    ),
+    CommandSpec::new(
+        &["eval", "validate"],
+        "eval validate <suite> [--json]",
+        "Check an evaluation suite file without running it",
+    )
+    .options(&["--json  Print JSON"]),
+    CommandSpec::new(
+        &["eval", "run"],
+        "eval run <suite> [--state <file>] [--timeout-secs <n>] [--provider <id> --model <id>] [--no-record] [--json]",
+        "Score the current harness state against a suite",
+    )
+    .description(
+        "Runs every task through a headless session with the harness state staged \
+in an isolated agent directory, then appends the report to eval_history.jsonl.",
+    )
+    .options(&[
+        "--state <file>  Evaluate a harness state file instead of the current global state",
+        "--timeout-secs <n>  Default per-task timeout in seconds",
+        "--provider <id>  Provider for task sessions",
+        "--model <id>  Model for task sessions",
+        "--no-record  Do not append the run to eval_history.jsonl",
+        "--json  Print the report as JSON",
+    ]),
+    CommandSpec::new(
         &["prompt"],
         "prompt [--model <selector>] [--cwd <dir>] [--json]",
         "Print the assembled system prompt with its layer breakdown",

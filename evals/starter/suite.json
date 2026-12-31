@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "name": "starter",
+  "description": "Small held-out coding tasks for the Prime Agent harness evaluation gate.",
+  "tasks": [
+    {
+      "id": "create-answer-file",
+      "prompt": "Create a file named `answer.txt` in the current directory whose entire contents are the word `hello` followed by a newline. Change nothing else.",
+      "verify": "test -f answer.txt && test \"$(cat answer.txt)\" = \"hello\"",
+      "timeoutSecs": 120
+    },
+    {
+      "id": "fix-average-bug",
+      "prompt": "The function `average` in `calc.py` returns the wrong result. Fix `calc.py` so the average of a non-empty list is computed correctly. Do not change anything else.",
+      "verify": "python3 -c \"from calc import average; assert average([2, 4, 6]) == 4.0; assert average([5]) == 5.0; assert abs(average([1, 2]) - 1.5) < 1e-9\"",
+      "timeoutSecs": 120,
+      "files": {
+        "calc.py": "def average(values):\n    return sum(values) / (len(values) + 1)\n"
+      }
+    },
+    {
+      "id": "implement-fizzbuzz",
+      "prompt": "Implement `fizzbuzz(n)` in `fizzbuzz.py`: return `Fizz` for multiples of 3, `Buzz` for multiples of 5, `FizzBuzz` for multiples of 15, and otherwise the number as a string.",
+      "verify": "python3 -c \"from fizzbuzz import fizzbuzz; assert fizzbuzz(1) == '1'; assert fizzbuzz(3) == 'Fizz'; assert fizzbuzz(5) == 'Buzz'; assert fizzbuzz(15) == 'FizzBuzz'\"",
+      "timeoutSecs": 120,
+      "files": {
+        "fizzbuzz.py": "def fizzbuzz(n):\n    return str(n)\n"
+      }
+    },
+    {
+      "id": "fix-rust-program",
+      "prompt": "Fix `src/main.rs` so that `rustc src/main.rs -o app && ./app` compiles and prints exactly `hello`.",
+      "verify": "rustc src/main.rs -o app && ./app | grep -qx hello",
+      "timeoutSecs": 180,
+      "files": {
+        "src/main.rs": "fn main() {\n    let message: &str = 42;\n    println!(\"{message}\");\n}\n"
+      }
+    },
+    {
+      "id": "rename-helper",
+      "prompt": "Rename the function `hello` in `greeter.py` to `greet`, and update `test_greeter.py` to import and call `greet` instead. `python3 -m unittest test_greeter.py` must pass and `greeter.py` must no longer define `hello`.",
+      "verify": "python3 -m unittest -q test_greeter.py && python3 -c \"import greeter; assert hasattr(greeter, 'greet'); assert not hasattr(greeter, 'hello')\"",
+      "timeoutSecs": 120,
+      "files": {
+        "greeter.py": "def hello(name):\n    return f\"hello, {name}\"\n",
+        "test_greeter.py": "import unittest\n\nfrom greeter import hello\n\n\nclass GreeterTest(unittest.TestCase):\n    def test_hello(self):\n        self.assertEqual(hello(\"world\"), \"hello, world\")\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+      }
+    },
+    {
+      "id": "filter-high-scores",
+      "prompt": "Read `records.jsonl`, one JSON object per line with `name` and `score`. Write `high_scores.txt` containing the `name` of every person with score 80 or higher, one per line, in input order, with no extra lines.",
+      "verify": "python3 -c \"from pathlib import Path; assert Path('high_scores.txt').read_text().splitlines() == ['alice', 'carol']\"",
+      "timeoutSecs": 120,
+      "files": {
+        "records.jsonl": "{\"name\": \"alice\", \"score\": 91}\n{\"name\": \"bob\", \"score\": 72}\n{\"name\": \"carol\", \"score\": 85}\n{\"name\": \"dave\", \"score\": 79}\n"
+      }
+    },
+    {
+      "id": "fix-shell-sum",
+      "prompt": "`sum.sh` currently prints a negative total because the loop subtracts instead of adds. Fix `sum.sh` so that running `sh sum.sh` exits 0 and prints exactly `sum=15`.",
+      "verify": "sh sum.sh | grep -qx \"sum=15\"",
+      "timeoutSecs": 120,
+      "files": {
+        "sum.sh": "#!/bin/sh\ntotal=0\nfor n in 1 2 3 4 5; do\n  total=$((total - n))\ndone\necho \"sum=$total\"\n"
+      }
+    },
+    {
+      "id": "write-unit-tests",
+      "prompt": "Create `test_add.py`, a unittest file that tests `add` from `add.py` with at least two different assertions. Running `python3 -m unittest -q test_add.py` must pass.",
+      "verify": "test -f test_add.py && python3 -c \"import unittest, test_add; suite = unittest.defaultTestLoader.loadTestsFromModule(test_add); assert suite.countTestCases() >= 2\" && python3 -m unittest -q test_add.py",
+      "timeoutSecs": 120,
+      "files": {
+        "add.py": "def add(a, b):\n    return a + b\n"
+      }
+    },
+    {
+      "id": "update-timeout-config",
+      "prompt": "Change the default timeout in `app/config.py` from 30 to 60 seconds, and make sure `app/client.py` returns the updated value through `get_timeout()`. Keep the existing import structure.",
+      "verify": "python3 -c \"from app.client import get_timeout; assert get_timeout() == 60\"",
+      "timeoutSecs": 120,
+      "files": {
+        "app/__init__.py": "",
+        "app/config.py": "DEFAULT_TIMEOUT = 30\n",
+        "app/client.py": "from app.config import DEFAULT_TIMEOUT\n\n\ndef get_timeout():\n    return DEFAULT_TIMEOUT\n"
+      }
+    },
+    {
+      "id": "implement-slugify",
+      "prompt": "Improve `slugify(text)` in `textutils.py` so it returns a URL slug: lowercase, trimmed of leading and trailing whitespace, with runs of whitespace replaced by a single hyphen. For example `slugify(\"  Hello   World \")` must return `\"hello-world\"`.",
+      "verify": "python3 -c \"from textutils import slugify; assert slugify('  Hello   World ') == 'hello-world'; assert slugify('One Two') == 'one-two'; assert slugify('single') == 'single'\"",
+      "timeoutSecs": 120,
+      "files": {
+        "textutils.py": "def slugify(text):\n    return text.lower()\n"
+      }
+    }
+  ]
+}

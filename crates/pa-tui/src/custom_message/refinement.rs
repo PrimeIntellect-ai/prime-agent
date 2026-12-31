@@ -45,9 +45,31 @@ pub(crate) fn refinement_outcome_entries(message: &Value, details: &Value) -> Ve
         .filter(|edit| edit.get("applied").and_then(Value::as_bool) == Some(true))
         .collect();
     let rollback_of = details.get("rollbackOf").and_then(Value::as_str);
-    let outcome = refinement_outcome_line(edits, &applied, rollback_of);
+    let evaluation_rejected = details
+        .pointer("/evaluation/accepted")
+        .and_then(Value::as_bool)
+        == Some(false);
+    let outcome = if evaluation_rejected {
+        let field = |name: &str| {
+            details
+                .pointer(&format!("/evaluation/{name}"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        format!(
+            "Harness refinement rejected by evaluation \u{b7} baseline {}/{} \u{2192} candidate {}/{}",
+            field("baselinePassed"),
+            field("total"),
+            field("candidatePassed"),
+            field("total")
+        )
+    } else {
+        refinement_outcome_line(edits, &applied, rollback_of)
+    };
     let header = if outcome.starts_with("Harness refined \u{b7}") {
         "Harness refined".to_string()
+    } else if evaluation_rejected {
+        "Harness refinement rejected".to_string()
     } else {
         outcome.clone()
     };
@@ -563,6 +585,35 @@ mod tests {
             panic!("empty-edits refinement row: {empty:?}");
         };
         assert_eq!(row.header, "Harness unchanged \u{b7} no edits applied");
+
+        // A gate rejection renders its own header and score line.
+        let rejected = decoded(&json!({
+            "role": "custom",
+            "customType": REFINEMENT_OUTCOME_CUSTOM_TYPE,
+            "content": "Refinement rejected by harness evaluation: remove the marker",
+            "display": true,
+            "details": {
+                "refinementId": "refine_2",
+                "summary": "remove the marker",
+                "scope": "global",
+                "edits": [
+                    { "action": "delete", "kind": "memory", "id": "m", "applied": false, "error": "rejected by harness evaluation: regressed on 1 task: marker" }
+                ],
+                "evaluation": { "accepted": false, "suite": "core", "baselinePassed": 2, "candidatePassed": 1, "total": 2 }
+            },
+        }));
+        let [ChatEntry::RefinementOutcome(row)] = rejected.as_slice() else {
+            panic!("rejected refinement row: {rejected:?}");
+        };
+        assert_eq!(row.header, "Harness refinement rejected");
+        assert!(
+            row.meta.contains("baseline 2/2 \u{2192} candidate 1/2"),
+            "{}",
+            row.meta
+        );
+        assert!(row.edits[0].label[0]
+            .text
+            .contains("rejected by harness evaluation"));
 
         // An unknown scope fails the envelope check and renders the notice.
         let malformed = decoded(&json!({

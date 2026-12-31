@@ -575,6 +575,9 @@ mod compaction_outcome_tests;
 #[cfg(test)]
 mod compaction_unblocked_tests;
 
+#[cfg(test)]
+mod refine_eval_tests;
+
 impl Drop for AgentSession {
     fn drop(&mut self) {
         self.refinement_cancel

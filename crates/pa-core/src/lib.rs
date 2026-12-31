@@ -49,6 +49,7 @@ pub mod cron;
 pub mod export_html;
 pub(crate) mod file_read_cache;
 pub mod goals;
+pub mod harness_eval;
 pub mod kernel;
 pub mod mcp;
 pub mod models;
