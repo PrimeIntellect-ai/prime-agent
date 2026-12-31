@@ -150,6 +150,49 @@ impl Supervisor {
         }
     }
 
+    pub(crate) async fn publish_session_closed(
+        &self,
+        active_session_id: &str,
+        reason: crate::protocol::DaemonSessionClosedReason,
+    ) {
+        const TERMINAL_DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+        let payload = Arc::new(
+            serde_json::to_value(crate::protocol::DaemonOutbound::SessionClosed {
+                active_session_id: active_session_id.to_string(),
+                reason,
+                meta: None,
+                rest: serde_json::Map::default(),
+            })
+            .unwrap_or_else(|_| {
+                serde_json::json!({
+                    "type": "session_closed",
+                    "activeSessionId": active_session_id,
+                    "reason": reason,
+                })
+            }),
+        );
+        let lagged = self
+            .session_subscribers
+            .publish_guaranteed(active_session_id, &payload, TERMINAL_DELIVERY_TIMEOUT)
+            .await;
+        if !lagged.is_empty() {
+            self.log_line(&format!(
+                "clients {} timed out receiving session_closed (session {active_session_id})",
+                lagged.join(", ")
+            ));
+        }
+        let direct = self
+            .direct_session_subscribers
+            .publish_guaranteed(active_session_id, &payload, TERMINAL_DELIVERY_TIMEOUT)
+            .await;
+        if !direct.is_empty() {
+            self.log_line(&format!(
+                "direct clients {} timed out receiving session_closed (session {active_session_id})",
+                direct.join(", ")
+            ));
+        }
+    }
+
     /// The abort supervision's declaration event (`daemon event` schema v1,
     /// kind `compaction_abort_declared`): one count, never session payload.
     pub(crate) fn note_compaction_abort_declared(&self) {

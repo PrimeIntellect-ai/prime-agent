@@ -3,7 +3,7 @@
 //! execution.
 
 mod config;
-mod env;
+pub(crate) mod env;
 mod session_core;
 
 pub(crate) use config::WorkerConfig;

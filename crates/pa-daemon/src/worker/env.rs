@@ -17,14 +17,19 @@ pub(crate) enum KillCloseReason {
 }
 
 impl KillCloseReason {
-    /// The `rlmCloseReason` marker of a child-close cascade (the plain client
-    /// kill carries none).
-    pub(crate) fn from_payload(payload: &Value) -> Self {
-        match payload.get("rlmCloseReason").and_then(Value::as_str) {
+    /// The `rlmCloseReason` marker from a `kill` command's extra fields map.
+    pub(crate) fn from_rest(rest: &serde_json::Map<String, Value>) -> Self {
+        match rest.get("rlmCloseReason").and_then(Value::as_str) {
             Some("shutdown") => Self::Shutdown,
             Some("replaced") => Self::Replaced,
             _ => Self::Killed,
         }
+    }
+
+    /// The `rlmCloseReason` marker of a child-close cascade (the plain client
+    /// kill carries none).
+    pub(crate) fn from_payload(payload: &Value) -> Self {
+        payload.as_object().map_or(Self::Killed, Self::from_rest)
     }
 
     /// The wire `session_closed` reason.

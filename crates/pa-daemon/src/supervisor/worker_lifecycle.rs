@@ -182,12 +182,27 @@ impl Supervisor {
         resident: &Arc<ResidentWorker>,
         rest: &Map<String, Value>,
     ) -> bool {
+        let active_id = resident
+            .descriptor
+            .lock()
+            .await
+            .root_active_session_id
+            .clone();
         if let Err(error) = self.stop_worker(resident).await {
             self.log_line(&format!(
                 "session worker {} stop after kill failed: {error:#}; the stop never durably started and stays retryable",
                 resident.worker_id
             ));
             return false;
+        }
+        // Guarantee terminal `session_closed` delivery even if the worker exited
+        // before its own fan-out task flushed to supervisor or direct clients.
+        let close_reason =
+            crate::worker::env::KillCloseReason::from_rest(rest).session_closed_reason();
+        self.publish_session_closed(&active_id, close_reason).await;
+        if resident.worker_id != active_id {
+            self.publish_session_closed(&resident.worker_id, close_reason)
+                .await;
         }
         // The archived-stop finalize (the plain kill's durable half): the killed tree's
         // scheduled jobs cancel durably and the root file carries the `archived` state, so

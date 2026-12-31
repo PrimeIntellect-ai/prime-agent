@@ -71,6 +71,7 @@ impl Supervisor {
                         // the stale address here.
                         if matches!(command, DaemonCommand::Detach { .. }) {
                             attached.detach(&self.session_subscribers, &selector);
+                            attached.detach_direct(&self.direct_session_subscribers, &selector);
                             return (
                                 vec![response_line(&response_success(
                                     Some(&command_id),
@@ -621,6 +622,8 @@ impl Supervisor {
                         // actually holds (the selector may be a durable-id alias). The registry
                         // entry goes first: delivery stops at the detach instant.
                         attached.detach(&self.session_subscribers, &resident.worker_id);
+                        attached
+                            .detach_direct(&self.direct_session_subscribers, &resident.worker_id);
                     }
                 }
                 if let DaemonCommand::Kill { rest, .. } = command {
