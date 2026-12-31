@@ -652,6 +652,18 @@ mod subscription_identity_tests {
             user_agent,
             format!("claude-cli/{}", super::CLAUDE_CODE_VERSION)
         );
+        let parsed: Vec<u32> = super::CLAUDE_CODE_VERSION
+            .split('.')
+            .map(|part| {
+                part.parse::<u32>()
+                    .expect("CLAUDE_CODE_VERSION segments are numeric")
+            })
+            .collect();
+        assert!(
+            parsed.as_slice() >= [2, 1, 290].as_slice(),
+            "Anthropic OAuth user-agent version must stay >= 2.1.290, got {}",
+            super::CLAUDE_CODE_VERSION
+        );
         assert_eq!(header("x-app"), Some("cli"));
         let beta = header("anthropic-beta").expect("the OAuth request sends the claude-code beta");
         assert!(beta.contains("claude-code-20250219"));
