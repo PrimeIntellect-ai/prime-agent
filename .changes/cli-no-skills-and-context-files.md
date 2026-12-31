@@ -1,0 +1,1 @@
+- Honoured `--no-skills` and `--no-context-files` CLI flags in interactive and headless sessions.

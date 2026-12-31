@@ -292,12 +292,15 @@ impl Supervisor {
             // respawned child keeps its provenance (its ledger
             // re-registers idempotently either way).
             "spawnedByRequestId",
+            "sessionId",
             "systemPrompt",
             "appendSystemPrompt",
             // The session's explicit delegation effort: a dropped key
             // respawns the child without its prompt layer.
             "subagentEffort",
             "skills",
+            "noSkills",
+            "noContextFiles",
             "promptTemplates",
             "autonomous",
             "executionMode",
