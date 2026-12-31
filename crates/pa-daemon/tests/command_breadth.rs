@@ -20,6 +20,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "get_direct_worker_transport", "activeSessionId": "sess"}"#,
     ),
     ("roster_subscribe", r#"{"type": "roster_subscribe"}"#),
+    (
+        "worker_idle_passivation",
+        r#"{"type": "worker_idle_passivation", "workerToken": "token"}"#,
+    ),
     ("roster_unsubscribe", r#"{"type": "roster_unsubscribe"}"#),
     ("list_saved_sessions", r#"{"type": "list_saved_sessions"}"#),
     ("create", r#"{"type": "create"}"#),
@@ -471,4 +475,19 @@ fn unknown_type_keeps_the_ts_error_string() {
         "Invalid daemon command: malformed kill command"
     );
     assert!(!error.is_unknown_command());
+
+    for type_name in ["factory_activity", "worker_idle_passivation"] {
+        let line = serde_json::json!({
+            "type": "command",
+            "id": "c3",
+            "protocol": {"name": "prime-agent.daemon", "version": 7},
+            "command": {"type": type_name},
+        })
+        .to_string();
+        let error = parse_daemon_command_line(&line).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Unknown daemon command: {type_name}")
+        );
+    }
 }

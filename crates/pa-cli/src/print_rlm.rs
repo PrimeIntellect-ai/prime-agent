@@ -1043,14 +1043,20 @@ impl RlmSubagentHost for InlineHost {
                     any_settled |= !unsettled;
                     results.push(RlmChildResult {
                         rlm_child_id: child.rlm_child_id.clone(),
-                        session_name: Some(
+                        name: Some(
                             child
                                 .node
                                 .session_name()
                                 .unwrap_or_else(|| child.rlm_child_id.clone()),
                         ),
                         session_dir: Some(child.node.session_dir.clone()),
-                        status: if unsettled { "running" } else { state.status },
+                        status: if unsettled {
+                            "running"
+                        } else if state.status == "done" {
+                            "completed"
+                        } else {
+                            state.status
+                        },
                         settled: !unsettled,
                         // A factory child's task work is busy while it is
                         // unsettled or a background `bash()` it left behind
@@ -1068,7 +1074,7 @@ impl RlmSubagentHost for InlineHost {
                                 .unwrap_or_else(crate::util_time::now_ms)
                                 .saturating_sub(state.started_at_ms),
                         ),
-                        tool_uses: None,
+                        tool_use_count: None,
                         input_tokens: None,
                         output_tokens: None,
                         cost_usd: None,
@@ -1166,7 +1172,7 @@ fn roster_entry(
         rlm_child_id: child.rlm_child_id.clone(),
         active_session_id: Some(child.node.session_id.clone()),
         session_id: Some(child.node.session_id.clone()),
-        session_name: child
+        name: child
             .node
             .session_name()
             .unwrap_or_else(|| child.rlm_child_id.clone()),
@@ -1186,7 +1192,7 @@ fn roster_entry(
         replied_since_task: Some(state.replied_since_task),
         progress_note: None,
         label: None,
-        last_activity_at: Some(state.started_at_ms),
+        last_activity_at_ms: Some(state.started_at_ms),
         activity_stale_ms: None,
     }
 }
@@ -1473,12 +1479,18 @@ mod tests {
         let state = child.state.lock().await;
         let outcome = (state.status, state.answer_text.clone(), state.error.clone());
         drop(state);
+        let results = InlineHost(Arc::clone(&node))
+            .collect(vec![child.rlm_child_id.clone()], 0, /*wait_any*/ false)
+            .await
+            .expect("the settled child collects");
         dispose_inline_subagents(&node).await;
         assert_eq!(
             outcome,
             ("done", Some("child answer".to_string()), None),
             "the 429 retries instead of failing the child"
         );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, "completed");
     }
 
     /// The fake python tool of the landing test: records one late receipt

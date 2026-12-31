@@ -2,11 +2,10 @@
 
 use serde_json::{json, Value};
 
-pub const PARSE_ERROR: i64 = -32700;
-pub const INVALID_REQUEST: i64 = -32600;
-pub const METHOD_NOT_FOUND: i64 = -32601;
-pub const INVALID_PARAMS: i64 = -32602;
-pub const INTERNAL_ERROR: i64 = -32603;
+pub use crate::jsonrpc::{
+    error_response, response, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND,
+    PARSE_ERROR,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
@@ -38,20 +37,6 @@ pub fn parse_request(body: &Value) -> Result<Request, Value> {
         method: method.to_string(),
         params: object.get("params").cloned().unwrap_or_else(|| json!({})),
     })
-}
-
-#[must_use]
-pub fn response(id: &Value, result: &Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
-}
-
-#[must_use]
-pub fn error_response(id: &Value, code: i64, message: &str, data: Option<Value>) -> Value {
-    let mut error = json!({ "code": code, "message": message });
-    if let Some(data) = data {
-        error["data"] = data;
-    }
-    json!({ "jsonrpc": "2.0", "id": id, "error": error })
 }
 
 /// The invalid-params error with a `google.rpc.BadRequest` detail.

@@ -459,7 +459,7 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
     let entry = &entries[0];
     assert_eq!(entry.rlm_child_id, handle.rlm_child_id);
     assert_eq!(entry.status, "completed");
-    assert_eq!(entry.session_name, "worker-a");
+    assert_eq!(entry.name, "worker-a");
     assert_eq!(entry.label.as_deref(), Some("ship the lane"));
     assert!(entry.session_dir.ends_with(&handle.rlm_child_id));
 
@@ -508,7 +508,7 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
         .await
         .expect("collect");
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].status, "done");
+    assert_eq!(results[0].status, "completed");
     assert!(results[0].settled);
     assert_eq!(results[0].answer_preview.as_deref(), Some("child answer"));
     let snapshot = children
@@ -581,7 +581,7 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
         .expect("collect the deleted child by id");
     assert_eq!(cancelled.len(), 1);
     assert_eq!(cancelled[0].rlm_child_id, handle.rlm_child_id);
-    assert_eq!(cancelled[0].session_name.as_deref(), Some("worker-a"));
+    assert_eq!(cancelled[0].name.as_deref(), Some("worker-a"));
     assert_eq!(cancelled[0].status, "cancelled");
     assert!(cancelled[0].settled);
     assert_eq!(
@@ -703,7 +703,7 @@ async fn rlm_spawn_from_a_client_owned_parent_without_a_session_file_runs_the_ch
         .await
         .expect("collect");
     assert_eq!(collected.len(), 1);
-    assert_eq!(collected[0].status, "done");
+    assert_eq!(collected[0].status, "completed");
     assert!(collected[0].settled);
 
     // The child's display entry still lands (the roster's hydration
@@ -913,7 +913,7 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
         }
     };
     assert_eq!(entries.len(), 1, "one child in the roster");
-    assert_eq!(entries[0].session_name, "system-1");
+    assert_eq!(entries[0].name, "system-1");
     // The supervisor roster carries the same settled decision child.
     let roster_summary = wait_until(Duration::from_secs(10), || {
         client.send_command("l1", &json!({ "type": "list" }));
@@ -1348,7 +1348,7 @@ async fn blocking_collect_releases_only_its_selected_task_prompt() {
         .await
         .expect("collect selected child");
     assert_eq!(selected_result.len(), 1);
-    assert_eq!(selected_result[0].status, "done");
+    assert_eq!(selected_result[0].status, "completed");
     assert!(selected_result[0].settled);
     assert_eq!(
         selected_result[0].answer_preview.as_deref(),
@@ -1369,7 +1369,7 @@ async fn blocking_collect_releases_only_its_selected_task_prompt() {
         .await
         .expect("collect child released at the turn boundary");
     assert_eq!(deferred_result.len(), 1);
-    assert_eq!(deferred_result[0].status, "done");
+    assert_eq!(deferred_result[0].status, "completed");
     assert!(deferred_result[0].settled);
     assert_eq!(
         deferred_result[0].answer_preview.as_deref(),
@@ -1387,7 +1387,7 @@ async fn blocking_collect_releases_only_its_selected_task_prompt() {
     assert_eq!(repeated.len(), 2);
     assert!(repeated
         .iter()
-        .all(|result| result.status == "done" && result.settled));
+        .all(|result| result.status == "completed" && result.settled));
     assert_eq!(
         spawn_kickoff_count(&selected_file, &selected.rlm_child_id),
         1

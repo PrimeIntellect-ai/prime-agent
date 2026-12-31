@@ -466,7 +466,7 @@ async fn concurrent_parent_renames_keep_the_last_applied_name() {
         "second"
     );
     let rows = sessions.list_subagents().await.expect("roster");
-    assert_eq!(rows[0].session_name, "second");
+    assert_eq!(rows[0].name, "second");
 }
 
 /// A `--no-session` tree's board reaches a spawned child: the parent's

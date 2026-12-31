@@ -635,8 +635,16 @@ impl SessionUi {
                 if let Some(settings) = &self.client_settings {
                     if let Err(error) = settings.set_mermaid_rendering_mode(value) {
                         self.error_row(&format!("{error:#}"), view);
+                        return;
                     }
                 }
+                // A live toggle updates the chat markdown render mode and
+                // invalidates layout through `LayoutOptions`: open chat
+                // diagrams repaint without waiting for the next reflow.
+                let mode = crate::markdown::MermaidMode::from_wire_name(value);
+                self.mermaid_mode = mode;
+                view.mermaid_mode = mode;
+                self.dirty = true;
             }
             "quiet-startup" => {
                 self.persist_bool_setting(

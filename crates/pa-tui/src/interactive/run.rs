@@ -278,6 +278,7 @@ async fn run_interactive_surface(
     let theme_warning = loaded_theme.warning;
     let mut view = AgentView::new(loaded_theme.theme);
     view.code_block_indent = options.code_block_indent.clone();
+    view.mermaid_mode = options.mermaid_mode;
     // The file-completion provider browses the SESSION cwd, not the process cwd: the completion
     // menu must browse the directory the user sees.
     let provider =

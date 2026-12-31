@@ -285,6 +285,35 @@ async fn await_gone(target: &ReapTarget, budget: Duration) -> bool {
     }
 }
 
+/// Scan candidate processes and retain only targets whose identity is stable across qualification.
+#[cfg(target_os = "linux")]
+fn scan_matching_procs(
+    is_protected: impl Fn(u32) -> bool,
+    mut predicate: impl FnMut(u32) -> Option<(ReapKind, Option<PathBuf>)>,
+) -> Vec<ReapTarget> {
+    let self_pid = std::process::id();
+    let mut targets = Vec::new();
+    for pid in numeric_proc_entries() {
+        if pid == self_pid || is_protected(pid) {
+            continue;
+        }
+        let start_id = crate::lease::get_process_start_id(pid);
+        let Some((kind, worker_socket)) = predicate(pid) else {
+            continue;
+        };
+        if crate::lease::get_process_start_id(pid).as_deref() != start_id.as_deref() {
+            continue;
+        }
+        targets.push(ReapTarget {
+            pid,
+            start_id,
+            worker_socket,
+            kind,
+        });
+    }
+    targets
+}
+
 /// The same-socket leftover workers, identified by the WORKER PROCESS SHAPE,
 /// never by the environment alone: an env-only match would kill a session's
 /// whole process tree (the `readoption_wake` regression). Linux-only (/proc).
@@ -295,60 +324,44 @@ fn same_socket_worker_targets(
     active_session: Option<&str>,
 ) -> Vec<ReapTarget> {
     let socket = normalize_socket_spelling(socket_path);
-    let mut targets = Vec::new();
-    for pid in numeric_proc_entries() {
-        if pid == std::process::id() || protected.contains(&pid) {
-            continue;
-        }
-        // The identity captures BEFORE every /proc read and re-verifies AFTER the
-        // qualification: a recycled pid must never leave a target under the REPLACEMENT'S identity.
-        let start_id = crate::lease::get_process_start_id(pid);
-        // The abandoned-id filter: workers whose env names the given-up id; `None` = whole census.
-        if let Some(active_session) = active_session {
-            if !proc_environ_names_active_session(pid, active_session) {
-                continue;
+    scan_matching_procs(
+        |pid| protected.contains(&pid),
+        |pid| {
+            // The abandoned-id filter: workers whose env names the given-up id; `None` = whole census.
+            if let Some(active_session) = active_session {
+                if !proc_environ_names_active_session(pid, active_session) {
+                    return None;
+                }
             }
-        }
-        let Some(argv) = read_proc_argv(pid) else {
-            continue;
-        };
-        if !is_worker_argv(&argv) {
-            continue;
-        }
-        // The executable check rides the UNFORGEABLE identity: argv[0] can be forged
-        // (`exec -a`); /proc/<pid>/exe names the binary the kernel actually loaded.
-        if !exe_is_product_binary(pid) {
-            continue;
-        }
-        let Some(environ) = read_proc_environ(pid) else {
-            continue;
-        };
-        if !environ.iter().any(|entry| {
-            entry
-                .strip_prefix(&format!("{}=", crate::worker::WORKER_SUPERVISOR_SOCKET_ENV))
-                .is_some_and(|value| socket_spelling_of(pid, value) == socket)
-        }) {
-            continue;
-        }
-        // The post-qualification identity re-check: the pid must still name the qualified process.
-        if crate::lease::get_process_start_id(pid).as_deref() != start_id.as_deref() {
-            continue;
-        }
-        // The KILL decision rests on the worker role and the same-socket identity alone - a
-        // leftover without its endpoint file still holds its lease.
-        let worker_socket = environ
-            .iter()
-            .find_map(|entry| entry.strip_prefix(&format!("{}=", crate::worker::WORKER_SOCKET_ENV)))
-            .filter(|path| is_our_worker_socket(path, socket_path))
-            .map(PathBuf::from);
-        targets.push(ReapTarget {
-            pid,
-            start_id,
-            worker_socket,
-            kind: ReapKind::Worker,
-        });
-    }
-    targets
+            let argv = read_proc_argv(pid)?;
+            if !is_worker_argv(&argv) {
+                return None;
+            }
+            // The executable check rides the UNFORGEABLE identity: argv[0] can be forged
+            // (`exec -a`); /proc/<pid>/exe names the binary the kernel actually loaded.
+            if !exe_is_product_binary(pid) {
+                return None;
+            }
+            let environ = read_proc_environ(pid)?;
+            if !environ.iter().any(|entry| {
+                entry
+                    .strip_prefix(&format!("{}=", crate::worker::WORKER_SUPERVISOR_SOCKET_ENV))
+                    .is_some_and(|value| socket_spelling_of(pid, value) == socket)
+            }) {
+                return None;
+            }
+            // The KILL decision rests on the worker role and the same-socket identity alone - a
+            // leftover without its endpoint file still holds its lease.
+            let worker_socket = environ
+                .iter()
+                .find_map(|entry| {
+                    entry.strip_prefix(&format!("{}=", crate::worker::WORKER_SOCKET_ENV))
+                })
+                .filter(|path| is_our_worker_socket(path, socket_path))
+                .map(PathBuf::from);
+            Some((ReapKind::Worker, worker_socket))
+        },
+    )
 }
 
 /// One socket value's identity AS THE TARGET PROCESS SEES IT: a relative
@@ -436,36 +449,21 @@ fn proc_environ_names_active_session(_pid: u32, _active_session: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn same_socket_supervisor_targets(socket_path: &Path) -> Vec<ReapTarget> {
     let socket = normalize_socket_spelling(socket_path);
-    let mut targets = Vec::new();
-    for pid in numeric_proc_entries() {
-        if pid == std::process::id() {
-            continue;
-        }
-        // Identity-first capture, as the worker census.
-        let start_id = crate::lease::get_process_start_id(pid);
-        let Some(mut argv) = read_proc_argv(pid) else {
-            continue;
-        };
-        resolve_relative_socket_tokens(pid, &mut argv);
-        if !supervisor_argv_names_socket(&argv, &socket) {
-            continue;
-        }
-        // Same unforgeable-exe gate as the worker census.
-        if !exe_is_product_binary(pid) {
-            continue;
-        }
-        // The post-qualification identity re-check.
-        if crate::lease::get_process_start_id(pid).as_deref() != start_id.as_deref() {
-            continue;
-        }
-        targets.push(ReapTarget {
-            pid,
-            start_id,
-            worker_socket: None,
-            kind: ReapKind::Supervisor,
-        });
-    }
-    targets
+    scan_matching_procs(
+        |_| false,
+        |pid| {
+            let mut argv = read_proc_argv(pid)?;
+            resolve_relative_socket_tokens(pid, &mut argv);
+            if !supervisor_argv_names_socket(&argv, &socket) {
+                return None;
+            }
+            // Same unforgeable-exe gate as the worker census.
+            if !exe_is_product_binary(pid) {
+                return None;
+            }
+            Some((ReapKind::Supervisor, None))
+        },
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -700,6 +698,40 @@ mod tests {
             worker_socket: None,
             kind: ReapKind::Worker,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_vanishes_during_qualification_is_omitted() {
+        let child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        assert!(
+            crate::lease::get_process_start_id(pid).is_some(),
+            "the child has a readable start id before the scan"
+        );
+        let mut child = ReapOnDrop(Some(child));
+        let mut predicate_ran = false;
+        let targets = scan_matching_procs(
+            |_| false,
+            |candidate| {
+                if candidate != pid {
+                    return None;
+                }
+                predicate_ran = true;
+                let mut child = child.0.take().expect("the child is still owned");
+                child.kill().expect("kill the child during qualification");
+                child.wait().expect("reap the child during qualification");
+                Some((ReapKind::Worker, None))
+            },
+        );
+        assert!(predicate_ran, "the scan qualified the spawned child");
+        assert!(
+            targets.iter().all(|target| target.pid != pid),
+            "a vanished process must not survive the post-qualification identity check"
+        );
     }
 
     /// Kills and reaps the child on any exit path (a failed assertion in

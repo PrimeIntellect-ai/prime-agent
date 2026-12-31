@@ -7,6 +7,7 @@ use super::{
     AgentObserveMessagePreview, AgentObserveRecentMessagesResult, AgentObserveSummary, Arc,
     FamilyIdentity, SupervisorLink, Value, AGENT_OBSERVE_PREVIEW_MAX_CHARS,
 };
+use crate::summary::{summary_bool, summary_u64};
 
 /// `agent_observe.*` controller for daemon workers: message previews and
 /// full session summaries from the supervisor. The roster this controller
@@ -344,26 +345,11 @@ pub(super) fn summaries_from_roster(
                 .and_then(|actions| actions.get("queuedCount"))
                 .and_then(Value::as_u64)
                 .unwrap_or_default() as usize;
-            let is_streaming = session
-                .get("isStreaming")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let is_compacting = session
-                .get("isCompacting")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let is_session_active = session
-                .get("isSessionActive")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let is_running_tools = session
-                .get("isRunningTools")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let attached_clients = session
-                .get("attachedClients")
-                .and_then(Value::as_u64)
-                .unwrap_or_default() as usize;
+            let is_streaming = summary_bool(&session, "isStreaming");
+            let is_compacting = summary_bool(&session, "isCompacting");
+            let is_session_active = summary_bool(&session, "isSessionActive");
+            let is_running_tools = summary_bool(&session, "isRunningTools");
+            let attached_clients = summary_u64(&session, "attachedClients") as usize;
             // TS #2493 `classifyAgentStatus`: residency is the row's LIVE `activeSessionId`
             // - the `all: true` roster's passivated children are INACTIVE, never live.
             let has_live_session = session

@@ -101,6 +101,11 @@ pub struct AgentView {
     /// The chat markdown fenced-code indent (`markdown.codeBlockIndent`;
     /// default two spaces).
     pub code_block_indent: String,
+    /// `markdown.mermaid` (`off`/`final`/`streaming`): the chat markdown
+    /// mermaid rendering mode the assistant text blocks render under. A
+    /// live `/settings` change updates this and invalidates the layout
+    /// cache (`LayoutOptions`).
+    pub mermaid_mode: crate::markdown::MermaidMode,
     pub editor: Editor,
     pub chrome: ChromeState,
     /// Queued input parked behind the running turn (steering/follow-up
@@ -390,6 +395,7 @@ impl AgentView {
         Self {
             theme,
             code_block_indent: "  ".to_string(),
+            mermaid_mode: crate::markdown::MermaidMode::default(),
             editor: Editor::new(),
             chrome: ChromeState::default(),
             queued: crate::queued::QueuedMessages::default(),

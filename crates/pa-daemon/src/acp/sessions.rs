@@ -12,12 +12,14 @@ use tokio::sync::Mutex;
 use super::daemon::{
     admit_session, attach_daemon_session, create_daemon_session, detach_daemon_session,
     reserve_session_slot, resolve_attached_daemon_session, resolve_session_mcp_servers,
-    summary_str, DaemonAcpOptions, DaemonAcpState, DaemonBinding, DaemonLink,
+    DaemonAcpOptions, DaemonAcpState, DaemonBinding,
 };
 use super::jsonrpc;
 use super::producer::FrameSink;
 use super::types::{self, AcpSessionUpdate, TextBlock};
 use super::wire_events::{wire_updates, WireMappingState};
+use crate::daemon_link::DaemonLink;
+use crate::summary::summary_str;
 
 /// The most session files one `session/list` page folds.
 const LIST_PAGE_FILES: u64 = 100;
@@ -168,11 +170,9 @@ pub(super) async fn open_saved_session(
         .flatten()
         .find(|row| row["id"].as_str() == Some(session_id))
     else {
-        return Err(jsonrpc::error_response(
+        return Err(jsonrpc::invalid_params(
             id,
-            jsonrpc::INVALID_PARAMS,
-            "Invalid params",
-            Some(&json!({ "reason": format!("Unknown session: {session_id}") })),
+            &format!("Unknown session: {session_id}"),
         ));
     };
     let cwd = row["cwd"].as_str().unwrap_or_default();
@@ -196,7 +196,7 @@ pub(super) async fn open_saved_session(
     let summary = create_daemon_session(link, create)
         .await
         .map_err(internal)?;
-    let active_session_id = summary_str(&summary, "activeSessionId");
+    let active_session_id = summary_str(&summary, "activeSessionId").to_string();
     // Loading the session this connection already hosts keeps the binding.
     if active_session_id == bound.active_session_id {
         let history = fetch_history(link, &active_session_id)
@@ -206,7 +206,7 @@ pub(super) async fn open_saved_session(
     }
     let mut loaded = DaemonBinding {
         active_session_id,
-        session_id: summary_str(&summary, "sessionId"),
+        session_id: summary_str(&summary, "sessionId").to_string(),
         cwd: PathBuf::from(summary_str(&summary, "cwd")),
         client_owned: false,
         mcp_owner_id: bound.mcp_owner_id.clone(),

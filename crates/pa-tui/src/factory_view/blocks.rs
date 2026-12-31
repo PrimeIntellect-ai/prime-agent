@@ -109,6 +109,10 @@ pub(crate) struct BlockDiagram {
     pub lines: Vec<Line>,
     pub node_rows: Vec<usize>,
     pub nav: LayerNav,
+    /// True when the renderer aborted at `MAX_DIAGRAM_CELLS` and returned its
+    /// one-line `[diagram too large to render: ...]` notice instead of a
+    /// drawn graph.
+    pub too_large: bool,
 }
 
 /// The painted layout as the selection walks it: each layer's states left
@@ -582,6 +586,7 @@ pub(crate) fn block_diagram(
         // resolves its row.
         node_rows: vec![0; states.len()],
         nav: nav.clone(),
+        too_large: true,
     };
     // Each back edge costs at least a departure row, an arrival row, and
     // two gutter columns, so 4 * backs^2 cells is a floor. Reject before
@@ -1090,6 +1095,7 @@ pub(crate) fn block_diagram(
         lines,
         node_rows,
         nav,
+        too_large: false,
     }
 }
 

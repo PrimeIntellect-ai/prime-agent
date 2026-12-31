@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .bash import BashHandle, BashResult, BashSnapshot, bash, persistent_shells, _set_completion_notices_wired
 from .factory import (
@@ -64,16 +64,14 @@ class RLMSubagentActivity:
 
 @dataclass(frozen=True)
 class RLMSubagent:
-    """One direct child row: `status` is `running` | `completed` | `error` |
-    `cancelled` (a cancelled child keeps its status verbatim in the
-    registry row, the TS-era semantics)."""
+    """One direct child row with canonical status and telemetry fields."""
 
     rlm_child_id: str
     active_session_id: str | None
     session_id: str | None
-    session_name: str
+    name: str
     session_dir: Path
-    status: str
+    status: Literal["running", "completed", "error", "cancelled"]
     activity: RLMSubagentActivity | None = None
     tool_use_count: int | None = None
     duration_ms: int | None = None
@@ -81,8 +79,43 @@ class RLMSubagent:
     replied_since_task: bool | None = None
     progress_note: str | None = None
     label: str | None = None
-    last_activity_at: float | None = None
-    activity_stale_ms: float | None = None
+    last_activity_at_ms: int | None = None
+    activity_stale_ms: int | None = None
+
+    @property
+    def session_name(self) -> str:
+        return self.name
+
+    @property
+    def last_activity_at(self) -> int | None:
+        return self.last_activity_at_ms
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        values = dict(state)
+        if "name" not in values and "session_name" in values:
+            values["name"] = values["session_name"]
+        values.pop("session_name", None)
+        if "last_activity_at_ms" not in values and "last_activity_at" in values:
+            values["last_activity_at_ms"] = values["last_activity_at"]
+        values.pop("last_activity_at", None)
+        for field in (
+            "activity",
+            "tool_use_count",
+            "duration_ms",
+            "answer_preview",
+            "replied_since_task",
+            "progress_note",
+            "label",
+            "last_activity_at_ms",
+            "activity_stale_ms",
+        ):
+            values.setdefault(field, None)
+        if values.get("status") == "done":
+            values["status"] = "completed"
+        elif values.get("status") == "queued":
+            values["status"] = "running"
+        for field, value in values.items():
+            object.__setattr__(self, field, value)
 
 
 @dataclass(frozen=True)
@@ -93,51 +126,89 @@ class RLMProgressNoteResult:
 
 @dataclass(frozen=True)
 class RLMMessage:
-    """One message of this session's transcript, from `rlm.session.messages()`.
-
-    `index` is the message's position among the messages the same `role` filter
-    keeps. `raw` is the stored message (tool calls, thinking, tool-result details).
-    """
+    """One message of this session's transcript, from `rlm.session.messages()`."""
 
     index: int
     id: str
     role: str
     text: str
-    timestamp: int | None
+    timestamp_ms: int | None
     raw: dict[str, Any]
+
+    @property
+    def timestamp(self) -> int | None:
+        return self.timestamp_ms
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        values = dict(state)
+        if "timestamp_ms" not in values and "timestamp" in values:
+            values["timestamp_ms"] = values["timestamp"]
+        values.pop("timestamp", None)
+        values.setdefault("timestamp_ms", None)
+        for field, value in values.items():
+            object.__setattr__(self, field, value)
 
 
 @dataclass(frozen=True)
 class RLMChildResult:
-    """Terminal or in-progress state of one direct child, from `collect()`.
-
-    `answer_text` is the child's full final answer (the settle-binding
-    lane, host-bounded); `answer_preview` is the compact roster preview.
-    `factory_task_busy` reports factory-only background work separately from
-    turn settlement: `None` means the activity was not observed.
-
-    The telemetry fields (`tool_uses`, `duration_ms`, `input_tokens`,
-    `output_tokens`, `cost_usd`, `board_posts`) are per-child usage and
-    contribution signals for credit assignment and idle-worker pruning;
-    each is `None` until the host observed it.
-    """
+    """Terminal or in-progress state of one direct child, from `collect()`."""
 
     rlm_child_id: str
-    session_name: str | None
+    name: str | None
     session_dir: Path | None
-    status: str
+    status: Literal["running", "completed", "error", "cancelled"]
     settled: bool
     answer_preview: str | None
     answer_text: str | None = None
     error: str | None = None
     duration_ms: int | None = None
-    tool_uses: int | None = None
+    tool_use_count: int | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
     cost_usd: float | None = None
     board_posts: int | None = None
     replied_since_task: bool | None = None
     factory_task_busy: bool | None = None
+
+    @property
+    def session_name(self) -> str | None:
+        return self.name
+
+    @property
+    def tool_uses(self) -> int | None:
+        return self.tool_use_count
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        values = dict(state)
+        if "name" not in values and "session_name" in values:
+            values["name"] = values["session_name"]
+        values.pop("session_name", None)
+        if "tool_use_count" not in values and "tool_uses" in values:
+            values["tool_use_count"] = values["tool_uses"]
+        values.pop("tool_uses", None)
+        values.setdefault("name", None)
+        for field in (
+            "answer_text",
+            "error",
+            "duration_ms",
+            "tool_use_count",
+            "input_tokens",
+            "output_tokens",
+            "cost_usd",
+            "board_posts",
+            "replied_since_task",
+            "factory_task_busy",
+        ):
+            values.setdefault(field, None)
+        if values.get("status") == "done":
+            values["status"] = "completed"
+        elif values.get("status") == "queued":
+            values["status"] = "running"
+        for field, value in values.items():
+            object.__setattr__(self, field, value)
+
+
+_RLMChildTarget = str | RLMSpawnHandle | RLMSubagent | RLMChildResult
 
 
 @dataclass(frozen=True)
@@ -562,7 +633,7 @@ def _subagent_from_payload(payload: Any, operation: str = "rlm.list_subagents") 
     child_id = payload.get("rlm_child_id")
     active_session_id = payload.get("active_session_id")
     session_id = payload.get("session_id")
-    session_name = payload.get("session_name")
+    name = payload["name"] if "name" in payload else payload.get("session_name")
     session_dir = payload.get("session_dir")
     status = payload.get("status")
     if not isinstance(child_id, str) or not child_id:
@@ -571,8 +642,8 @@ def _subagent_from_payload(payload: Any, operation: str = "rlm.list_subagents") 
         raise RuntimeError(f"{operation} entry has invalid active_session_id")
     if session_id is not None and not isinstance(session_id, str):
         raise RuntimeError(f"{operation} entry has invalid session_id")
-    if not isinstance(session_name, str) or not session_name:
-        raise RuntimeError(f"{operation} entry is missing session_name")
+    if not isinstance(name, str) or not name:
+        raise RuntimeError(f"{operation} entry is missing name")
     if not isinstance(session_dir, str) or not session_dir:
         raise RuntimeError(f"{operation} entry is missing session_dir")
     if status not in {"running", "completed", "error", "cancelled"}:
@@ -581,7 +652,7 @@ def _subagent_from_payload(payload: Any, operation: str = "rlm.list_subagents") 
         rlm_child_id=child_id,
         active_session_id=active_session_id,
         session_id=session_id,
-        session_name=session_name,
+        name=name,
         session_dir=Path(session_dir),
         status=status,
         activity=_optional_activity_field(payload, operation),
@@ -591,7 +662,11 @@ def _subagent_from_payload(payload: Any, operation: str = "rlm.list_subagents") 
         replied_since_task=_optional_bool_field(payload, "replied_since_task", operation),
         progress_note=_optional_str_field(payload, "progress_note", operation),
         label=_optional_str_field(payload, "label", operation),
-        last_activity_at=_optional_int_field(payload, "last_activity_at", operation),
+        last_activity_at_ms=_optional_int_field(
+            payload,
+            "last_activity_at_ms" if "last_activity_at_ms" in payload else "last_activity_at",
+            operation,
+        ),
         activity_stale_ms=_optional_int_field(payload, "activity_stale_ms", operation),
     )
 
@@ -605,16 +680,20 @@ async def list_subagents() -> list[RLMSubagent]:
     return [_subagent_from_payload(entry) for entry in entries]
 
 
-def _collect_target_selector(target: Any, what: str = "collect target") -> str:
-    """Normalize a child selector: spawn handle, subagent row, or a name/id string."""
+def _collect_target_selector(
+    target: _RLMChildTarget, what: str = "collect target"
+) -> str:
+    """Normalize a child selector: a child handle/result row or a name/id string."""
     if isinstance(target, RLMSpawnHandle):
         return target.rlm_child_id
     if isinstance(target, RLMSubagent):
         return target.rlm_child_id
+    if isinstance(target, RLMChildResult):
+        return target.rlm_child_id
     if isinstance(target, str) and target.strip():
         return target.strip()
     raise TypeError(
-        f"{what} must be RLMSpawnHandle, RLMSubagent, or non-empty str, got {type(target).__name__}"
+        f"{what} must be RLMSpawnHandle, RLMSubagent, RLMChildResult, or non-empty str, got {type(target).__name__}"
     )
 
 
@@ -625,7 +704,11 @@ def _child_result_from_payload(payload: Any) -> RLMChildResult:
     if not isinstance(child_id, str) or not child_id:
         raise RuntimeError("rlm.collect entry is missing rlm_child_id")
     status = payload.get("status")
-    if status not in {"queued", "running", "done", "error", "cancelled"}:
+    if status == "done":
+        status = "completed"
+    elif status == "queued":
+        status = "running"
+    if not isinstance(status, str) or status not in {"running", "completed", "error", "cancelled"}:
         raise RuntimeError("rlm.collect entry has invalid status")
     settled = payload.get("settled")
     if not isinstance(settled, bool):
@@ -662,14 +745,11 @@ def _child_result_from_payload(payload: Any) -> RLMChildResult:
     factory_task_busy = payload.get("factory_task_busy")
     if factory_task_busy is not None and not isinstance(factory_task_busy, bool):
         raise RuntimeError("rlm.collect entry has invalid factory_task_busy")
-    # `tool_uses` renamed the collect envelope's older `tool_use_count`
-    # key: a payload from an older host still parses through it.
-    tool_uses = _optional_int("tool_uses")
-    if tool_uses is None and "tool_uses" not in payload:
-        tool_uses = _optional_int("tool_use_count")
+    tool_use_count = _optional_int("tool_use_count" if "tool_use_count" in payload else "tool_uses")
+    name = _optional_str("name") if "name" in payload else _optional_str("session_name")
     return RLMChildResult(
         rlm_child_id=child_id,
-        session_name=_optional_str("session_name"),
+        name=name,
         session_dir=Path(session_dir) if session_dir else None,
         status=status,
         settled=settled,
@@ -677,7 +757,7 @@ def _child_result_from_payload(payload: Any) -> RLMChildResult:
         answer_text=_optional_str("answer_text"),
         error=_optional_str("error"),
         duration_ms=_optional_int("duration_ms"),
-        tool_uses=tool_uses,
+        tool_use_count=tool_use_count,
         input_tokens=_optional_int("input_tokens"),
         output_tokens=_optional_int("output_tokens"),
         cost_usd=_optional_float("cost_usd"),
@@ -688,15 +768,15 @@ def _child_result_from_payload(payload: Any) -> RLMChildResult:
 
 
 async def collect(
-    targets: Any = None,
+    targets: _RLMChildTarget | list[_RLMChildTarget] | tuple[_RLMChildTarget, ...] | None = None,
     *,
     timeout_ms: int = 0,
     wait_any: bool = False,
 ) -> list[RLMChildResult]:
     """Collect typed results from direct RLM children.
 
-    ``targets`` selects children: spawn handles, subagent rows, name strings,
-    or a list mixing all three. ``None`` (or an empty list) selects every
+    ``targets`` selects children: spawn handles, subagent/result rows, name strings,
+    or a list/tuple mixing them. ``None`` (or an empty list) selects every
     direct child that is not being deleted.
 
     ``timeout_ms`` bounds the wait for the selected children to settle:
@@ -717,7 +797,7 @@ async def collect(
         raise TypeError("wait_any must be bool")
     if targets is None:
         selectors: list[str] = []
-    elif isinstance(targets, (RLMSpawnHandle, RLMSubagent, str)):
+    elif isinstance(targets, (RLMSpawnHandle, RLMSubagent, RLMChildResult, str)):
         selectors = [_collect_target_selector(targets)]
     elif isinstance(targets, (list, tuple)):
         selectors = [_collect_target_selector(target) for target in targets]
@@ -864,15 +944,19 @@ async def inbox_count() -> RLMInboxCount:
     )
 
 
-async def delete_subagent(target: str | RLMSubagent | RLMSpawnHandle) -> RLMSubagent:
+async def delete_subagent(
+    target: _RLMChildTarget,
+) -> RLMSubagent:
     """Delete one running or retained direct child from the current parent session.
 
     ``target`` selects the child: the spawn handle returned by ``rlm.spawn``, a
-    subagent row from ``list_subagents()``, or a child id/session name string.
+    subagent/result row from ``list_subagents()`` or ``collect()``, or a child id/session name string.
     """
     if isinstance(target, RLMSpawnHandle):
         selector = target.rlm_child_id
     elif isinstance(target, RLMSubagent):
+        selector = target.rlm_child_id
+    elif isinstance(target, RLMChildResult):
         selector = target.rlm_child_id
     elif isinstance(target, str):
         selector = target.strip()
@@ -880,17 +964,21 @@ async def delete_subagent(target: str | RLMSubagent | RLMSpawnHandle) -> RLMSuba
             raise ValueError("target must not be empty")
     else:
         raise TypeError(
-            f"target must be RLMSpawnHandle, RLMSubagent, or str, got {type(target).__name__}"
+            f"target must be RLMSpawnHandle, RLMSubagent, RLMChildResult, or str, got {type(target).__name__}"
         )
     payload = await host_request("rlm.delete_subagent", {"target": selector})
     return _subagent_from_payload(payload.get("subagent"), "rlm.delete_subagent")
 
 
-async def rename(new_name: str, *, session_id: str | RLMSpawnHandle | RLMSubagent | None = None) -> str:
+async def rename(
+    new_name: str,
+    *,
+    session_id: _RLMChildTarget | None = None,
+) -> str:
     """Rename this session or one of its direct children.
 
     Omitting ``session_id`` renames the current session. A spawn handle, a
-    ``list_subagents()`` row, or a session id string renames a direct child;
+    ``list_subagents()``/``collect()`` row, or a session id string renames a direct child;
     child names are rejected. Names follow spawn rules, must be unique among
     siblings, and the renamed session sees a transcript notice.
     """
@@ -1097,7 +1185,7 @@ class _RLMSessionNamespace:
         limit: int = 10,
         *,
         role: str | tuple[str, ...] = "*",
-        agent: str | RLMSpawnHandle | RLMSubagent | None = None,
+        agent: _RLMChildTarget | None = None,
     ) -> list[RLMMessage]:
         """Return ``rows[start:][:limit]`` of a session's transcript on the active branch.
 
@@ -1107,7 +1195,7 @@ class _RLMSessionNamespace:
         ``start`` counts from the end when negative. Each message's ``index`` is its
         position in ``rows``. ``agent`` reads a nuclear-family member's transcript
         instead of this session's: a name, child id, session id, spawn handle, or
-        ``list_subagents()`` row.
+        a row from ``list_subagents()`` or ``collect()``.
         """
         if limit < 0:
             raise ValueError("limit must not be negative")
@@ -1119,7 +1207,7 @@ class _RLMSessionNamespace:
                 id=row["id"],
                 role=row["message"]["role"],
                 text=_message_text(row["message"]),
-                timestamp=_message_timestamp(row["message"]),
+                timestamp_ms=_message_timestamp(row["message"]),
                 raw=row["message"],
             )
             for row in reply["messages"]
@@ -1135,7 +1223,7 @@ class _RLMSessionNamespace:
         self,
         role: str | tuple[str, ...] = "*",
         *,
-        agent: str | RLMSpawnHandle | RLMSubagent | None = None,
+        agent: _RLMChildTarget | None = None,
     ) -> int:
         """Return how many messages of the transcript match ``role`` (``agent`` as in ``messages``)."""
         reply = await _read_transcript(0, 0, _roles(role), agent)
@@ -1143,7 +1231,10 @@ class _RLMSessionNamespace:
 
 
 async def _read_transcript(
-    start: int, limit: int, roles: list[str], agent: str | RLMSpawnHandle | RLMSubagent | None
+    start: int,
+    limit: int,
+    roles: list[str],
+    agent: _RLMChildTarget | None,
 ) -> dict[str, Any]:
     request = {"start": start, "limit": limit, "roles": roles}
     if agent is None:
@@ -1188,19 +1279,25 @@ class _RLMNamespace:
     async def progress_note(self, message: str) -> RLMProgressNoteResult:
         return await progress_note(message)
 
-    async def delete_subagent(self, target: str | RLMSubagent | RLMSpawnHandle) -> RLMSubagent:
+    async def delete_subagent(
+        self, target: _RLMChildTarget
+    ) -> RLMSubagent:
         return await delete_subagent(target)
 
     async def rename(
         self,
         new_name: str,
         *,
-        session_id: str | RLMSpawnHandle | RLMSubagent | None = None,
+        session_id: _RLMChildTarget | None = None,
     ) -> str:
         return await rename(new_name, session_id=session_id)
 
     async def collect(
-        self, targets: Any = None, *, timeout_ms: int = 0, wait_any: bool = False
+        self,
+        targets: _RLMChildTarget | list[_RLMChildTarget] | tuple[_RLMChildTarget, ...] | None = None,
+        *,
+        timeout_ms: int = 0,
+        wait_any: bool = False,
     ) -> list[RLMChildResult]:
         return await collect(targets, timeout_ms=timeout_ms, wait_any=wait_any)
 
