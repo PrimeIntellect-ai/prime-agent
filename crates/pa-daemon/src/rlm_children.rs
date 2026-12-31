@@ -886,7 +886,7 @@ impl SupervisorChildSessions {
         kind: &str,
         reason: &str,
         admit_notice: F,
-    ) -> bool
+    ) -> (bool, bool)
     where
         F: FnOnce(pa_types::session::CustomMessage) -> bool,
     {

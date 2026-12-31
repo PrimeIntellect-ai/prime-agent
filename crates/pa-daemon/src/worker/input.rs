@@ -429,7 +429,7 @@ impl Worker {
             .get("reason")
             .and_then(Value::as_str)
             .unwrap_or("Child worker exited unexpectedly");
-        let delivered = if let Some(children) = self
+        let (handled, delivered) = if let Some(children) = self
             .agent_engine
             .as_ref()
             .and_then(|engine| engine.children.clone())
@@ -445,12 +445,12 @@ impl Worker {
                 )
                 .await
         } else {
-            false
+            (false, false)
         };
         response_success(
             None,
             "worker_child_terminated",
-            Some(json!({ "delivered": delivered })),
+            Some(json!({ "handled": handled, "delivered": delivered })),
         )
     }
 

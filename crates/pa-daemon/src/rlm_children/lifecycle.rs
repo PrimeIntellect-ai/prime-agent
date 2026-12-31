@@ -968,7 +968,7 @@ impl SupervisorChildSessionsInner {
         kind: &str,
         reason: &str,
         admit_notice: F,
-    ) -> bool
+    ) -> (bool, bool)
     where
         F: FnOnce(CustomMessage) -> bool,
     {
@@ -988,7 +988,7 @@ impl SupervisorChildSessionsInner {
             found
         };
         let Some(record) = record else {
-            return false;
+            return (false, false);
         };
         let (session_file_for_text, pre_session_dir, pre_child_id) = {
             let guard = record.lock().await;
@@ -1077,7 +1077,7 @@ impl SupervisorChildSessionsInner {
                 })
                 .await;
             }
-            return false;
+            return (true, false);
         }
         // Mirror `watch_child_settle` ordering: record the return edge and
         // publish the roster update BEFORE admitting the parent notice (which
@@ -1112,7 +1112,7 @@ impl SupervisorChildSessionsInner {
         self.fire_settle_hook(&record).await;
         self.settle_notify.notify_waiters();
         self.retire_refine_child_record(&record).await;
-        admitted
+        (true, admitted)
     }
 
     pub(super) async fn deliver_terminal_notice(

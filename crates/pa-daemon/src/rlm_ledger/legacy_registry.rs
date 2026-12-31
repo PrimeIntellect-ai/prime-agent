@@ -104,7 +104,12 @@ pub fn record_rlm_subagent_display_error(
     let Some(mut display) = read_rlm_subagent_display(child_session_dir) else {
         return Ok(false);
     };
-    if display.child_id != child_id || matches!(display.status.as_str(), "completed" | "deleted") {
+    if display.child_id != child_id
+        || matches!(
+            display.status.as_str(),
+            "completed" | "deleted" | "cancelled" | "error"
+        )
+    {
         return Ok(false);
     }
     display.status = "error".to_string();

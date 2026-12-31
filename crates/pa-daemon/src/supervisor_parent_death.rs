@@ -179,7 +179,7 @@ impl Supervisor {
                 "reason": reason,
             });
             tokio::spawn(async move {
-                let delivered = supervisor
+                let handled = supervisor
                     .route_command_typed(
                         &parent,
                         "worker_child_terminated",
@@ -188,8 +188,16 @@ impl Supervisor {
                         RouteAdmission::SupervisorInternal,
                     )
                     .await
-                    .is_ok_and(|response| response.success);
-                if !delivered {
+                    .is_ok_and(|response| {
+                        response.success
+                            && response
+                                .data
+                                .as_ref()
+                                .and_then(|data| data.get("handled"))
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                    });
+                if !handled {
                     if let Some(child_dir) = child_dir {
                         let _ = tokio::task::spawn_blocking(move || {
                             let _ = crate::rlm_ledger::record_rlm_subagent_display_error(
