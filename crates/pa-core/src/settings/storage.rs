@@ -3,13 +3,14 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use anyhow::{anyhow, bail, Result};
 
 use crate::file_read_cache::{FileIdentity, FileReadCache};
+use crate::platform::fs::{atomic_write, AtomicWriteDurability};
 
 pub const CONFIG_DIR_NAME: &str = ".prime/agent";
 
@@ -260,17 +261,10 @@ pub struct AtomicWriteOptions {
     pub fsync: bool,
 }
 
-// Test-only served-path counter: how many times this thread took the
-// opt-in fsync branch of `atomic_write_with`.
-#[cfg(test)]
-thread_local! {
-    static OPT_IN_FSYNC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// The per-thread count of opt-in fsync branches taken by [`atomic_write_with`] (test-only).
 #[cfg(test)]
 pub(crate) fn opt_in_fsync_calls() -> usize {
-    OPT_IN_FSYNC.with(std::cell::Cell::get)
+    crate::platform::fs::atomic_write_sync_calls().settings_opt_in
 }
 
 /// Atomic write: temp file + rename, private mode like `writeFileAtomicSync`,
@@ -279,23 +273,12 @@ pub(crate) fn opt_in_fsync_calls() -> usize {
 /// NO fsync (opt-in) — a hard crash leaves either the previous file or the
 /// new file; the audit is per call site, never blanket.
 pub fn atomic_write_with(path: &Path, content: &str, options: AtomicWriteOptions) -> Result<()> {
-    let temp = PathBuf::from(format!("{}.tmp{}", path.display(), std::process::id()));
-    {
-        let mut open = fs::OpenOptions::new();
-        open.create(true).write(true).truncate(true);
-        crate::platform::perms::set_private_mode(&mut open);
-        let mut file = open.open(&temp)?;
-        file.write_all(content.as_bytes())?;
-        if options.fsync {
-            #[cfg(test)]
-            OPT_IN_FSYNC.with(|count| count.set(count.get() + 1));
-            file.sync_all()?;
-        }
-    }
-    crate::platform::rename_onto(&temp, path)?;
-    if options.fsync {
-        crate::platform::fs::sync_directory(path.parent().unwrap_or_else(|| Path::new(".")))?;
-    }
+    let durability = if options.fsync {
+        AtomicWriteDurability::FileAndDirectory
+    } else {
+        AtomicWriteDurability::Unsynced
+    };
+    atomic_write(path, content, durability)?;
     Ok(())
 }
 
@@ -419,19 +402,26 @@ mod tests {
         let path = dir.path().join("state.json");
 
         let before = opt_in_fsync_calls();
+        let before_syncs = crate::platform::fs::atomic_write_sync_calls();
         atomic_write_with(&path, "default bytes\n", AtomicWriteOptions::default()).unwrap();
+        let after_default = crate::platform::fs::atomic_write_sync_calls();
         assert_eq!(
             opt_in_fsync_calls(),
             before,
             "TS-default write must not sync"
         );
+        assert_eq!(after_default.file, before_syncs.file);
+        assert_eq!(after_default.directory, before_syncs.directory);
 
         atomic_write_with(&path, "durable bytes\n", AtomicWriteOptions { fsync: true }).unwrap();
+        let after_durable = crate::platform::fs::atomic_write_sync_calls();
         assert_eq!(
             opt_in_fsync_calls(),
             before + 1,
             "the opt-in must sync once"
         );
+        assert_eq!(after_durable.file, after_default.file + 1);
+        assert_eq!(after_durable.directory, after_default.directory + 1);
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "durable bytes\n");
         #[cfg(unix)]

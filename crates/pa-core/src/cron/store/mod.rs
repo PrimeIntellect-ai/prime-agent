@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+pub(crate) use pa_types::time::now_ms as now_millis;
 use serde::{Deserialize, Serialize};
 
 use super::{is_heartbeat_cron_job, AgentCronJob, DeliveryMode, JobStatus};
@@ -55,13 +56,6 @@ pub struct AgentCronJobStore {
     /// artifact partition as sessions bind.
     session_artifact_files: std::sync::Mutex<HashMap<String, PathBuf>>,
     heartbeat_change_listeners: Vec<Box<dyn Fn() + Send + Sync>>,
-}
-
-pub(crate) fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
 }
 
 pub(crate) fn iso_from_millis(millis: u64) -> String {

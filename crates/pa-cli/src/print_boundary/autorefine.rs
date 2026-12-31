@@ -2,14 +2,7 @@
 //! surface, the requested-refinement streaming, and the disposal drain.
 
 use super::{json, Model, SessionAgentMessage, SessionEngine, TurnBoundary};
-
-/// Wall-clock milliseconds (the review-cooldown stamps).
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
-}
+use pa_types::time::now_ms as now_millis;
 
 /// Where the compact-trigger auto-refine surfaces: the serialized checkpoint runs
 /// mid-run; the disposal drain runs after the print client tore its subscription.

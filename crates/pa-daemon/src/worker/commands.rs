@@ -805,9 +805,7 @@ impl Worker {
                 .messages()
                 .into_iter()
                 .rev()
-                .filter(|message| crate::types::message_role(message) == Some("assistant"))
-                .map(|message| crate::types::message_text(&message))
-                .find(|text| !text.is_empty())
+                .find_map(|message| crate::types::non_empty_assistant_text(&message))
         });
         response_success(
             None,

@@ -1,8 +1,9 @@
 //! Session-list rendering for the `list` command: summary validation,
 //! display ids, and the fixed-column table.
 
+use pa_types::time::days_from_civil;
+pub(crate) use pa_types::time::now_ms;
 use serde_json::Value;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const DISPLAY_ID_LENGTH: usize = 12;
 
@@ -346,27 +347,6 @@ fn parse_offset(offset: &str) -> Option<i64> {
     let hours: i64 = parts.next()?.parse().ok()?;
     let minutes: i64 = parts.next().unwrap_or("0").parse().ok()?;
     Some(sign * (hours * 3_600_000 + minutes * 60_000))
-}
-
-/// Days since the epoch from a civil date (Howard Hinnant's algorithm).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = if month > 2 {
-        i64::from(month) - 3
-    } else {
-        i64::from(month) + 9
-    };
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
 }
 
 #[cfg(test)]

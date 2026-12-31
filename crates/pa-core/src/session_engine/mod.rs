@@ -2,6 +2,8 @@
 //! (prompt normalization, busy-admission rules, `SessionManager`
 //! persistence); the Agent owns the loop, this layer decides admission.
 
+use pa_types::time::now_ms as now_millis;
+
 pub mod agent_messaging;
 pub mod auto_refine_trigger;
 pub mod auto_retry;
@@ -555,12 +557,6 @@ pub(crate) fn rebuilt_loop_messages(rebuilt: Vec<SessionAgentMessage>) -> Vec<Ag
         .into_iter()
         .filter_map(|message| session_message_to_loop(&message))
         .collect()
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
 }
 
 #[cfg(test)]

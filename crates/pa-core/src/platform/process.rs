@@ -5,6 +5,8 @@
 
 use std::process::Command;
 
+pub use pa_types::platform::process::pid_exists;
+
 /// The real Unix user id, matching Node `process.getuid()` for daemon namespaces.
 #[cfg(unix)]
 #[must_use]
@@ -280,16 +282,6 @@ pub fn kill_process_group_or_pid(_pid: i32) -> bool {
     false
 }
 
-/// Cheap `kill(pid, 0)` existence probe; counts zombies as existing.
-#[cfg(unix)]
-#[must_use]
-pub fn pid_exists(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    unsafe { libc::kill(pid as i32, 0) == 0 }
-}
-
 /// The kernel-held process handle (`pidfd_open`): pins the exact process
 /// behind the pid, so a signal through it ([`pidfd_signal`]) reaches that
 /// process even if the numeric pid is recycled afterwards.
@@ -546,20 +538,6 @@ pub async fn wait_for_exit(pid: u32) -> std::io::Result<()> {
 #[allow(clippy::unused_async)] // one awaitable signature across the kernel-watch arms
 pub async fn wait_for_exit(_pid: u32) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
-}
-
-/// Windows: the shared handle probe (win32 has no unreaped-zombie state,
-/// so existing and running are the same predicate). A query that fails
-/// outright reads as gone.
-#[cfg(windows)]
-#[must_use]
-pub fn pid_exists(pid: u32) -> bool {
-    pa_types::platform::process::is_process_alive(pid).unwrap_or(false)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn pid_exists(_pid: u32) -> bool {
-    false
 }
 
 /// The signal number that terminated a child, when it was signaled

@@ -173,7 +173,7 @@ pub fn get_slash_command_context(
 /// Expand `~` and `~/…` to the home directory.
 fn expand_home_path(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("~/") {
-        let home = home_dir();
+        let home = pa_types::platform::dirs::home_dir().unwrap_or_default();
         let expanded = home.join(rest);
         if path.ends_with('/') && !expanded.to_string_lossy().ends_with('/') {
             expanded.to_string_lossy().to_string() + "/"
@@ -181,15 +181,13 @@ fn expand_home_path(path: &str) -> String {
             expanded.to_string_lossy().to_string()
         }
     } else if path == "~" {
-        home_dir().to_string_lossy().to_string()
+        pa_types::platform::dirs::home_dir()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string()
     } else {
         path.to_string()
     }
-}
-
-/// The home directory (`HOME`, else the Windows profile chain).
-fn home_dir() -> std::path::PathBuf {
-    pa_types::platform::home_dir().unwrap_or_default()
 }
 
 /// The path token at the cursor. Explicit requests (`force`) take any

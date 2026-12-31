@@ -12,4 +12,4 @@ No tool implementations (pa-core), no providers (pa-ai), no session persistence,
 `run_loop` (session inputs -> stream of loop events), `ToolDispatcher` trait. Loop internals `pub(crate)`. `Agent::reserve_idle` reserves the boundary after a complete run (including tools and internal follow-ups) against new prompt or continuation admission. Its guard is for short context commits; callers must release it before waiting on model planning or contended storage locks.
 
 ## Depends on
-No workspace dependencies.
+`pa-types` for the shared UTC millisecond clock conversion.
