@@ -538,8 +538,8 @@ async fn unaccepted_inlined_agent_message_restores_steering_cut_on_queued_arriva
     }
 }
 
-#[test]
-fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_background_notices_only() {
+#[tokio::test]
+async fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_background_notices_only() {
     let mut core = SessionCore::test_core(None, "/tmp".to_string());
     let arrival = pa_core::session_engine::inbox::create_inbox_notice_row(
         "heartbeat fired",
