@@ -727,6 +727,7 @@ impl ReplKernelManager {
                                     // The marker below stamps the detach on
                                     // every arm.
                                     detached: None,
+                                    opened_paths: Vec::new(),
                                 }
                             }
                         };

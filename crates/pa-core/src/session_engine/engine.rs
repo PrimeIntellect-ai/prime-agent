@@ -356,6 +356,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // compaction budget and the auto-refine gates.
     let compaction_settings = settings.settings().compaction.clone().unwrap_or_default();
     let compaction_threshold_percent = settings.get_compaction_threshold_percent();
+    let context_search_policy = settings.get_context_search_policy();
     let auto_refine_gates =
         super::refine::AutoRefineGates::from_settings(settings.settings().auto_refine.as_ref());
     // Request timing: the settings half of the flag is read once here
@@ -629,6 +630,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         config.kernel_ready_gate.clone(),
         config.daemonless,
         config.refine_child,
+        context_search_policy,
     );
     let spin_detector: crate::tools::busy_wait::BusyWaitSpinDetectorHandle = std::sync::Arc::new(
         std::sync::Mutex::new(crate::tools::busy_wait::BusyWaitSpinDetector::new()),
@@ -892,6 +894,11 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             std::sync::Arc::clone(&request_timing_wiring),
             super::request_timing::pass_through_transform(),
         )),
+        // On-demand project context (`contextSearchPolicy: "claude"`).
+        after_tool_call: resources
+            .context_search
+            .as_ref()
+            .map(|search| search.wrap_after_tool_call(None)),
         should_stop_after_turn: {
             let steering = config.queued_steering_probe.take();
             let boundary = config.should_stop_after_turn.take();
@@ -1098,6 +1105,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // telemetry handle (installed once the telemetry composition decided
     // whether this session reports at all).
     if let Some(telemetry) = telemetry.as_ref() {
+        if resources.context_search.is_some() {
+            telemetry.note_feature_outcome("context_search", "initiated", None);
+        }
         session.set_skill_telemetry(telemetry.clone());
     }
     let goal_driver = wiring.runtime.goal_driver().clone();
