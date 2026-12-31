@@ -14,6 +14,7 @@ pub(super) type LayoutOptions = (
     bool,
     bool,
     Option<url::Url>,
+    crate::markdown::MermaidMode,
     Option<u64>,
 );
 
@@ -347,6 +348,7 @@ impl AgentView {
             self.show_images,
             crate::image_component::fullscreen_image_fallback_active(),
             url::Url::from_directory_path(&self.chrome.cwd).ok(),
+            self.mermaid_mode,
             self.chrome.context.map(|context| context.context_window),
         );
         // Width-only changes invalidate the width-shaped row caches (entry heights, entry

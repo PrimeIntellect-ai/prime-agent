@@ -322,6 +322,7 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
         fullscreen_mouse: true,
         theme: "prime".to_string(),
         code_block_indent: "  ".to_string(),
+        mermaid_mode: pa_tui::markdown::MermaidMode::default(),
         tree_filter_mode: String::new(),
         branch_summary_skip_prompt: false,
         version: "0.0.0".to_string(),

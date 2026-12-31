@@ -52,6 +52,9 @@ pub(super) fn thinking_style(md: &MarkdownStyle, theme: &Theme) -> MarkdownStyle
     md.quote_border = dim;
     md.hr = dim;
     md.list_bullet = dim;
+    // Thinking blocks never render mermaid as a diagram: a `` ```mermaid ``
+    // fence inside thinking stays a raw (dim) code block.
+    md.mermaid_mode = crate::markdown::MermaidMode::Off;
     md
 }
 
@@ -68,6 +71,7 @@ pub(crate) fn user_block_row_count(
 }
 
 // Mirrors `render_assistant`'s layout parameters so row counts stay in parity.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assistant_row_count(
     message: &AssistantMessage,
@@ -80,10 +84,40 @@ pub(crate) fn assistant_row_count(
     show_metadata: bool,
     context_window: Option<u64>,
 ) -> usize {
-    let blocks = visible_blocks(message, detail);
-    let mut count = usize::from(!blocks.is_empty());
     let mut md = MarkdownStyle::from_theme(theme);
     code_block_indent.clone_into(&mut md.code_block_indent);
+    assistant_row_count_with_style(
+        message,
+        detail,
+        theme,
+        &md,
+        width,
+        preceded_by_tool_activity,
+        cache,
+        show_metadata,
+        context_window,
+    )
+}
+
+/// Count with the owning view's session-local Markdown context (mirrors
+/// `render_assistant_with_style`): the mermaid-mode / streaming state on
+/// `md` drives the same `` ```mermaid `` branching the paint uses.
+// Mirrors `render_assistant_with_style`'s layout parameters so row counts stay in parity.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assistant_row_count_with_style(
+    message: &AssistantMessage,
+    detail: Detail,
+    theme: &Theme,
+    md: &MarkdownStyle,
+    width: usize,
+    preceded_by_tool_activity: bool,
+    cache: &MarkdownBlockCache,
+    show_metadata: bool,
+    context_window: Option<u64>,
+) -> usize {
+    let blocks = visible_blocks(message, detail);
+    let mut count = usize::from(!blocks.is_empty());
+    let md = md.clone();
     let content_width = width.saturating_sub(2).max(1);
     for (index, block) in blocks.iter().enumerate() {
         match block {

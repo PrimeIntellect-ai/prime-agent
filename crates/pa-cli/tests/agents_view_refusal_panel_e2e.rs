@@ -159,6 +159,7 @@ async fn the_refused_open_renders_both_ways_out_as_the_notice_panel() {
         fullscreen_mouse: true,
         theme: "prime".to_string(),
         code_block_indent: "  ".to_string(),
+        mermaid_mode: pa_tui::markdown::MermaidMode::default(),
         tree_filter_mode: String::new(),
         branch_summary_skip_prompt: false,
         version: "0.0.0".to_string(),
