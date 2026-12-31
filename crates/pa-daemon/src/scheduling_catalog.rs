@@ -363,9 +363,7 @@ impl Supervisor {
         for resident in self.live_workers_in_creation_order().await {
             // The supervisor serves each worker's own catalog slice while it is
             // current, so a `cron_list` consults a worker at most once per generation.
-            let generation = resident
-                .heartbeat_snapshot_generation
-                .load(Ordering::Relaxed);
+            let generation = resident.cron_snapshot_generation.load(Ordering::SeqCst);
             let served_slice = {
                 let snapshot = resident.cron_snapshot.lock().await;
                 snapshot
@@ -374,9 +372,7 @@ impl Supervisor {
                     // is held: an invalidation between capture and lock never serves as current.
                     .filter(|snapshot| {
                         snapshot.generation
-                            == resident
-                                .heartbeat_snapshot_generation
-                                .load(Ordering::Relaxed)
+                            == resident.cron_snapshot_generation.load(Ordering::SeqCst)
                     })
                     .map(|snapshot| snapshot.jobs.clone())
             };
@@ -735,9 +731,6 @@ impl Supervisor {
                 enqueue_done,
             )
             .await;
-        if !promote {
-            return outcome;
-        }
         let succeeded = outcome
             .0
             .first()
@@ -748,9 +741,16 @@ impl Supervisor {
         let selector = crate::protocol::command_active_session_id(command)
             .map(str::to_string)
             .unwrap_or_default();
-        let promoted = match self.registry.resolve(&selector).await {
-            Ok(resident) => self.promote_owned_worker(&resident, client_id).await,
-            Err(_) => Ok(()), // the worker it answered for is gone; nothing to promote
+        let resolved = self.registry.resolve(&selector).await.ok();
+        if let Some(resident) = &resolved {
+            resident.invalidate_cron_snapshot();
+        }
+        if !promote {
+            return outcome;
+        }
+        let promoted = match resolved {
+            Some(resident) => self.promote_owned_worker(&resident, client_id).await,
+            None => Ok(()),
         };
         if let Err(error) = promoted {
             return (
@@ -849,6 +849,9 @@ impl Supervisor {
             let mut response = self
                 .forward_with_catalog_timeout(&resident, command, client_id)
                 .await;
+            if response.success {
+                resident.invalidate_cron_snapshot();
+            }
             response.id = Some(command_id.to_string());
             return (vec![response_line(&response)], false);
         }

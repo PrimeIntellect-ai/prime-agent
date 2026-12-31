@@ -408,6 +408,10 @@ impl ScheduledJobs {
         store.on_heartbeat_change(Box::new(move || {
             heartbeat_events.send(crate::worker::OutboundFrame::heartbeats_changed());
         }));
+        let jobs_events = Arc::clone(&events);
+        store.on_jobs_change(Box::new(move || {
+            jobs_events.send(crate::worker::OutboundFrame::cron_jobs_changed());
+        }));
         let store = Arc::new(store);
         ScheduledJobs {
             hooks: Arc::new(QueueHooks {

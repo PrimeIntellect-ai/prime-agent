@@ -75,6 +75,7 @@ impl AgentCronJobStore {
         } else {
             vec![self.require_file_path()]
         };
+        let mut jobs_changed = false;
         let mut heartbeat_changed = false;
         let dispatches = with_state_locks(&paths, || {
             let mut states: Vec<(&PathBuf, CronJobsState, String)> =
@@ -99,6 +100,7 @@ impl AgentCronJobStore {
                 }
             }
             if changed {
+                jobs_changed = true;
                 let next_jobs: Vec<AgentCronJob> = states
                     .iter()
                     .flat_map(|(_, state, _)| state.jobs.iter().cloned())
@@ -109,6 +111,9 @@ impl AgentCronJobStore {
             Ok::<_, anyhow::Error>(dispatches)
         })
         .ok_or_else(|| anyhow::anyhow!("cron jobs state lock not acquired; skipped"))??;
+        if jobs_changed {
+            self.notify_jobs_change();
+        }
         if heartbeat_changed {
             self.notify_heartbeat_change();
         }
@@ -116,7 +121,9 @@ impl AgentCronJobStore {
     }
 
     pub(crate) fn write_jobs(&self, jobs: &[AgentCronJob]) -> anyhow::Result<()> {
-        let previous_heartbeats = Self::heartbeat_catalog_signature(&self.try_read_jobs()?);
+        let before = self.try_read_jobs()?;
+        let previous_jobs = Self::jobs_catalog_signature(&before);
+        let previous_heartbeats = Self::heartbeat_catalog_signature(&before);
         if self.session_artifact_mode {
             self.write_jobs_session_artifacts(jobs)?;
         } else {
@@ -126,7 +133,11 @@ impl AgentCronJobStore {
             })
             .ok_or_else(|| anyhow::anyhow!("cron jobs state lock not acquired; skipped"))??;
         }
-        if Self::heartbeat_catalog_signature(&self.try_read_jobs()?) != previous_heartbeats {
+        let after = self.try_read_jobs()?;
+        if Self::jobs_catalog_signature(&after) != previous_jobs {
+            self.notify_jobs_change();
+        }
+        if Self::heartbeat_catalog_signature(&after) != previous_heartbeats {
             self.notify_heartbeat_change();
         }
         Ok(())

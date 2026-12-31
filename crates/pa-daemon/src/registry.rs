@@ -206,6 +206,7 @@ pub(crate) struct ResidentWorker {
     /// The heartbeat-catalog generation, bumped by every
     /// `heartbeats_changed`: a snapshot is fresh only while its generation is current.
     pub(crate) heartbeat_snapshot_generation: AtomicU64,
+    pub(crate) cron_snapshot_generation: AtomicU64,
     /// Route liveness, published to waiters through a watch channel
     /// (routes sleep until route-ready or retired).
     route_state_tx: tokio::sync::watch::Sender<WorkerRouteState>,
@@ -277,6 +278,7 @@ impl ResidentWorker {
             heartbeat_snapshot: Mutex::new(None),
             cron_snapshot: Mutex::new(None),
             heartbeat_snapshot_generation: AtomicU64::new(0),
+            cron_snapshot_generation: AtomicU64::new(0),
             route_state_tx,
             identity_persist_pending: AtomicBool::new(false),
             identity_quarantined: AtomicBool::new(false),
@@ -440,6 +442,11 @@ impl ResidentWorker {
 
     /// Store the last selector-less `cron_list` answer, under the same
     /// generation-monotonic discipline as [`Self::store_heartbeat_snapshot`].
+    pub(crate) fn invalidate_cron_snapshot(&self) {
+        self.cron_snapshot_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(crate) async fn store_cron_snapshot(
         &self,
         jobs: Vec<pa_core::cron::AgentCronJob>,
