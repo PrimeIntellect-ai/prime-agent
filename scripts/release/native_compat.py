@@ -44,6 +44,7 @@ def stage_native_compat(staging: Path) -> list[str]:
     # Ship the maintained Rust installer so manual repair uses current code.
     shutil.copyfile(ASSET_DIR.parents[2] / "install-rust.sh", staging / "install.sh")
     legacy_repl = staging / "prime-agent-runtime/src/rlm/repl.py"
+    legacy_repl.parent.mkdir(parents=True, exist_ok=True)
     legacy_repl.write_text('"""Compatibility marker for shipped native updaters."""\n')
     return ["theme", "export-html", "photon_rs_bg.wasm", "PHOTON-LICENSE.md", "install.sh"]
 
