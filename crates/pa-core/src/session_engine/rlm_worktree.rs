@@ -123,9 +123,8 @@ pub fn detect_child_worktree(child_session_dir: &Path) -> Option<ProvisionedWork
             worktree_root.join(p)
         }
     };
-    let repo_root = common_path.parent()?.to_path_buf();
     Some(ProvisionedWorktree {
-        repo_root,
+        repo_root: common_path,
         child_cwd: worktree_root.clone(),
         worktree_root,
     })
@@ -291,5 +290,34 @@ mod tests {
             remove_child_worktree(&p.repo_root, &p.worktree_root);
             assert!(!p.worktree_root.exists());
         }
+    }
+
+    #[test]
+    fn detect_and_remove_worktree_works_with_separate_git_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = tmp.path().join("sep-git-dir");
+        let repo = tmp.path().join("repo");
+        let output = Command::new("git")
+            .args([
+                "init",
+                &format!("--separate-git-dir={}", git_dir.display()),
+                &repo.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&repo, &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(&repo, &["config", "user.name", "Test User"]).unwrap();
+        run_git(&repo, &["add", "."]).unwrap();
+        run_git(&repo, &["commit", "-m", "initial"]).unwrap();
+
+        let child_dir = tmp.path().join("sessions/sub-sep");
+        let provisioned = provision_child_worktree(&repo, &child_dir).unwrap();
+        let detected = detect_child_worktree(&child_dir).expect("detect worktree");
+        remove_child_worktree(&detected.repo_root, &detected.worktree_root);
+        assert!(!provisioned.worktree_root.exists());
+        let list = run_git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(!list.contains(&provisioned.worktree_root.to_string_lossy().to_string()));
     }
 }

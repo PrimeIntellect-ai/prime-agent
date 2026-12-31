@@ -677,6 +677,28 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         0 => return Err(miss),
                         1 => {
                             let deleted = &matches[0];
+                            if deleted.worktree.is_some() || deleted.session_id.is_some() {
+                                let agent_dir = this.agent_dir.clone();
+                                let session_id = deleted.session_id.clone();
+                                let session_dir = std::path::PathBuf::from(&deleted.session_dir);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    pa_core::session_engine::rlm_worktree::remove_descendant_worktrees(
+                                        &agent_dir,
+                                        session_id.as_deref(),
+                                    );
+                                    if let Some(wt) =
+                                        pa_core::session_engine::rlm_worktree::detect_child_worktree(
+                                            &session_dir,
+                                        )
+                                    {
+                                        pa_core::session_engine::rlm_worktree::remove_child_worktree(
+                                            &wt.repo_root,
+                                            &wt.worktree_root,
+                                        );
+                                    }
+                                })
+                                .await;
+                            }
                             return Ok(RlmDeleteSubagentResult {
                                 subagent: RlmSubagentEntry {
                                     rlm_child_id: deleted.rlm_child_id.clone(),
