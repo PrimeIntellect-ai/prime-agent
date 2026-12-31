@@ -65,7 +65,7 @@ macro_rules! resources {
                 };
                 // Order: prompt templates, then skills.
                 let mut commands = Vec::new();
-                for template in &engine.prompt_templates {
+                for template in engine.prompt_templates_snapshot() {
                     let mut entry = json!({
                         "name": template.name,
                         "source": "prompt",
@@ -79,7 +79,7 @@ macro_rules! resources {
                     }
                     commands.push(entry);
                 }
-                for skill in &engine.skills {
+                for skill in engine.skills_snapshot() {
                     let mut entry = json!({
                         "name": format!("skill:{}", skill.name),
                         "source": "skill",
@@ -113,7 +113,7 @@ macro_rules! resources {
                 };
                 let cwd = self.cwd().display().to_string();
                 let mut skills = Vec::new();
-                for skill in &engine.skills {
+                for skill in engine.skills_snapshot() {
                     let mut entry = json!({
                         "name": skill.name,
                         "filePath": skill.file_path.display().to_string(),
@@ -133,7 +133,7 @@ macro_rules! resources {
                     skills.push(entry);
                 }
                 let mut prompts = Vec::new();
-                for template in &engine.prompt_templates {
+                for template in engine.prompt_templates_snapshot() {
                     let mut entry = json!({
                         "name": template.name,
                         "filePath": template.file_path,
@@ -171,7 +171,7 @@ macro_rules! resources {
                     "prompts": prompts,
                     "themes": [],
                     "diagnostics": {
-                        "skills": engine.skill_diagnostics,
+                        "skills": engine.skill_diagnostics_snapshot(),
                         "prompts": [],
                         "themes": [],
                     },

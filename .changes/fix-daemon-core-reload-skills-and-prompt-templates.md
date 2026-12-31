@@ -1,0 +1,1 @@
+- Re-discover skills and prompt templates on daemon `/reload`, updating live command catalogs, `/skill:<name>` and prompt-template expansion, and `<available_skills>` in the system prompt without restarting the session.

@@ -176,12 +176,20 @@ impl AgentSession {
         rows: &[super::PromptBatchRow],
         expand: bool,
     ) -> Vec<pa_agent::types::AgentMessage> {
+        let skills = self
+            .skills
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prompt_templates = self
+            .prompt_templates
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         rows.iter()
             .map(|row| {
                 let row_text = if expand {
                     let (skill_expanded, _) =
-                        crate::skills::expand_skill_command(&row.text, &self.skills);
-                    crate::skills::expand_prompt_template(&skill_expanded, &self.prompt_templates)
+                        crate::skills::expand_skill_command(&row.text, &skills);
+                    crate::skills::expand_prompt_template(&skill_expanded, &prompt_templates)
                 } else {
                     row.text.clone()
                 };
@@ -194,7 +202,11 @@ impl AgentSession {
     /// expansion-plus-grammar parse `prompt` applies). Pre-turn compaction
     /// arms stay off the session-command path (TS never reaches `_prepareForCommit`).
     pub fn classify_session_command(&self, text: &str) -> Option<SessionSlashCommand> {
-        let normalized = crate::skills::expand_prompt_template(text, &self.prompt_templates);
+        let prompt_templates = self
+            .prompt_templates
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let normalized = crate::skills::expand_prompt_template(text, &prompt_templates);
         parse_session_command(&self.slash_commands, &normalized)
     }
 
@@ -228,14 +240,28 @@ impl AgentSession {
         let expand = options.expand_prompt_templates.unwrap_or(true);
         // TS `_finishSubmissionNormalization` order: skill commands expand first, prompt templates
         // second; both are gated by the same policy flag.
-        let (normalized, used_skills) = if expand {
-            let (skill_expanded, used_skills) =
-                crate::skills::expand_skill_command(text, &self.skills);
-            let normalized =
-                crate::skills::expand_prompt_template(&skill_expanded, &self.prompt_templates);
-            (normalized, used_skills)
-        } else {
-            (text.to_string(), Vec::new())
+        let (normalized, skill_used) = {
+            let skills = self
+                .skills
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prompt_templates = self
+                .prompt_templates
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (normalized, used_any) = if expand {
+                let (skill_expanded, used_skills) =
+                    crate::skills::expand_skill_command(text, &skills);
+                let normalized =
+                    crate::skills::expand_prompt_template(&skill_expanded, &prompt_templates);
+                (normalized, !used_skills.is_empty())
+            } else {
+                (text.to_string(), false)
+            };
+            let skill_used = used_any
+                || pa_types::skill_blocks::parse_skill_block(&normalized)
+                    .is_some_and(|block| skills.iter().any(|skill| skill.name == block.name));
+            (normalized, skill_used)
         };
 
         if let Some(command) = parse_session_command(&self.slash_commands, &normalized) {
@@ -247,14 +273,6 @@ impl AgentSession {
         // state (the slot is taken before `is_streaming` flips and released
         // after it clears): neither window misreads an active run as idle.
         let busy = state.is_streaming || self.agent.has_active_run();
-        // The `skill_use_count` session counter counts at the admission
-        // seam: an admitted user turn whose text IS a skill block counts
-        // once. A pre-expanded block (the daemon expands `/skill:` before
-        // admission) counts here too — the block parse carries the skill
-        // identity.
-        let skill_used = !used_skills.is_empty()
-            || pa_types::skill_blocks::parse_skill_block(&normalized)
-                .is_some_and(|block| self.skills.iter().any(|skill| skill.name == block.name));
         if skill_used {
             if let Some(telemetry) = &self.skill_telemetry {
                 telemetry.note_skill_used();
