@@ -66,13 +66,14 @@ class SessionMessagesTest(unittest.TestCase):
             [("rlm.session.messages", {"start": -3, "limit": 3, "roles": ["assistant", "c*"]})],
         )
         self.assertEqual(
-            [(m.index, m.id, m.role, m.text, m.timestamp) for m in messages],
+            [(m.index, m.id, m.role, m.text, m.timestamp_ms) for m in messages],
             [
                 (7, "e7", "assistant", "answer", 1001),
                 (8, "e8", "compactionSummary", "the story so far", 1003),
                 (9, "e9", "custom", "[task from parent]", 1090370864465),
             ],
         )
+        self.assertEqual(messages[0].timestamp, messages[0].timestamp_ms)
         self.assertEqual(messages[0].raw["content"][2]["name"], "python_repl")
         self.assertEqual(reads, [{"returned": 3, "first": 7, "total": 10, "roles": ["assistant", "c*"]}])
 
@@ -103,6 +104,34 @@ class SessionMessagesTest(unittest.TestCase):
             ],
         )
         self.assertEqual(reads, [{"returned": 1, "first": 4, "total": 5, "roles": ["*"], "agent": "worker-a"}])
+
+    def test_collected_result_is_a_session_target(self) -> None:
+        result_row = rlm_module.RLMChildResult(
+            rlm_child_id="sub-result",
+            name=None,
+            session_dir=None,
+            status="completed",
+            settled=True,
+            answer_preview=None,
+        )
+        host = FakeHost({"messages": [], "total": 2, "agent": "worker-result"})
+        messages, _ = run(host, lambda session: session.messages(agent=result_row))
+        count, _ = run(host, lambda session: session.count(agent=result_row))
+        self.assertEqual(messages, [])
+        self.assertEqual(count, 2)
+        self.assertEqual(
+            host.requests,
+            [
+                (
+                    "agent_observe.session_messages",
+                    {"start": -10, "limit": 10, "roles": ["*"], "target": "sub-result"},
+                ),
+                (
+                    "agent_observe.session_messages",
+                    {"start": 0, "limit": 0, "roles": ["*"], "target": "sub-result"},
+                ),
+            ],
+        )
 
     def test_negative_limit_is_rejected(self) -> None:
         host = FakeHost({"messages": [], "total": 0})

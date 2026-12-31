@@ -180,7 +180,7 @@ print('OBSERVE_SELECTORS_PARITY=' + json.dumps({'children': [dataclasses.asdict(
 def ready_children(snapshot, expected_child_ids, expected_tasks=MAIN_CHILD_TASKS):
     children = snapshot['children']
     assert len(children) == len(expected_tasks), 'unexpected spawned-child roster size'
-    rows = {row['session_name']: row for row in children}
+    rows = {row['name']: row for row in children}
     assert set(rows) == set(expected_tasks), 'unexpected/duplicate child names'
     for name, task in expected_tasks.items():
         row = rows[name]
@@ -200,7 +200,7 @@ def ready_children(snapshot, expected_child_ids, expected_tasks=MAIN_CHILD_TASKS
 
 
 def await_child_identities(first, read_snapshot, observation, clock=time.monotonic, budget=LIMIT, expected_tasks=MAIN_CHILD_TASKS):
-    expected = {row['session_name']: row['rlm_child_id'] for row in first['children']}
+    expected = {row['name']: row['rlm_child_id'] for row in first['children']}
     assert all(isinstance(value, str) and value for value in expected.values()), 'invalid spawned child handles'
     assert len(set(expected.values())) == len(expected_tasks), 'duplicate spawned child handles'
     deadline = clock() + budget

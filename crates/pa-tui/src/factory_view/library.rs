@@ -22,6 +22,7 @@
 //! page draws it, and a mermaid fence in a node's Markdown draws the
 //! same way — types the renderer cannot draw collapse to a placeholder).
 
+use std::cell::Cell;
 use std::fmt::Write as _;
 
 use serde_json::Value;
@@ -339,6 +340,7 @@ pub struct LibraryView {
     /// replies land in — and afterwards every refresh keeps their row
     /// instead (the identity-stable selection).
     cursor_anchored: bool,
+    last_list_page_rows: Cell<usize>,
 }
 
 /// One rendered list row: the run or machine's identity key when the
@@ -373,6 +375,7 @@ impl LibraryView {
             row_notice: None,
             viewport_rows,
             cursor_anchored: true,
+            last_list_page_rows: Cell::new(1),
         };
         view.selected = view.rows().into_iter().next();
         view
@@ -380,6 +383,16 @@ impl LibraryView {
 
     pub fn set_viewport_rows(&mut self, rows: usize) {
         self.viewport_rows = rows;
+    }
+
+    /// Apply a wheel delta to the visible page. The detail's document owns
+    /// its own offset; the list reuses its identity-stable selection.
+    pub(crate) fn scroll_by(&mut self, delta: isize) {
+        if let Some(detail) = self.detail.as_mut() {
+            detail.scroll_by(delta, self.viewport_rows, self.error.is_some());
+        } else {
+            self.move_selection(delta);
+        }
     }
 
     /// The selectable rows in display order: the machines with a
@@ -635,6 +648,31 @@ impl LibraryView {
                 1
             };
             self.move_selection(delta);
+            return LibraryViewAction::None;
+        }
+        let page_up = kb.matches(key, "tui.select.pageUp");
+        let page_down = kb.matches(key, "tui.select.pageDown");
+        let to_top = kb.matches(key, "tui.select.top");
+        let to_bottom = kb.matches(key, "tui.select.bottom");
+        if page_up || page_down || to_top || to_bottom {
+            let rows = self.rows();
+            if !rows.is_empty() {
+                let at = self
+                    .selected
+                    .as_ref()
+                    .and_then(|key| rows.iter().position(|row| row == key))
+                    .unwrap_or(0);
+                let next = if to_top {
+                    0
+                } else if to_bottom {
+                    rows.len() - 1
+                } else {
+                    let delta = self.last_list_page_rows.get().max(1) as isize;
+                    (at as isize + if page_up { -delta } else { delta })
+                        .clamp(0, rows.len() as isize - 1) as usize
+                };
+                self.move_selection(next as isize - at as isize);
+            }
             return LibraryViewAction::None;
         }
         if kb.matches(key, "tui.select.confirm") || kb.matches(key, "app.modal.open") {
@@ -1144,6 +1182,21 @@ impl LibraryView {
         } else {
             0
         };
+        let visible_rows = body
+            .iter()
+            .skip(start)
+            .take(body_budget)
+            .filter_map(|(key, _)| key.as_ref())
+            .fold((None, 0usize), |(prev, count), key| {
+                if prev == Some(key) {
+                    (prev, count)
+                } else {
+                    (Some(key), count + 1)
+                }
+            })
+            .1
+            .max(1);
+        self.last_list_page_rows.set(visible_rows);
         header.extend(
             body.into_iter()
                 .skip(start)
@@ -1169,9 +1222,13 @@ fn list_hint(kb: &KeybindingsManager) -> String {
     };
     let (open, close) = super::drill_keys(kb);
     format!(
-        "{}/{} move · {open} open · {close} close",
+        "{}/{} · {}/{} · {}/{} · {open} open · {close} close",
         key("tui.select.up", "\u{2191}"),
         key("tui.select.down", "\u{2193}"),
+        key("tui.select.pageUp", "PgUp"),
+        key("tui.select.pageDown", "PgDn"),
+        key("tui.select.top", "Home"),
+        key("tui.select.bottom", "End"),
     )
 }
 

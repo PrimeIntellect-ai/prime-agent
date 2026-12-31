@@ -60,7 +60,7 @@ async fn a_blocking_collect_mid_turn_releases_the_held_task_prompt() {
         .expect("collect completes after prompt acceptance")
         .expect("collect task remains alive")
         .expect("collect succeeds");
-    assert_eq!((result[0].status, result[0].settled), ("done", true));
+    assert_eq!((result[0].status, result[0].settled), ("completed", true));
     assert_eq!(
         result[0].answer_text.as_deref(),
         Some("the child final answer")
@@ -150,7 +150,7 @@ async fn a_blocking_collect_releases_all_selected_prompts_before_waiting() {
     assert_eq!(result.len(), 2);
     assert!(result
         .iter()
-        .all(|child| child.status == "done" && child.settled));
+        .all(|child| child.status == "completed" && child.settled));
 }
 
 /// A positive collect during deletion keeps the task prompt held while the

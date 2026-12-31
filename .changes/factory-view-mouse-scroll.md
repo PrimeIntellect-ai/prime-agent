@@ -1,0 +1,1 @@
+- Fixed mouse-wheel and keyboard scrolling in Machines and Factory views.

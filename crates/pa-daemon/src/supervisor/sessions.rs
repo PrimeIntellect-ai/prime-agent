@@ -8,7 +8,7 @@ use super::{
     Result, RosterFamilySeedOwner, RouteAdmission, Supervisor, Value, ROUTE_TIMEOUT_MS,
     SUMMARY_TIMEOUT_MS,
 };
-use crate::session_scan::list_sessions_with;
+use crate::summary::summary_u64;
 
 /// One spawn-name reservation held across a fresh-launch create (TS #2396): the only
 /// cross-create serializer for a same-name admission.
@@ -129,6 +129,14 @@ impl Supervisor {
     /// `list_saved_sessions`: stream `session_list_item`/`session_list_progress` events,
     /// then a final response with the walked rows, the files left after them
     /// (`remaining`), and the `nextCursor` that resumes the walk.
+    ///
+    /// Cold-start scans serve roots from the compact catalog-index sidecar
+    /// (`<sessions_dir>/catalog-index.json`): an index hit stamps the cached
+    /// display fields and `usage`/`totalUsage` with ZERO child-file opens.
+    /// `include_passive_children: Some(false)` suppresses the passive-child
+    /// walk entirely - roots stream with the `descendantCount` field, and
+    /// the TUI pulls a family's children lazily by resending the command
+    /// with `root_session_file` set.
     pub(super) async fn handle_saved_session_list(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -142,6 +150,8 @@ impl Supervisor {
             scope,
             limit,
             cursor,
+            include_passive_children,
+            root_session_file,
             ..
         } = command
         else {
@@ -206,138 +216,11 @@ impl Supervisor {
             }
         };
         let scope_current = scope.as_str() == Some("current");
-        // The catalog streams WHILE the scan runs: the frames ride the SAME channel the final
-        // response travels, so the stream stays ordered; the fold runs on the blocking pool,
-        // so a grown store never head-of-lines a runtime worker.
-        let stream_rows = stream.clone();
-        let scan_command_id = command_id.to_string();
-        let scan_active_session_id = active_session_id.clone();
-        let scan_cwd = cwd.clone();
-        let agent_dir = self.options.agent_dir.clone();
-        let cursor = cursor.clone();
-        let limit = limit.map(|limit| limit as usize);
-        let usage = Arc::clone(&self.usage_ledger);
-        let scan = tokio::task::spawn_blocking(move || {
-            let persistent_shells =
-                crate::persistent_shells::live_shell_rows_by_session(&agent_dir);
-            // One registry per listing resolves every row's context window.
-            let models = crate::state_getters::worker_model_registry(&agent_dir);
-            // The factory is opt-in: while it stays off, no row counts stored specs.
-            let factory_lane = crate::factory_activity::factory_lane_enabled(&agent_dir);
-            let mut factory_specs = std::collections::HashMap::new();
-            let mut file_total = 0usize;
-            let mut moved = Vec::new();
-            let page = list_sessions_with(&dir, cursor.as_deref(), limit, |index, total, info| {
-                file_total = total;
-                if scope_current && info.cwd != scan_cwd {
-                    // The row is out of scope, but the scan itself goes on.
-                    return true;
-                }
-                if factory_lane {
-                    count_factory_specs(info, &mut factory_specs);
-                }
-                // A family that ran without this supervisor (print mode, an
-                // older build) reconciles before its row is stamped.
-                match usage.reconcile_family(&info.path) {
-                    Ok(sessions) => moved.extend(sessions),
-                    Err(error) => eprintln!("pa-daemon: usage ledger reconcile failed: {error:#}"),
-                }
-                let row =
-                    saved_session_row(info, &persistent_shells, &factory_specs, &usage, &models);
-                let mut item = json!({
-                    "id": scan_command_id,
-                    "type": "session_list_item",
-                    "command": "list_saved_sessions",
-                    "session": row,
-                });
-                if let Some(active_session_id) = scan_active_session_id.as_deref() {
-                    item["activeSessionId"] = json!(active_session_id);
-                }
-                let mut progress = json!({
-                    "id": scan_command_id,
-                    "type": "session_list_progress",
-                    "command": "list_saved_sessions",
-                    "loaded": index + 1,
-                    "total": total,
-                });
-                if let Some(active_session_id) = scan_active_session_id.as_deref() {
-                    progress["activeSessionId"] = json!(active_session_id);
-                }
-                // A failed send is the connection loop's death notice: the callback stops the
-                // scan. The blocking-pool scan never waits on client I/O: a FULL queue skips
-                // the PROGRESS frame first, a still-full queue skips the row too.
-                let mut bundle = (vec![Outbound::Line(item), Outbound::Line(progress)], false);
-                loop {
-                    match stream_rows.try_send(bundle) {
-                        Ok(()) => break true,
-                        Err(mpsc::error::TrySendError::Full((mut unsent, stopped))) => {
-                            if unsent.len() > 1 {
-                                unsent.pop();
-                                bundle = (unsent, stopped);
-                                continue;
-                            }
-                            break true;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => break false,
-                    }
-                }
-            });
-            (
-                page,
-                file_total,
-                persistent_shells,
-                factory_specs,
-                factory_lane,
-                moved,
-                models,
-            )
-        });
-        let (page, file_total, persistent_shells, mut factory_specs, factory_lane, moved, models) =
-            match scan.await {
-                Ok(scanned) => scanned,
-                Err(error) => {
-                    return vec![response_line(&response_failure(
-                        Some(command_id),
-                        "list_saved_sessions",
-                        &format!("the saved-session scan failed: {error}"),
-                        None,
-                    ))];
-                }
-            };
-        // The reconciled families' roster rows follow the ledger.
-        self.push_spend(&moved);
-        // The scan's parse trees folded and freed inside the blocking task; return their
-        // arena high-water to the OS at the phase boundary (live cache untouched).
-        pa_types::memory_release::trim_freed_heap();
-        let crate::session_scan::SessionPage {
-            mut infos,
-            remaining,
-            next_cursor,
-        } = page;
-        // The current-cwd scope keeps only the session's own rows in the terminal
-        // array: the response is the authoritative catalog.
-        if scope_current {
-            infos.retain(|info| info.cwd == cwd);
-        }
-        // The saved catalog scan never visits session-artifacts, where RLM children
-        // persist: merge the passive ledger walk so a passivated descendant stays
-        // catalog-visible.
-        let mut roots: Vec<crate::rlm_roster::RosterWalkRoot> = infos
-            .iter()
-            .map(|info| crate::rlm_roster::RosterWalkRoot {
-                session_file: info.path.clone(),
-                active_session_id: None,
-            })
-            .collect();
-        for resident in self.registry.list().await {
-            let descriptor = resident.descriptor.lock().await;
-            if let Some(session_file) = &descriptor.session_file {
-                roots.push(crate::rlm_roster::RosterWalkRoot {
-                    session_file: crate::lease::canonical_session_path(Path::new(session_file)),
-                    active_session_id: Some(descriptor.root_active_session_id.clone()),
-                });
-            }
-        }
+        // The passive-child merge is default-on for backwards compatibility
+        // (CLI `sessions --all --json` and older TUIs expect them in-band);
+        // `Some(false)` from the TUI's initial Agents-view open skips the
+        // walk and lets the TUI fetch each family on expand.
+        let include_passive = include_passive_children.unwrap_or(true);
         let ledger = match self.rlm_spawn_ledger_for(session_dir.as_deref()).await {
             Ok(ledger) => ledger,
             Err(error) => {
@@ -349,41 +232,434 @@ impl Supervisor {
                 ))];
             }
         };
+
+        // Targeted family fetch: no root scan, just the passive descendants
+        // of one root (the TUI's lazy-expand and search paths). The family
+        // walk still runs on the blocking pool so a deep family never
+        // head-of-lines a runtime worker.
+        if let Some(root_file) = root_session_file.as_deref() {
+            return self
+                .handle_targeted_family_fetch(
+                    command_id,
+                    active_session_id.as_deref(),
+                    &dir,
+                    root_file,
+                    scope_current,
+                    &cwd,
+                    &ledger,
+                    stream,
+                )
+                .await;
+        }
+
+        let stream_rows = stream.clone();
+        let scan_command_id = command_id.to_string();
+        let scan_active_session_id = active_session_id.clone();
+        let scan_cwd = cwd.clone();
+        let scan_dir = dir.clone();
+        let agent_dir = self.options.agent_dir.clone();
+        let cursor = cursor.clone();
+        let limit = limit.map(|limit| limit as usize);
+        let scan_ledger = Arc::clone(&ledger);
+        let scan_usage = Arc::clone(&self.usage_ledger);
+        let scan_reconciled = Arc::clone(&self.reconciled_families);
+        let scan = tokio::task::spawn_blocking(move || {
+            let persistent_shells =
+                crate::persistent_shells::live_shell_rows_by_session(&agent_dir);
+            let models = crate::state_getters::worker_model_registry(&agent_dir);
+            let factory_lane = crate::factory_activity::factory_lane_enabled(&agent_dir);
+            let descendant_counts = scan_ledger
+                .visible_descendant_count_index()
+                .unwrap_or_default();
+            let mut factory_specs = std::collections::HashMap::new();
+            let mut file_total = 0usize;
+            let listing = crate::session_scan::list_sessions_with_catalog(
+                &scan_dir,
+                cursor.as_deref(),
+                limit,
+                |index, total, info, spend| {
+                    file_total = total;
+                    if scope_current && info.cwd != scan_cwd {
+                        return true;
+                    }
+                    if factory_lane {
+                        count_factory_specs(info, &mut factory_specs);
+                    }
+                    let effective =
+                        effective_root_spend(&scan_usage, &scan_reconciled, &info.path, spend);
+                    let mut row = saved_session_row_with_spend(
+                        info,
+                        &persistent_shells,
+                        &factory_specs,
+                        &models,
+                        &effective,
+                    );
+                    // Only root rows carry `descendantCount`: passive
+                    // children stamp their own, and a GOLDEN row's shape
+                    // stays stable on non-root entries.
+                    if info.parent_session_path.is_none() {
+                        if let Some(object) = row.as_object_mut() {
+                            let count = descendant_counts.count_for(&info.path);
+                            object.insert("descendantCount".to_string(), json!(count));
+                        }
+                    }
+                    let mut item = json!({
+                        "id": scan_command_id,
+                        "type": "session_list_item",
+                        "command": "list_saved_sessions",
+                        "session": row,
+                    });
+                    if let Some(active_session_id) = scan_active_session_id.as_deref() {
+                        item["activeSessionId"] = json!(active_session_id);
+                    }
+                    let mut progress = json!({
+                        "id": scan_command_id,
+                        "type": "session_list_progress",
+                        "command": "list_saved_sessions",
+                        "loaded": index + 1,
+                        "total": total,
+                    });
+                    if let Some(active_session_id) = scan_active_session_id.as_deref() {
+                        progress["activeSessionId"] = json!(active_session_id);
+                    }
+                    let mut bundle = (vec![Outbound::Line(item), Outbound::Line(progress)], false);
+                    loop {
+                        match stream_rows.try_send(bundle) {
+                            Ok(()) => break true,
+                            Err(mpsc::error::TrySendError::Full((mut unsent, stopped))) => {
+                                if unsent.len() > 1 {
+                                    unsent.pop();
+                                    bundle = (unsent, stopped);
+                                    continue;
+                                }
+                                break true;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break false,
+                        }
+                    }
+                },
+            );
+            (
+                listing,
+                file_total,
+                persistent_shells,
+                factory_specs,
+                factory_lane,
+                models,
+                descendant_counts,
+            )
+        });
+        let (
+            listing,
+            file_total,
+            persistent_shells,
+            mut factory_specs,
+            factory_lane,
+            models,
+            descendant_counts,
+        ) = match scan.await {
+            Ok(scanned) => scanned,
+            Err(error) => {
+                return vec![response_line(&response_failure(
+                    Some(command_id),
+                    "list_saved_sessions",
+                    &format!("the saved-session scan failed: {error}"),
+                    None,
+                ))];
+            }
+        };
+        pa_types::memory_release::trim_freed_heap();
+        let crate::session_scan::CatalogListingPage {
+            page,
+            catalog,
+            updated_entries,
+            names_seen,
+            walk_covers_full_snapshot,
+        } = listing;
+        let crate::session_scan::SessionPage {
+            mut infos,
+            remaining,
+            next_cursor,
+        } = page;
+        if scope_current {
+            infos.retain(|info| info.cwd == cwd);
+        }
+        // Keep the catalog in scope: the terminal rebuild below reads
+        // each root's cached spend from it (so a cold daemon's
+        // unreconciled ledger never overwrites the stream's cached
+        // `totalUsage`). The sidecar save and the background reconcile
+        // both run under the catalog I/O lock so a concurrent request
+        // and a reconcile update never clobber each other.
+        let catalog_shared = Arc::new(catalog);
+        if include_passive {
+            let mut roots: Vec<crate::rlm_roster::RosterWalkRoot> = infos
+                .iter()
+                .map(|info| crate::rlm_roster::RosterWalkRoot {
+                    session_file: info.path.clone(),
+                    active_session_id: None,
+                })
+                .collect();
+            for resident in self.registry.list().await {
+                let descriptor = resident.descriptor.lock().await;
+                if let Some(session_file) = &descriptor.session_file {
+                    roots.push(crate::rlm_roster::RosterWalkRoot {
+                        session_file: crate::lease::canonical_session_path(Path::new(session_file)),
+                        active_session_id: Some(descriptor.root_active_session_id.clone()),
+                    });
+                }
+            }
+            // Reconcile walked root families synchronously before stamping
+            // passive-child rows so every descendant (including grandchildren
+            // and children under resident intermediates) reports exact rolled-up
+            // ledger spend. Root-only cold opens (`include_passive == false`)
+            // keep reconciliation off the critical path in the branch below.
+            let family_roots: Vec<PathBuf> =
+                roots.iter().map(|root| root.session_file.clone()).collect();
+            self.persist_catalog_deltas(
+                &dir,
+                updated_entries,
+                &names_seen,
+                walk_covers_full_snapshot,
+                &family_roots,
+            )
+            .await;
+            self.reconcile_families_now(&dir, family_roots, true).await;
+            let ledger_for_walk = Arc::clone(&ledger);
+            let walk = tokio::task::spawn_blocking(move || {
+                crate::rlm_roster::walk_passive_rlm_children(&ledger_for_walk, &roots)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.into()));
+            let passive = match walk {
+                Ok(children) => children,
+                Err(error) => {
+                    self.log_line(&format!(
+                        "Could not merge passive RLM descendants: {error:#}"
+                    ));
+                    Vec::new()
+                }
+            };
+            let mut merged: Vec<_> = passive
+                .iter()
+                .map(crate::rlm_roster::passive_child_info)
+                .filter(|info| !scope_current || info.cwd == cwd)
+                .collect();
+            if factory_lane {
+                match stored_factory_specs(merged.clone()).await {
+                    Ok(specs) => factory_specs.extend(specs),
+                    Err(error) => {
+                        return vec![response_line(&response_failure(
+                            Some(command_id),
+                            "list_saved_sessions",
+                            &format!("{error:#}"),
+                            None,
+                        ))]
+                    }
+                }
+            }
+            for info in &merged {
+                let row = saved_session_row(
+                    info,
+                    &persistent_shells,
+                    &factory_specs,
+                    &self.usage_ledger,
+                    &models,
+                );
+                let mut item = json!({
+                    "id": command_id,
+                    "type": "session_list_item",
+                    "command": "list_saved_sessions",
+                    "session": row,
+                });
+                if let Some(active_session_id) = active_session_id {
+                    item["activeSessionId"] = json!(active_session_id);
+                }
+                let _ = stream.send((vec![Outbound::Line(item)], false)).await;
+            }
+            infos.append(&mut merged);
+        } else {
+            // Sequence the catalog miss-save strictly before background family
+            // reconciliation inside one task so `update_usage` always sees the
+            // freshly written entries and a miss-save can never overwrite newer
+            // reconciled totals.
+            self.persist_catalog_and_reconcile(
+                dir.clone(),
+                updated_entries,
+                names_seen,
+                walk_covers_full_snapshot,
+                infos.iter().map(|info| info.path.clone()).collect(),
+            );
+        }
+        if file_total > 0 {
+            let mut completion = json!({
+                "id": command_id,
+                "type": "session_list_progress",
+                "command": "list_saved_sessions",
+                "loaded": file_total,
+                "total": file_total,
+            });
+            if let Some(active_session_id) = active_session_id {
+                completion["activeSessionId"] = json!(active_session_id);
+            }
+            let _ = stream.send((vec![Outbound::Line(completion)], false)).await;
+        }
+        let mut lines = Vec::new();
+        let sessions: Vec<Value> = infos
+            .iter()
+            .map(|info| {
+                // Root rows stamp `usage`/`totalUsage` from the catalog
+                // entry the scan just folded or served - exactly what the
+                // stream sent. Falling back to the usage ledger here
+                // would overwrite the cached total with the daemon's
+                // pre-reconcile (empty) totals on cold start.
+                let mut row = if info.parent_session_path.is_none() {
+                    let spend = catalog_shared
+                        .entry(&info.path)
+                        .map(|entry| crate::session_scan::CachedSpend {
+                            own: entry.own.clone(),
+                            total: entry.total.clone(),
+                        })
+                        .unwrap_or_default();
+                    let effective = effective_root_spend(
+                        &self.usage_ledger,
+                        &self.reconciled_families,
+                        &info.path,
+                        &spend,
+                    );
+                    let mut row = saved_session_row_with_spend(
+                        info,
+                        &persistent_shells,
+                        &factory_specs,
+                        &models,
+                        &effective,
+                    );
+                    if let Some(object) = row.as_object_mut() {
+                        let count = descendant_counts.count_for(&info.path);
+                        object.insert("descendantCount".to_string(), json!(count));
+                    }
+                    row
+                } else {
+                    // Passive-child rows are only present when `include_passive`
+                    // ran synchronous reconciliation above, so the ledger is
+                    // authoritative for every descendant.
+                    saved_session_row(
+                        info,
+                        &persistent_shells,
+                        &factory_specs,
+                        &self.usage_ledger,
+                        &models,
+                    )
+                };
+                let _ = &mut row;
+                row
+            })
+            .collect();
+        let mut data = json!({ "sessions": sessions, "remaining": remaining });
+        if let Some(next_cursor) = next_cursor {
+            data["nextCursor"] = json!(next_cursor);
+        }
+        lines.push(response_line(&response_success(
+            Some(command_id),
+            "list_saved_sessions",
+            Some(data),
+        )));
+        let rows_with_usage = infos.iter().filter(|info| info.usage.is_some()).count();
+        self.note_saved_sessions_listed(rows_with_usage);
+        lines
+    }
+
+    /// The targeted family fetch: list a single root's passive (non-resident)
+    /// RLM descendants on demand (lazy expand / scoped search in the TUI).
+    /// No root scan runs here; only this root's family descends.
+    // Nine parameters is the handler's actual request shape (command id,
+    // active id, dir, root, scope, cwd, ledger, stream); a one-off struct
+    // would add a layer without hiding anything.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_targeted_family_fetch(
+        self: &Arc<Self>,
+        command_id: &str,
+        active_session_id: Option<&str>,
+        agent_sessions_dir: &Path,
+        root_session_file: &str,
+        scope_current: bool,
+        cwd: &str,
+        ledger: &Arc<crate::rlm_ledger::RlmSpawnLedger>,
+        stream: &tokio::sync::mpsc::Sender<(Vec<Outbound>, bool)>,
+    ) -> Vec<Value> {
+        let root_path = crate::lease::canonical_session_path(Path::new(root_session_file));
+        let root_display = root_path.clone();
+        let resident_active_id = {
+            let mut found = None;
+            for resident in self.registry.list().await {
+                let descriptor = resident.descriptor.lock().await;
+                if let Some(session_file) = &descriptor.session_file {
+                    if crate::lease::canonical_session_path(Path::new(session_file)) == root_path {
+                        found = Some(descriptor.root_active_session_id.clone());
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        let walk_root = crate::rlm_roster::RosterWalkRoot {
+            session_file: root_path,
+            active_session_id: resident_active_id,
+        };
+        let ledger_for_walk = Arc::clone(ledger);
         let walk = tokio::task::spawn_blocking(move || {
-            crate::rlm_roster::walk_passive_rlm_children(&ledger, &roots)
+            crate::rlm_roster::walk_passive_rlm_children(&ledger_for_walk, &[walk_root])
         })
         .await
         .unwrap_or_else(|error| Err(error.into()));
         let passive = match walk {
             Ok(children) => children,
             Err(error) => {
-                self.log_line(&format!(
-                    "Could not merge passive RLM descendants: {error:#}"
-                ));
-                Vec::new()
+                return vec![response_line(&response_failure(
+                    Some(command_id),
+                    "list_saved_sessions",
+                    &format!("the targeted family walk failed: {error:#}"),
+                    None,
+                ))];
             }
         };
-        // The passive ledger children stream too (items only, no progress - the
-        // saved phase above owns the progress counts).
-        let mut merged: Vec<_> = passive
+        let agent_dir = self.options.agent_dir.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            (
+                crate::persistent_shells::live_shell_rows_by_session(&agent_dir),
+                crate::state_getters::worker_model_registry(&agent_dir),
+            )
+        })
+        .await;
+        let (persistent_shells, models) = match scan {
+            Ok(both) => both,
+            Err(error) => {
+                return vec![response_line(&response_failure(
+                    Some(command_id),
+                    "list_saved_sessions",
+                    &format!("the targeted family lookup failed: {error}"),
+                    None,
+                ))];
+            }
+        };
+        let factory_lane = crate::factory_activity::factory_lane_enabled(&self.options.agent_dir);
+        let infos: Vec<_> = passive
             .iter()
             .map(crate::rlm_roster::passive_child_info)
             .filter(|info| !scope_current || info.cwd == cwd)
             .collect();
-        if factory_lane {
-            match stored_factory_specs(merged.clone()).await {
-                Ok(specs) => factory_specs.extend(specs),
-                Err(error) => {
-                    return vec![response_line(&response_failure(
-                        Some(command_id),
-                        "list_saved_sessions",
-                        &format!("{error:#}"),
-                        None,
-                    ))]
-                }
-            }
-        }
-        for info in &merged {
+        let factory_specs = if factory_lane {
+            stored_factory_specs(infos.clone())
+                .await
+                .unwrap_or_default()
+        } else {
+            std::collections::HashMap::new()
+        };
+        // Reconcile this targeted subtree synchronously before stamping its
+        // passive children so grandchildren and nested expands report exact
+        // rolled-up ledger totals on the first expand.
+        self.reconcile_families_now(agent_sessions_dir, vec![root_display], true)
+            .await;
+        for info in &infos {
             let row = saved_session_row(
                 info,
                 &persistent_shells,
@@ -402,26 +678,6 @@ impl Supervisor {
             }
             let _ = stream.send((vec![Outbound::Line(item)], false)).await;
         }
-        infos.append(&mut merged);
-        // The scan's completion marker: the progress counts DIRECTORY entries while rows
-        // only stream for valid files, so the last progress can land short of the total; a
-        // consumer waiting for `loaded == total` observes completion on the final frame.
-        if file_total > 0 {
-            let mut completion = json!({
-                "id": command_id,
-                "type": "session_list_progress",
-                "command": "list_saved_sessions",
-                "loaded": file_total,
-                "total": file_total,
-            });
-            if let Some(active_session_id) = active_session_id {
-                completion["activeSessionId"] = json!(active_session_id);
-            }
-            let _ = stream.send((vec![Outbound::Line(completion)], false)).await;
-        }
-        // The streamed rows already reached the client; the terminal response is
-        // the authoritative array (the scan never re-orders after streaming).
-        let mut lines = Vec::new();
         let sessions: Vec<Value> = infos
             .iter()
             .map(|info| {
@@ -434,20 +690,317 @@ impl Supervisor {
                 )
             })
             .collect();
-        let mut data = json!({ "sessions": sessions, "remaining": remaining });
-        if let Some(next_cursor) = next_cursor {
-            data["nextCursor"] = json!(next_cursor);
-        }
-        lines.push(response_line(&response_success(
+        vec![response_line(&response_success(
             Some(command_id),
             "list_saved_sessions",
-            Some(data),
-        )));
-        // Telemetry: how many served rows carry a usage summary (a count only,
-        // never session payload).
-        let rows_with_usage = infos.iter().filter(|info| info.usage.is_some()).count();
-        self.note_saved_sessions_listed(rows_with_usage);
-        lines
+            Some(json!({ "sessions": sessions, "remaining": 0usize })),
+        ))]
+    }
+
+    /// Persist newly folded catalog miss entries and then run background
+    /// family reconciliation in sequence so miss saves never clobber
+    /// reconciled totals and `update_usage` always sees newly folded roots.
+    fn persist_catalog_and_reconcile(
+        self: &Arc<Self>,
+        sessions_dir: PathBuf,
+        updated_entries: Vec<(String, crate::catalog_index::CatalogEntry)>,
+        names_seen: std::collections::HashSet<String>,
+        walk_covers_full_snapshot: bool,
+        roots: Vec<PathBuf>,
+    ) {
+        if updated_entries.is_empty() && !walk_covers_full_snapshot && roots.is_empty() {
+            return;
+        }
+        let supervisor = Arc::clone(self);
+        tokio::spawn(async move {
+            let canonical_roots: Vec<PathBuf> = roots
+                .into_iter()
+                .map(|root| crate::lease::canonical_session_path(&root))
+                .collect();
+            let changed_roots: Vec<PathBuf> = updated_entries
+                .iter()
+                .map(|(name, _)| crate::lease::canonical_session_path(&sessions_dir.join(name)))
+                .collect();
+            supervisor
+                .persist_catalog_deltas(
+                    &sessions_dir,
+                    updated_entries,
+                    &names_seen,
+                    walk_covers_full_snapshot,
+                    &canonical_roots,
+                )
+                .await;
+            if !changed_roots.is_empty() {
+                supervisor.invalidate_reconciled_roots(&changed_roots);
+            }
+            supervisor
+                .reconcile_families_now(&sessions_dir, canonical_roots, false)
+                .await;
+        });
+    }
+
+    /// Mark canonical roots stale: completed (`Clean`) entries are removed so
+    /// the next pass reconciles them, and currently `InFlight` entries set
+    /// `rerun = true` so their completion does not mark them `Clean` and
+    /// triggers a fresh pass.
+    fn invalidate_reconciled_roots(&self, canonical_roots: &[PathBuf]) {
+        let mut state = self
+            .reconciled_families
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for root in canonical_roots {
+            match state.get_mut(root) {
+                Some(super::FamilyReconcileState::Clean) => {
+                    state.remove(root);
+                }
+                Some(super::FamilyReconcileState::InFlight { rerun, .. }) => {
+                    *rerun = true;
+                }
+                None => {}
+            }
+        }
+    }
+
+    async fn persist_catalog_deltas(
+        self: &Arc<Self>,
+        sessions_dir: &Path,
+        updated_entries: Vec<(String, crate::catalog_index::CatalogEntry)>,
+        names_seen: &std::collections::HashSet<String>,
+        walk_covers_full_snapshot: bool,
+        roots: &[PathBuf],
+    ) {
+        // Refresh cached totals in `catalog-index.json` for roots that
+        // already completed reconciliation earlier in this daemon process
+        // so live spend growth persists across the next cold restart.
+        let already_reconciled: Vec<PathBuf> = {
+            let done = self
+                .reconciled_families
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            roots
+                .iter()
+                .map(|root| crate::lease::canonical_session_path(root))
+                .filter(|root| matches!(done.get(root), Some(super::FamilyReconcileState::Clean)))
+                .collect()
+        };
+        if updated_entries.is_empty() && !walk_covers_full_snapshot && already_reconciled.is_empty()
+        {
+            return;
+        }
+        let save_dir = sessions_dir.to_path_buf();
+        let names_seen = names_seen.clone();
+        let io_lock = Arc::clone(&self.catalog_index_io);
+        let usage = Arc::clone(&self.usage_ledger);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = io_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut merged = crate::catalog_index::CatalogIndex::load(&save_dir);
+            let mut dirty = !updated_entries.is_empty();
+            for (name, mut entry) in updated_entries {
+                if let Some(existing) = merged.entries.get(&name) {
+                    if existing.len == entry.len
+                        && existing.mtime_secs == entry.mtime_secs
+                        && existing.mtime_nanos == entry.mtime_nanos
+                        && existing.total.is_some()
+                    {
+                        entry.total.clone_from(&existing.total);
+                    }
+                }
+                merged.entries.insert(name, entry);
+            }
+            for root in already_reconciled {
+                let (own, total) = usage.spend_summaries(&root);
+                if let Some(existing) = merged.entry(&root) {
+                    if existing.own != own || existing.total != total {
+                        merged.update_usage(&root, own, total);
+                        dirty = true;
+                    }
+                }
+            }
+            if walk_covers_full_snapshot {
+                let before = merged.entries.len();
+                merged.retain_present(&names_seen);
+                dirty |= merged.entries.len() != before;
+            }
+            if dirty {
+                if let Err(error) = merged.save(&save_dir) {
+                    eprintln!("pa-daemon: catalog index save failed: {error}");
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn reconcile_families_now(
+        self: &Arc<Self>,
+        sessions_dir: &Path,
+        roots: Vec<PathBuf>,
+        force: bool,
+    ) {
+        let mut pending: Vec<PathBuf> = roots
+            .into_iter()
+            .map(|root| crate::lease::canonical_session_path(&root))
+            .collect();
+        if force {
+            self.invalidate_reconciled_roots(&pending);
+        }
+        // Track roots this call already failed to reconcile so a persistent
+        // error cannot spin forever.
+        let mut failed_here: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+        while !pending.is_empty() {
+            let mut fresh: Vec<(PathBuf, Arc<tokio::sync::Notify>)> = Vec::new();
+            let mut in_flight: Vec<(PathBuf, Arc<tokio::sync::Notify>)> = Vec::new();
+            {
+                let mut state = self
+                    .reconciled_families
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for root in std::mem::take(&mut pending) {
+                    if failed_here.contains(&root) {
+                        continue;
+                    }
+                    match state.get(&root) {
+                        Some(super::FamilyReconcileState::Clean) => {}
+                        Some(super::FamilyReconcileState::InFlight { notify, .. }) => {
+                            in_flight.push((root, Arc::clone(notify)));
+                        }
+                        None => {
+                            let notify = Arc::new(tokio::sync::Notify::new());
+                            state.insert(
+                                root.clone(),
+                                super::FamilyReconcileState::InFlight {
+                                    notify: Arc::clone(&notify),
+                                    rerun: false,
+                                },
+                            );
+                            fresh.push((root, notify));
+                        }
+                    }
+                }
+            }
+
+            if !fresh.is_empty() {
+                let usage = Arc::clone(&self.usage_ledger);
+                let fresh_roots: Vec<PathBuf> =
+                    fresh.iter().map(|(root, _)| root.clone()).collect();
+                let reconcile = tokio::task::spawn_blocking(move || {
+                    let mut moved_all = Vec::new();
+                    let mut succeeded: Vec<PathBuf> = Vec::new();
+                    let mut failed: Vec<PathBuf> = Vec::new();
+                    for root in fresh_roots {
+                        match usage.reconcile_family(&root) {
+                            Ok(moved) => {
+                                if !moved.is_empty() {
+                                    moved_all.extend(moved);
+                                }
+                                succeeded.push(root);
+                            }
+                            Err(error) => {
+                                eprintln!("pa-daemon: usage ledger reconcile failed: {error:#}");
+                                failed.push(root);
+                            }
+                        }
+                    }
+                    (moved_all, succeeded, failed)
+                });
+                let Ok((moved, succeeded, failed)) = reconcile.await else {
+                    let mut state = self
+                        .reconciled_families
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (root, notify) in &fresh {
+                        state.remove(root);
+                        failed_here.insert(root.clone());
+                        notify.notify_waiters();
+                    }
+                    break;
+                };
+                {
+                    let mut state = self
+                        .reconciled_families
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for root in &failed {
+                        state.remove(root);
+                        failed_here.insert(root.clone());
+                    }
+                    for root in &succeeded {
+                        let needs_rerun = matches!(
+                            state.get(root),
+                            Some(super::FamilyReconcileState::InFlight { rerun: true, .. })
+                        );
+                        if needs_rerun {
+                            state.remove(root);
+                            pending.push(root.clone());
+                        } else {
+                            state.insert(root.clone(), super::FamilyReconcileState::Clean);
+                        }
+                    }
+                    for (_, notify) in &fresh {
+                        notify.notify_waiters();
+                    }
+                }
+                self.push_spend(&moved);
+                if !succeeded.is_empty() {
+                    let save_dir = sessions_dir.to_path_buf();
+                    let io_lock = Arc::clone(&self.catalog_index_io);
+                    let usage = Arc::clone(&self.usage_ledger);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _guard = io_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut catalog = crate::catalog_index::CatalogIndex::load(&save_dir);
+                        for path in succeeded {
+                            let (own, total) = usage.spend_summaries(&path);
+                            catalog.update_usage(&path, own, total);
+                        }
+                        if let Err(error) = catalog.save(&save_dir) {
+                            eprintln!("pa-daemon: catalog index update save failed: {error}");
+                        }
+                    })
+                    .await;
+                }
+            }
+
+            for (root, notify) in in_flight {
+                // Re-check under the lock after registering `notified()` so a
+                // completion that landed between the initial lookup and now
+                // never blocks forever.
+                let fut = notify.notified();
+                tokio::pin!(fut);
+                fut.as_mut().enable();
+                let still_in_flight = {
+                    let state = self
+                        .reconciled_families
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    matches!(
+                        state.get(&root),
+                        Some(super::FamilyReconcileState::InFlight { notify: current, .. })
+                            if Arc::ptr_eq(current, &notify)
+                    )
+                };
+                if still_in_flight {
+                    fut.await;
+                }
+                // Verify the root actually reached the completed state; if the
+                // prior task failed, was invalidated mid-flight (`rerun`), or
+                // another caller started a retry, re-queue so we wait for a
+                // clean completion or run the fresh pass ourselves.
+                let completed = {
+                    let state = self
+                        .reconciled_families
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    matches!(state.get(&root), Some(super::FamilyReconcileState::Clean))
+                };
+                if !completed {
+                    pending.push(root);
+                }
+            }
+        }
     }
 
     pub(super) async fn handle_list(
@@ -776,7 +1329,7 @@ impl Supervisor {
         for resident in &residents {
             live_worker_ids.insert(resident.worker_id.clone());
             let descriptor = resident.descriptor.lock().await;
-            let fallback_scope = descriptor_name_scope(&descriptor);
+            let fallback_scope = NameScope::from_descriptor(&descriptor);
             resident_scopes.push((resident.worker_id.clone(), fallback_scope));
         }
         let mut roster_covered_workers = std::collections::HashSet::new();
@@ -795,7 +1348,20 @@ impl Supervisor {
                 if entry.summary.get("sessionName").is_some() {
                     roster_covered_workers.insert(worker_id.to_string());
                 }
-                if let Some(existing_scope) = summary_name_scope(&entry.summary) {
+                let existing_scope = entry
+                    .summary
+                    .get("sessionName")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| {
+                        let mut scope = NameScope::from_summary(&entry.summary, name.to_string());
+                        scope.parent_session_id =
+                            scope.parent_session_id.filter(|id| !id.is_empty());
+                        scope.parent_session_path =
+                            scope.parent_session_path.filter(|path| !path.is_empty());
+                        scope
+                    });
+                if let Some(existing_scope) = existing_scope {
                     if reservation_key(&existing_scope) == target_key {
                         return Err(anyhow!(name_unavailable_error(&scope.name, scope.depth)));
                     }
@@ -899,11 +1465,7 @@ impl Supervisor {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             roster.by_session_file(&canonical).map(|entry| {
                 (
-                    entry
-                        .summary
-                        .get("rlmDepth")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as u32,
+                    summary_u64(&entry.summary, "rlmDepth") as u32,
                     entry
                         .summary
                         .get("parentSessionId")
@@ -986,71 +1548,6 @@ fn create_name_scope(command: &DaemonCommand, name: &str) -> NameScope {
         parent_session_id,
         parent_session_path,
     }
-}
-
-fn summary_name_scope(summary: &Value) -> Option<NameScope> {
-    let name = summary
-        .get("sessionName")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())?
-        .to_string();
-    let depth = summary.get("rlmDepth").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let parent_session_id = summary
-        .get("parentSessionId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string);
-    let parent_session_path = summary
-        .get("parentSessionPath")
-        .and_then(Value::as_str)
-        .filter(|path| !path.is_empty())
-        .map(str::to_string);
-    Some(NameScope {
-        id: summary
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        name,
-        depth,
-        parent_session_id,
-        parent_session_path,
-    })
-}
-
-fn descriptor_name_scope(
-    descriptor: &pa_types::daemon::DaemonWorkerDescriptor,
-) -> Option<NameScope> {
-    let rest = &descriptor.create_command.rest;
-    let name = rest
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())?
-        .to_string();
-    let meta = rest.get("runtimeMetadata").and_then(Value::as_object);
-    let depth = rest
-        .get("rlmDepth")
-        .or_else(|| meta.and_then(|meta| meta.get("rlmDepth")))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-    let parent_session_id = meta
-        .and_then(|meta| meta.get("parentSessionId"))
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string);
-    let parent_session_path = rest
-        .get("parentSessionPath")
-        .or_else(|| meta.and_then(|meta| meta.get("parentSessionFile")))
-        .and_then(Value::as_str)
-        .filter(|path| !path.is_empty())
-        .map(str::to_string);
-    Some(NameScope {
-        id: descriptor.root_session_id.clone().unwrap_or_default(),
-        name,
-        depth,
-        parent_session_id,
-        parent_session_path,
-    })
 }
 
 pub(super) fn saved_session_summary(
@@ -1205,6 +1702,94 @@ pub(super) fn saved_session_row(
         object.insert("factorySpecs".to_string(), json!(specs));
     }
     row
+}
+
+/// Row builder for the catalog-serving path: like [`saved_session_row`]
+/// but stamps `usage`/`totalUsage` from the catalog-cached spend (bypassing
+/// the usage-ledger's shard reads on cold start). The `descendantCount`
+/// field is added by the caller from the in-memory spawn ledger.
+pub(super) fn saved_session_row_with_spend(
+    info: &crate::session_store::SessionInfo,
+    persistent_shells: &std::collections::HashMap<String, Vec<Value>>,
+    factory_specs: &std::collections::HashMap<String, usize>,
+    models: &pa_core::models::ModelRegistry,
+    spend: &crate::session_scan::CachedSpend,
+) -> Value {
+    let mut row = json!({
+        "path": info.path.to_string_lossy(),
+        "id": info.id,
+        "cwd": info.cwd,
+        "rlmDepth": info.rlm_depth,
+        "created": info.created,
+        "modified": info.modified,
+        "messageCount": info.message_count,
+        "firstMessage": info.first_message,
+        "state": info.state.as_ref().map(|state| json!({ "status": state })),
+    });
+    let object = row.as_object_mut().expect("row object");
+    if let Some(name) = &info.name {
+        object.insert("name".to_string(), json!(name));
+    }
+    if let Some(parent) = &info.parent_session_path {
+        object.insert("parentSessionPath".to_string(), json!(parent));
+    }
+    if let Some((provider, model_id)) = &info.model {
+        object.insert(
+            "model".to_string(),
+            json!({ "provider": provider, "modelId": model_id }),
+        );
+        if let Some(window) =
+            crate::context_tree_children::context_window_of(models, provider, model_id)
+        {
+            object.insert("contextWindow".to_string(), json!(window));
+        }
+    }
+    if let Some(tokens) = info.context_tokens {
+        object.insert("contextTokens".to_string(), json!(tokens));
+    }
+    crate::usage_ledger::stamp_summary(object, spend.own.as_ref(), spend.total.as_ref());
+    if let Some(level) = &info.thinking_level {
+        object.insert("thinkingLevel".to_string(), json!(level));
+    }
+    if let Some(shells) = persistent_shells.get(&info.id) {
+        object.insert("persistentShells".to_string(), json!(shells));
+    }
+    if let Some(specs) = factory_specs.get(&info.id) {
+        object.insert("factorySpecs".to_string(), json!(specs));
+    }
+    row
+}
+
+/// Prefer live/reconciled spend from `usage_ledger` ONLY after this daemon
+/// has completed `reconcile_family` for `root`. Before reconciliation
+/// completes, return the catalog index's cached spend directly so cold
+/// listings never read usage shards or undercount with partial shard totals.
+fn effective_root_spend(
+    usage: &crate::usage_ledger::UsageLedger,
+    reconciled_families: &std::sync::Mutex<
+        std::collections::HashMap<PathBuf, super::FamilyReconcileState>,
+    >,
+    root: &Path,
+    cached: &crate::session_scan::CachedSpend,
+) -> crate::session_scan::CachedSpend {
+    let canonical = crate::lease::canonical_session_path(root);
+    let is_reconciled = matches!(
+        reconciled_families
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&canonical),
+        Some(super::FamilyReconcileState::Clean)
+    );
+    if is_reconciled {
+        let (live_own, live_total) = usage.spend_summaries(&canonical);
+        if live_total.is_some() {
+            return crate::session_scan::CachedSpend {
+                own: live_own.or_else(|| cached.own.clone()),
+                total: live_total,
+            };
+        }
+    }
+    cached.clone()
 }
 
 #[cfg(test)]

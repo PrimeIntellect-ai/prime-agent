@@ -1,0 +1,1 @@
+- Update the TUI tray context gauge immediately as soon as real provider-reported usage arrives on streaming (`message_update`) or settled (`message_end`) assistant messages instead of waiting for `agent_end`, while keeping context hidden after compaction until real usage is available.

@@ -257,6 +257,7 @@ impl SessionFile {
             has_service_tier: window.has_service_tier(),
             model: settings.model.clone(),
             boundary_model: window.boundary_model().cloned(),
+            boundary_thinking_level: window.boundary_thinking_level().map(str::to_owned),
             thinking_level: settings.thinking_level.clone(),
             service_tier: settings.service_tier,
             // The retained rows joined the store verbatim above, so their ids are

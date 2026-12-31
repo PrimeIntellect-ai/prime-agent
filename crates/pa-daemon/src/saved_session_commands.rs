@@ -13,6 +13,7 @@ use pa_types::daemon::DaemonCommand;
 use crate::lease::canonical_session_path;
 use crate::protocol::{response_failure, response_line, response_success, DaemonResponse};
 use crate::session_store::{read_session_info, SessionFile};
+use crate::summary::{summary_bool, summary_str, summary_u64};
 use crate::supervisor::Supervisor;
 use crate::worker::Worker;
 
@@ -53,26 +54,63 @@ pub(crate) struct NameScope {
     pub(crate) parent_session_path: Option<String>,
 }
 
-/// The roster summary's name-reservation fields, the one projection both
-/// rename scopes read (a saved row by file, a live row by active id).
-fn name_scope_from_summary(summary: &Value, name: String) -> NameScope {
-    NameScope {
-        id: summary
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        name,
-        depth: summary.get("rlmDepth").and_then(Value::as_u64).unwrap_or(0) as u32,
-        parent_session_id: summary
-            .get("parentSessionId")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        parent_session_path: summary
-            .get("parentSessionPath")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+impl NameScope {
+    /// Project a roster summary with the explicit requested rename name.
+    pub(crate) fn from_summary(summary: &Value, name: String) -> Self {
+        Self {
+            id: summary_str(summary, "sessionId").to_string(),
+            name,
+            depth: summary_u64(summary, "rlmDepth") as u32,
+            parent_session_id: summary
+                .get("parentSessionId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            parent_session_path: summary
+                .get("parentSessionPath")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        }
     }
+
+    /// Project a live worker descriptor onto its existing non-empty name scope.
+    pub(crate) fn from_descriptor(
+        descriptor: &pa_types::daemon::DaemonWorkerDescriptor,
+    ) -> Option<Self> {
+        let rest = &descriptor.create_command.rest;
+        let name = rest
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())?
+            .to_string();
+        let meta = rest.get("runtimeMetadata").and_then(Value::as_object);
+        let depth = rest
+            .get("rlmDepth")
+            .or_else(|| meta.and_then(|meta| meta.get("rlmDepth")))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        let parent_session_id = meta
+            .and_then(|meta| meta.get("parentSessionId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let parent_session_path = rest
+            .get("parentSessionPath")
+            .or_else(|| meta.and_then(|meta| meta.get("parentSessionFile")))
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .map(str::to_string);
+        Some(Self {
+            id: descriptor.root_session_id.clone().unwrap_or_default(),
+            name,
+            depth,
+            parent_session_id,
+            parent_session_path,
+        })
+    }
+}
+
+fn same_canonical_session_path(left: &Path, right: &Path) -> bool {
+    canonical_session_path(left) == canonical_session_path(right)
 }
 
 /// One family-catalog row (TS `AgentFamilyCatalogEntry`): the fields the
@@ -256,16 +294,12 @@ impl Supervisor {
             .map(|entry| {
                 let summary = &entry.summary;
                 FamilyRow {
-                    id: summary
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
+                    id: summary_str(summary, "sessionId").to_string(),
                     name: summary
                         .get("sessionName")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    depth: summary.get("rlmDepth").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    depth: summary_u64(summary, "rlmDepth") as u32,
                     parent_session_path: summary
                         .get("parentSessionPath")
                         .and_then(Value::as_str)
@@ -327,7 +361,7 @@ impl Supervisor {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             roster
                 .by_session_file(&canonical)
-                .map(|entry| name_scope_from_summary(&entry.summary, name.clone()))
+                .map(|entry| NameScope::from_summary(&entry.summary, name.clone()))
         };
         if let Some(scope) = roster_row {
             return Ok(scope);
@@ -518,7 +552,7 @@ impl Supervisor {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             roster
                 .by_active_session_id(active_session_id)
-                .map(|entry| name_scope_from_summary(&entry.summary, name))
+                .map(|entry| NameScope::from_summary(&entry.summary, name))
         };
         scope.ok_or_else(|| format!("Unknown active session: {active_session_id}"))
     }
@@ -884,23 +918,14 @@ fn agent_peer_summary(summary: &Value) -> Value {
             .and_then(Value::as_str)
             .or_else(|| summary.get("id").and_then(Value::as_str))
             .unwrap_or_default(),
-        "sessionId": summary
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
+        "sessionId": summary_str(summary, "sessionId"),
         "runtimeKind": summary
             .get("runtimeKind")
             .and_then(Value::as_str)
             .unwrap_or("top-level"),
-        "cwd": summary.get("cwd").and_then(Value::as_str).unwrap_or_default(),
-        "isStreaming": summary
-            .get("isStreaming")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        "unfinishedActionCount": summary
-            .get("unfinishedActionCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        "cwd": summary_str(summary, "cwd"),
+        "isStreaming": summary_bool(summary, "isStreaming"),
+        "unfinishedActionCount": summary_u64(summary, "unfinishedActionCount"),
     });
     if let Some(name) = summary.get("sessionName").and_then(Value::as_str) {
         peer["sessionName"] = json!(name);
@@ -969,8 +994,7 @@ impl Worker {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             core.store.as_ref().is_some_and(|store| {
                 !store.path.as_os_str().is_empty()
-                    && canonical_session_path(&store.path)
-                        == canonical_session_path(Path::new(session_path))
+                    && same_canonical_session_path(&store.path, Path::new(session_path))
             })
         };
         if own_file {
@@ -1013,8 +1037,7 @@ impl Worker {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             core.store.as_ref().is_some_and(|store| {
-                !store.path.as_os_str().is_empty()
-                    && canonical_session_path(&store.path) == canonical_session_path(path)
+                !store.path.as_os_str().is_empty() && same_canonical_session_path(&store.path, path)
             })
         };
         if own_file {

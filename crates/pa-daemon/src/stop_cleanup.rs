@@ -120,7 +120,15 @@ fn cancel_scheduled_jobs_for_members(
 }
 
 /// The killed session's `archived` state belt: when the worker died before its close
-/// wrote the state, the supervisor appends it here.
+/// wrote the state, the supervisor appends it here. The closing row is
+/// a single durable append (`persist_entry`): a large root file (live
+/// sessions can reach hundreds of MB) is never rewritten end-to-end just
+/// to record it, which was the hot-path cost the previous `rewrite()`
+/// paid. `open_windowed` serves the header + retained-tail shape the
+/// supervisor just finished writing from a warm window-cache sidecar in
+/// the normal supervisor-kill path; it falls back to the full-file
+/// `SessionFile::open` on its own when the window cannot certify (cold
+/// or torn file), so no extra guard is needed here.
 pub(crate) fn ensure_archived_state(root_session_file: &Path) -> Result<()> {
     let path = canonical_session_path(root_session_file);
     if !path.is_file() {
@@ -133,9 +141,12 @@ pub(crate) fn ensure_archived_state(root_session_file: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    let mut session = SessionFile::open(&path)?;
-    session.append_session_state("archived");
-    session.rewrite()
+    let mut session = SessionFile::open_windowed(&path)?;
+    session.persist_entry(
+        "session_state",
+        serde_json::json!({ "state": { "status": "archived" } }),
+    )?;
+    Ok(())
 }
 
 /// The finalize of a root-kill stop: the tree's scheduled jobs cancel durably

@@ -728,3 +728,17 @@ fn gitgraph_quoted_branches_escaped_ids_and_cherry_pick_fallback() {
     let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
     assert!(super::chat_mermaid_lines(&theme, cp, 80).is_none());
 }
+
+#[test]
+fn oversized_chat_mermaid_graph_returns_none_before_layout() {
+    use std::fmt::Write;
+    let mut src = String::from("flowchart TD\n");
+    for i in 0..80 {
+        let _ = writeln!(src, "    n{i} --> n{}", i + 1);
+    }
+    let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+    assert!(super::chat_mermaid_lines(&theme, &src, 500).is_none());
+
+    let huge = format!("flowchart TD\n    a --> b\n{}", " ".repeat(20_000));
+    assert!(super::chat_mermaid_lines(&theme, &huge, 500).is_none());
+}

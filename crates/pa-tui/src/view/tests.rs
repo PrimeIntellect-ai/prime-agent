@@ -66,6 +66,7 @@ fn injected_terminal_links_are_not_clickable() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })),
         ChatEntry::Tool(Box::new(ToolCallCard {
             id: "t1".to_string(),
@@ -964,6 +965,7 @@ fn cached_transcript_rows_match_fresh_render() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })),
         settled_tool_card("call_1"),
     ]);
@@ -980,6 +982,7 @@ fn stale_entry_re_renders_new_content() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     }))]);
     let before = transcript_text(&mut view, 80);
     if let Some(ChatEntry::Assistant(open)) = view.chat.get_mut(0) {
@@ -1003,6 +1006,7 @@ fn settled_messages_render_once_streaming_keeps_block_cache() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         }))]);
         let text = transcript_text(&mut view, 80);
         assert!(
@@ -1017,6 +1021,7 @@ fn settled_messages_render_once_streaming_keeps_block_cache() {
         streaming: true,
         error: None,
         aborted: false,
+        ..Default::default()
     }))]);
     let streaming_text = transcript_text(&mut view, 80);
     assert!(
@@ -1071,6 +1076,7 @@ fn detail_change_invalidates_cached_rows() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     }))]);
     view.detail = Detail::Overview;
     let overview = transcript_text(&mut view, 80);
@@ -1135,6 +1141,7 @@ fn thinking_tool_assistant() -> ChatEntry {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     }))
 }
 
@@ -1318,6 +1325,7 @@ fn inbox_entries_hide_in_overview_and_render_with_geometry_parity_when_expanded(
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })),
     ]);
 
@@ -1433,6 +1441,7 @@ fn conversation_leading_matches_ts_spacing_rules() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         }))
     };
     let tool_only_assistant = || {
@@ -1442,6 +1451,7 @@ fn conversation_leading_matches_ts_spacing_rules() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         }))
     };
     let user = || ChatEntry::User {
@@ -1510,6 +1520,7 @@ fn conversation_leading_matches_ts_spacing_rules() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         }))
     };
     let mut view = view_with(vec![user(), hidden_assistant(), agent_message_row()]);
@@ -1609,6 +1620,7 @@ fn a_visible_assistant_after_an_agent_message_keeps_its_spacers() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })),
         settled_tool_card("c1"),
     ]);
@@ -1646,6 +1658,7 @@ fn streaming_assistant_updates_across_frames() {
         streaming: true,
         error: None,
         aborted: false,
+        ..Default::default()
     }))]);
     let frame0 = transcript_text(&mut view, 80);
     assert!(frame0.contains("so far"));
@@ -1807,6 +1820,7 @@ fn thinking_only() -> ChatEntry {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     }))
 }
 

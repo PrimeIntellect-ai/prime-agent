@@ -794,7 +794,7 @@ async fn a_factory_child_settles_without_a_parent_notice() {
         .collect(Vec::new(), 10_000, false)
         .await
         .expect("collect");
-    assert_eq!(results[0].status, "done");
+    assert_eq!(results[0].status, "completed");
     let notice =
         tokio::time::timeout(std::time::Duration::from_millis(500), follow_up_rx.recv()).await;
     assert!(
@@ -917,9 +917,9 @@ async fn a_collect_row_counts_the_childs_tool_calls() {
         .collect(Vec::new(), 0, false)
         .await
         .expect("collect");
-    assert_eq!(results[0].status, "done");
+    assert_eq!(results[0].status, "completed");
     assert_eq!(
-        results[0].tool_uses,
+        results[0].tool_use_count,
         Some(3),
         "the collect row reads the observed count: {results:?}"
     );
@@ -959,7 +959,7 @@ async fn a_collect_row_carries_the_childs_usage_telemetry() {
         .collect(Vec::new(), 0, false)
         .await
         .expect("collect");
-    assert_eq!(results[0].tool_uses, Some(4));
+    assert_eq!(results[0].tool_use_count, Some(4));
     assert_eq!(results[0].input_tokens, Some(1_200));
     assert_eq!(results[0].output_tokens, Some(340));
     assert_eq!(results[0].cost_usd, Some(0.42));
@@ -1121,7 +1121,7 @@ async fn a_delayed_roster_reply_keeps_the_newer_settled_observation() {
     };
     gate.copied.notified().await;
     let collected = sessions.collect(Vec::new(), 0, false).await.unwrap();
-    assert_eq!(collected[0].tool_uses, Some(4));
+    assert_eq!(collected[0].tool_use_count, Some(4));
     gate.release.notify_one();
     let roster = listing.await.unwrap();
     assert_eq!(
@@ -1610,7 +1610,7 @@ async fn a_collect_while_the_task_prompt_is_in_flight_does_not_settle_the_child(
         .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect after the settle");
-    assert_eq!(settled[0].status, "done");
+    assert_eq!(settled[0].status, "completed");
     assert_eq!(
         settled[0].answer_text.as_deref(),
         Some("the child final answer")
@@ -2331,7 +2331,7 @@ async fn collect_with_a_timeout_waits_for_a_running_grandchild() {
         .collect(vec![handle.rlm_child_id.clone()], 10_000, false)
         .await
         .expect("collect the child");
-    assert_eq!(results[0].status, "done");
+    assert_eq!(results[0].status, "completed");
     assert!(!grandchild.running.load(Ordering::SeqCst));
 }
 
@@ -2521,7 +2521,7 @@ async fn collect_wait_any_returns_on_the_first_settlement() {
             .find(|row| row.rlm_child_id == id)
             .unwrap_or_else(|| panic!("missing {id} in {results:?}"))
     };
-    assert_eq!(by_id("sub-a").status, "done");
+    assert_eq!(by_id("sub-a").status, "completed");
     assert!(by_id("sub-a").settled);
     assert_eq!(by_id("sub-b").status, "running");
     assert!(!by_id("sub-b").settled);
@@ -2626,7 +2626,7 @@ async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
             .find(|row| row.rlm_child_id == id)
             .unwrap_or_else(|| panic!("missing {id} in {results:?}"))
     };
-    assert_eq!(by_id("sub-a").status, "done");
+    assert_eq!(by_id("sub-a").status, "completed");
     assert!(by_id("sub-a").settled);
     assert_eq!(by_id("sub-b").status, "running");
 }
@@ -3811,7 +3811,7 @@ async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
         .expect("collect the deleted child by id");
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].rlm_child_id, handle.rlm_child_id);
-    assert_eq!(results[0].session_name.as_deref(), Some("f20-worker"));
+    assert_eq!(results[0].name.as_deref(), Some("f20-worker"));
     assert_eq!(results[0].status, "cancelled");
     assert!(results[0].settled);
     assert_eq!(results[0].factory_task_busy, None);
@@ -3844,7 +3844,7 @@ async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
         .expect("the re-delete of a retired child is idempotent");
     assert_eq!(redeleted.outcome, Some("deleted"));
     assert_eq!(redeleted.subagent.status, "completed");
-    assert_eq!(redeleted.subagent.session_name, "f20-worker");
+    assert_eq!(redeleted.subagent.name, "f20-worker");
     // A genuinely unknown selector keeps its miss.
     let gone = sessions
         .delete_subagent("ghost".to_string())
@@ -3983,7 +3983,7 @@ async fn a_none_first_answer_capture_recovers_on_a_later_collect() {
         .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the settled child");
-    assert_eq!(results[0].status, "done");
+    assert_eq!(results[0].status, "completed");
     assert_eq!(
         results[0].answer_text.as_deref(),
         Some("the child final answer"),

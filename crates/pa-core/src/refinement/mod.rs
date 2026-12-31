@@ -3,8 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use crate::file_read_cache::{FileIdentity, FileReadCache};
 
 /// Refinement entry kinds (the continual harness component set).
 pub const REFINEMENT_KINDS: [&str; 5] = ["prompt", "memory", "skill", "subagent", "factory"];
@@ -195,59 +199,158 @@ pub fn factory_enabled(agent_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// The intermediate deserialization shape for [`load_harness_state`]: parse the document's
+/// top-level once, keep each entry and refinement as a `&RawValue` so malformed individual rows
+/// can be skipped without re-parsing the whole document into a `serde_json::Value` tree.
+#[derive(Deserialize)]
+struct ParsedHarnessState<'a> {
+    #[serde(default, borrow)]
+    schema: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    entries: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    refinements: Option<&'a RawValue>,
+}
+
+fn parse_harness_state(raw: &str, scope: HarnessScope) -> HarnessState {
+    let Ok(parsed) = serde_json::from_str::<ParsedHarnessState<'_>>(raw) else {
+        return empty_harness_state();
+    };
+    let mut state = empty_harness_state();
+    state.schema = parsed
+        .schema
+        .and_then(|raw_schema| serde_json::from_str::<u64>(raw_schema.get()).ok())
+        .unwrap_or(1);
+    // Only known kind sections populate buckets; unknown top-level keys under `entries` are
+    // skipped, matching the previous `for kind in REFINEMENT_KINDS` loop.
+    if let Some(entries_map) = parsed.entries.and_then(|raw_entries| {
+        serde_json::from_str::<BTreeMap<String, &RawValue>>(raw_entries.get()).ok()
+    }) {
+        for kind in REFINEMENT_KINDS {
+            let Some(records) = entries_map.get(kind).and_then(|raw_bucket| {
+                serde_json::from_str::<BTreeMap<String, &RawValue>>(raw_bucket.get()).ok()
+            }) else {
+                continue;
+            };
+            let kind_key = kind_from_name(kind);
+            let bucket = state.entries.get_mut(&kind_key).unwrap();
+            for (id, raw_entry) in records {
+                let Ok(mut entry) = serde_json::from_str::<HarnessEntry>(raw_entry.get()) else {
+                    continue;
+                };
+                entry.scope = Some(entry.scope.unwrap_or(scope));
+                bucket.insert(id, entry);
+            }
+        }
+    }
+    if let Some(refinements) = parsed.refinements.and_then(|raw_refinements| {
+        serde_json::from_str::<Vec<&RawValue>>(raw_refinements.get()).ok()
+    }) {
+        state.refinements = refinements
+            .iter()
+            .filter_map(|event| serde_json::from_str::<HarnessRefinementEvent>(event.get()).ok())
+            .collect();
+    }
+    state
+}
+
+/// Per-scope process-wide caches of parsed harness states so loading the same directory under
+/// `Global` vs `Local` can never cross-contaminate default entry scopes.
+/// `LOCAL_HARNESS_STATE_CACHE` is bounded because saved-session enumeration probes many
+/// per-session local harness files over a daemon's lifetime.
+static GLOBAL_HARNESS_STATE_CACHE: FileReadCache<Arc<HarnessState>> = FileReadCache::new();
+static LOCAL_HARNESS_STATE_CACHE: FileReadCache<Arc<HarnessState>> = FileReadCache::bounded(64);
+
+fn harness_cache_for_scope(scope: HarnessScope) -> &'static FileReadCache<Arc<HarnessState>> {
+    match scope {
+        HarnessScope::Global => &GLOBAL_HARNESS_STATE_CACHE,
+        HarnessScope::Local => &LOCAL_HARNESS_STATE_CACHE,
+    }
+}
+
+fn shared_empty_harness_state() -> Arc<HarnessState> {
+    static EMPTY: OnceLock<Arc<HarnessState>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(empty_harness_state())))
+}
+
 /// Load harness state; a corrupt or unreadable file degrades to empty rather
 /// than throwing (prompt builds run on every turn).
-///
-/// # Panics
-///
-/// The `get_mut(kind).unwrap()` cannot panic: the empty state pre-populates every kind map.
+#[must_use]
 pub fn load_harness_state(harness_state_dir: &Path, scope: HarnessScope) -> HarnessState {
+    let shared = load_harness_state_cached(harness_state_dir, scope);
+    // Clone the shared state so the public signature's by-value `HarnessState` contract holds;
+    // callers that only read can call [`load_harness_state_cached`] and keep the `Arc`.
+    (*shared).clone()
+}
+
+/// Load harness state through the process-wide parsed-state cache: a stat identity match returns
+/// the shared `Arc<HarnessState>`, a miss parses the document once and stores the result.
+///
+/// Callers that only read the state (counting entries, rendering the digest, fingerprinting)
+/// avoid both the parse and the deep clone the by-value [`load_harness_state`] has to pay.
+#[must_use]
+pub fn load_harness_state_cached(
+    harness_state_dir: &Path,
+    scope: HarnessScope,
+) -> Arc<HarnessState> {
+    load_harness_state_cached_with_generation(harness_state_dir, scope).0
+}
+
+/// Load harness state directly from disk without consulting the stat cache.
+/// Used inside locked read-modify-write paths (`try_update_harness_state`) so a
+/// concurrent writer on coarse-timestamp filesystems can never be overwritten by
+/// a stale cached snapshot.
+fn load_harness_state_uncached(harness_state_dir: &Path, scope: HarnessScope) -> HarnessState {
     let state_path = get_harness_state_path(harness_state_dir);
     let Ok(raw) = std::fs::read_to_string(&state_path) else {
         return empty_harness_state();
     };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return empty_harness_state();
-    };
-    let Some(parsed_obj) = parsed.as_object() else {
-        return empty_harness_state();
-    };
-    let mut state = empty_harness_state();
-    state.schema = parsed_obj
-        .get("schema")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1);
-    for kind in REFINEMENT_KINDS {
-        let kind_key = kind_from_name(kind);
-        if let Some(records) = parsed_obj
-            .get("entries")
-            .and_then(|entries| entries.get(kind))
-            .and_then(|records| records.as_object())
-        {
-            for (id, raw_entry) in records {
-                let Ok(mut entry) = serde_json::from_value::<HarnessEntry>(raw_entry.clone())
-                else {
-                    continue;
-                };
-                entry.scope = Some(entry.scope.unwrap_or(scope));
-                state
-                    .entries
-                    .get_mut(&kind_key)
-                    .unwrap()
-                    .insert(id.clone(), entry);
-            }
+    parse_harness_state(&raw, scope)
+}
+
+/// Same as [`load_harness_state_cached`], returning an ABA-safe monotonic generation (`0` for the
+/// shared empty state when no file exists) suitable for downstream memoization keys.
+#[must_use]
+pub(crate) fn load_harness_state_cached_with_generation(
+    harness_state_dir: &Path,
+    scope: HarnessScope,
+) -> (Arc<HarnessState>, u64) {
+    let state_path = get_harness_state_path(harness_state_dir);
+    let cache = harness_cache_for_scope(scope);
+    if let Some(identity) = FileIdentity::from_path(&state_path) {
+        if let Some(cached) = cache.get_with_generation(&state_path, identity) {
+            return cached;
         }
     }
-    if let Some(refinements) = parsed_obj
-        .get("refinements")
-        .and_then(|value| value.as_array())
-    {
-        state.refinements = refinements
-            .iter()
-            .filter_map(|event| serde_json::from_value(event.clone()).ok())
-            .collect();
+    // Read directly from one open descriptor and close it immediately before
+    // parsing or re-stating, so Windows concurrent renames never hit a held
+    // reader handle while still matching `fd_identity` to the exact bytes read.
+    let (raw, fd_identity) = {
+        let Ok(mut file) = std::fs::File::open(&state_path) else {
+            cache.invalidate(&state_path);
+            return (shared_empty_harness_state(), 0);
+        };
+        let fd_identity = file
+            .metadata()
+            .ok()
+            .as_ref()
+            .and_then(FileIdentity::from_metadata);
+        let mut raw = String::new();
+        if std::io::Read::read_to_string(&mut file, &mut raw).is_err() {
+            return (shared_empty_harness_state(), 0);
+        }
+        (raw, fd_identity)
+    };
+    let parsed = Arc::new(parse_harness_state(&raw, scope));
+    // Only cache when the path still points to the same file we read, so an
+    // in-flight reader cannot reinsert an older snapshot after a concurrent save.
+    if let Some(identity) = fd_identity {
+        if FileIdentity::from_path(&state_path) == Some(identity) {
+            let generation = cache.insert_with_generation(state_path, identity, parsed.clone());
+            return (parsed, generation);
+        }
     }
-    state
+    (parsed, cache.fresh_generation())
 }
 
 /// Merge global + local states: local ids conflict-prefixed with their scope.
@@ -319,6 +422,17 @@ pub fn save_harness_state(
         &content,
         crate::settings::storage::AtomicWriteOptions { fsync: true },
     )?;
+    // The stat identity shifts after the rename, so a reader would miss anyway; invalidate
+    // explicitly so the next load reparses from fresh bytes without relying on stat granularity.
+    GLOBAL_HARNESS_STATE_CACHE.invalidate(&state_path);
+    LOCAL_HARNESS_STATE_CACHE.invalidate(&state_path);
+    // The caller's `harness_state_path` may be an alias of the resolved file (symlink chain);
+    // invalidate it too so a reader following the alias also re-reads.
+    let alias = get_harness_state_path(harness_state_dir);
+    if alias != state_path {
+        GLOBAL_HARNESS_STATE_CACHE.invalidate(&alias);
+        LOCAL_HARNESS_STATE_CACHE.invalidate(&alias);
+    }
     Ok(state_path)
 }
 
@@ -352,7 +466,7 @@ pub(crate) fn try_update_harness_state<R>(
         50,
         std::time::Duration::from_millis(20),
     )?;
-    let mut state = load_harness_state(harness_state_dir, scope);
+    let mut state = load_harness_state_uncached(harness_state_dir, scope);
     let result = update(&mut state)?;
     lock.ensure_owned()?;
     let written = save_harness_state(harness_state_dir, &state)?;
@@ -900,5 +1014,151 @@ mod tests {
             infer_refinement_result_scope(&result),
             Some(HarnessScope::Global)
         );
+    }
+
+    /// Malformed individual entries (bad per-entry JSON, missing required fields) skip without
+    /// aborting the whole load; the sibling entries land unchanged. The pre-refactor loader
+    /// passed each row through `serde_json::from_value` on a clone of the row's `Value`; the
+    /// refactored loader goes through `&RawValue`, so malformed rows surface the same way: a
+    /// skip.
+    #[test]
+    fn malformed_individual_entries_are_skipped_without_losing_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = get_global_harness_state_dir(tmp.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        // Hand-write the state file with a valid entry, a malformed entry (missing required
+        // fields), and an entry that is not even a JSON object.
+        let good = entry("good", RefinementKind::Memory, HarnessScope::Global, "ok");
+        let good_json = serde_json::to_value(&good).unwrap();
+        let state_blob = serde_json::json!({
+            "schema": 1,
+            "entries": {
+                "memory": {
+                    "good": good_json,
+                    "bad_missing": { "id": "bad_missing" },
+                    "bad_not_object": 42,
+                },
+                "prompt": {},
+                "skill": {},
+                "subagent": {},
+                "factory": {},
+            },
+            "refinements": []
+        });
+        std::fs::write(
+            get_harness_state_path(&dir),
+            serde_json::to_string_pretty(&state_blob).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_harness_state(&dir, HarnessScope::Global);
+        // The sibling landed; both malformed rows were skipped silently.
+        assert!(loaded.entries[&RefinementKind::Memory].contains_key("good"));
+        assert_eq!(loaded.entries[&RefinementKind::Memory].len(), 1);
+        assert_eq!(
+            loaded.entries[&RefinementKind::Memory]["good"].content,
+            "ok"
+        );
+        // A completely malformed document still degrades to empty, matching the pre-refactor contract.
+        std::fs::write(get_harness_state_path(&dir), "not json").unwrap();
+        assert!(
+            load_harness_state(&dir, HarnessScope::Global).entries[&RefinementKind::Memory]
+                .is_empty()
+        );
+    }
+
+    /// Unknown top-level keys under `entries` are ignored (the pre-refactor loop walked only
+    /// `REFINEMENT_KINDS`; an unknown section fell outside it). The new `RawValue` loader keeps
+    /// the same contract: unknown sections never reroute into Subagent.
+    #[test]
+    fn unknown_entry_sections_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = get_global_harness_state_dir(tmp.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = entry("s", RefinementKind::Subagent, HarnessScope::Global, "ok");
+        let good_json = serde_json::to_value(&good).unwrap();
+        // "mystery" is not one of REFINEMENT_KINDS; its row must NOT appear anywhere, including
+        // in Subagent (the fallback kind of `kind_from_name`).
+        let mystery = entry("mystery", RefinementKind::Memory, HarnessScope::Global, "x");
+        let mystery_json = serde_json::to_value(&mystery).unwrap();
+        let state_blob = serde_json::json!({
+            "schema": 1,
+            "entries": {
+                "subagent": {"s": good_json},
+                "mystery": {"mystery": mystery_json},
+            },
+            "refinements": []
+        });
+        std::fs::write(
+            get_harness_state_path(&dir),
+            serde_json::to_string_pretty(&state_blob).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_harness_state(&dir, HarnessScope::Global);
+        assert!(loaded.entries[&RefinementKind::Subagent].contains_key("s"));
+        assert_eq!(loaded.entries[&RefinementKind::Subagent].len(), 1);
+    }
+
+    /// `save_harness_state` invalidates the parse cache so a subsequent cached load sees the new
+    /// bytes even on filesystems whose stat granularity would miss the write.
+    #[test]
+    fn save_invalidates_the_parse_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = get_global_harness_state_dir(tmp.path());
+        let mut state = empty_harness_state();
+        state
+            .entries
+            .get_mut(&RefinementKind::Memory)
+            .unwrap()
+            .insert(
+                "m1".to_string(),
+                entry("m1", RefinementKind::Memory, HarnessScope::Global, "v1"),
+            );
+        save_harness_state(&dir, &state).unwrap();
+        let first = load_harness_state_cached(&dir, HarnessScope::Global);
+        assert_eq!(first.entries[&RefinementKind::Memory]["m1"].content, "v1");
+        // Update in place and save; the cache must be invalidated and a fresh load see "v2".
+        state
+            .entries
+            .get_mut(&RefinementKind::Memory)
+            .unwrap()
+            .get_mut("m1")
+            .unwrap()
+            .content = "v2".to_string();
+        save_harness_state(&dir, &state).unwrap();
+        let second = load_harness_state_cached(&dir, HarnessScope::Global);
+        assert_eq!(second.entries[&RefinementKind::Memory]["m1"].content, "v2");
+    }
+
+    #[test]
+    fn try_update_harness_state_ignores_stale_cached_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = get_harness_state_path(dir.path());
+        let mut on_disk = empty_harness_state();
+        on_disk
+            .entries
+            .get_mut(&RefinementKind::Memory)
+            .unwrap()
+            .insert(
+                "real".to_string(),
+                entry(
+                    "real",
+                    RefinementKind::Memory,
+                    HarnessScope::Local,
+                    "from disk",
+                ),
+            );
+        save_harness_state(dir.path(), &on_disk).unwrap();
+
+        // Poison the local cache with an empty snapshot stamped with the real file's identity.
+        let id = FileIdentity::from_path(&state_path).unwrap();
+        LOCAL_HARNESS_STATE_CACHE.insert(state_path, id, Arc::new(empty_harness_state()));
+        // A locked update must reload directly from disk, preserving `"real"`.
+        let (count, _) = try_update_harness_state(dir.path(), HarnessScope::Local, |state| {
+            Ok(state.entries[&RefinementKind::Memory].len())
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        let reloaded = load_harness_state(dir.path(), HarnessScope::Local);
+        assert!(reloaded.entries[&RefinementKind::Memory].contains_key("real"));
     }
 }

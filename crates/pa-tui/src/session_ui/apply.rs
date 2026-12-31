@@ -392,7 +392,7 @@ impl SessionUi {
         }
     }
 
-    fn apply_update(&mut self, update: TurnUpdate, view: &mut AgentView) {
+    pub(super) fn apply_update(&mut self, update: TurnUpdate, view: &mut AgentView) {
         match update {
             TurnUpdate::TurnStarted => {
                 let opening_run = self.run_state != RunState::Running;
@@ -638,6 +638,12 @@ impl SessionUi {
                             .unwrap_or_default(),
                         custom_instructions,
                     });
+                    // Pre-compaction context usage is stale; hide the tray gauge
+                    // until the next real provider usage arrives (preserving
+                    // `self.context_window`).
+                    self.context = None;
+                    view.chrome.context = None;
+                    self.dirty = true;
                     self.compaction_settled = true;
                 } else if reason == "manual" {
                     // Aborts and error messages surface only for user-issued compactions.
@@ -917,6 +923,18 @@ impl SessionUi {
         if starts_message {
             self.streaming_index = None;
         }
+        let (timestamp_ms, context_tokens, model) = if streaming {
+            (None, None, None)
+        } else {
+            (
+                crate::snapshot::message_timestamp_ms(message).map(|ms| ms as i64),
+                crate::snapshot::message_total_tokens(message),
+                crate::snapshot::message_model_label(
+                    message,
+                    view.chrome.thinking_suffix.as_deref(),
+                ),
+            )
+        };
         match self.streaming_index {
             Some(index) => {
                 view.prepare_entry_mutation(index);
@@ -924,6 +942,11 @@ impl SessionUi {
                     open.blocks = blocks;
                     open.has_tool_calls = has_tool_calls;
                     open.streaming = streaming;
+                    if !streaming {
+                        open.timestamp_ms = timestamp_ms;
+                        open.context_tokens = context_tokens;
+                        open.model = model;
+                    }
                 }
                 view.mark_entry_stale(index);
             }
@@ -936,6 +959,9 @@ impl SessionUi {
                             streaming,
                             error: None,
                             aborted: false,
+                            timestamp_ms,
+                            context_tokens,
+                            model,
                         },
                     )));
                     self.streaming_index = Some(view.chat.len() - 1);
@@ -963,6 +989,40 @@ impl SessionUi {
         if !streaming {
             let open = self.streaming_index.take();
             self.finalize_assistant_error(message, &tool_calls, open, view);
+        }
+        self.update_live_context_usage(message, view);
+    }
+
+    /// Update the tray context gauge immediately from real provider-reported
+    /// usage on streaming (`message_update`) and settled (`message_end`)
+    /// assistant messages rather than waiting until `agent_end`.
+    fn update_live_context_usage(&mut self, message: &Value, view: &mut AgentView) {
+        let Some(tokens) = crate::chrome::ContextUsage::tokens_from_assistant_message(message)
+        else {
+            return;
+        };
+        let Some(context_window) = self
+            .context_window
+            .or_else(|| {
+                self.current_model_entry(view)
+                    .map(|model| model.context_window)
+            })
+            .filter(|&window| window > 0)
+        else {
+            return;
+        };
+        self.context_window = Some(context_window);
+        let next = Some(crate::chrome::ContextUsage {
+            tokens,
+            context_window,
+        });
+        // Live real usage supersedes a pending post-compaction stats refresh
+        // (which would still report `tokens: null` and hide this gauge).
+        self.compaction_settled = false;
+        if self.context != next {
+            self.context = next;
+            view.chrome.context = next;
+            self.dirty = true;
         }
     }
 
@@ -1037,6 +1097,7 @@ impl SessionUi {
                 streaming: false,
                 error: Some(error.text),
                 aborted: error.aborted,
+                ..Default::default()
             },
         )));
     }

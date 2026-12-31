@@ -33,25 +33,25 @@ fn split_traceback(text: &str, error_name: Option<&str>) -> Option<(String, Stri
 /// The error summary line for a cell that failed without a traceback (TS
 /// `formatIpythonErrorSummary`).
 fn format_ipython_error_summary(error: &IpythonError) -> String {
-    let normalized_value = normalize_error_details(&error.evalue);
+    let normalized_value = normalize_error_details(error.evalue);
     if normalized_value.trim().is_empty() {
-        return error.ename.clone();
+        return error.ename.to_string();
     }
     let value = summarize_error_details(&normalized_value);
     if value == "Error" {
-        return error.ename.clone();
+        return error.ename.to_string();
     }
     if str_width(&value) <= 48 {
         format!("{}: {value}", error.ename)
     } else {
-        error.ename.clone()
+        error.ename.to_string()
     }
 }
 
 /// The expanded output rows (TS `renderOutput`).
 pub(super) fn render_output(
     card: &ToolCallCard,
-    details: &IpythonDetails,
+    details: &IpythonDetails<'_>,
     lines: &mut RowOutput,
     has_code: bool,
     show_images: bool,
@@ -83,12 +83,11 @@ pub(super) fn render_output(
         || details.stderr.is_some()
         || details.result.is_some()
         || details.error.is_some();
-    let traceback =
-        if !has_structured_output && (is_error || details.status.as_deref() == Some("error")) {
-            split_traceback(&text, details.error_ename.as_deref())
-        } else {
-            None
-        };
+    let traceback = if !has_structured_output && (is_error || details.status == Some("error")) {
+        split_traceback(&text, details.error_ename)
+    } else {
+        None
+    };
 
     let mut output_started = false;
     let mut output_marker_pending = true;
@@ -115,46 +114,36 @@ pub(super) fn render_output(
     };
 
     if has_structured_output {
-        if details
-            .stdout
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            && !is_edit_confirmation(details.stdout.as_deref(), &details.diffs)
+        if details.stdout.is_some_and(|s| !s.trim().is_empty())
+            && !is_edit_confirmation(details.stdout, details.diffs)
         {
             start_output(&mut output_started, lines);
             rendered_text_output = true;
             render_output_text(
                 lines,
-                &normalize_error_details(details.stdout.as_deref().unwrap_or_default()),
+                &normalize_error_details(details.stdout.unwrap_or_default()),
                 &OutputLabel::Out,
                 &mut output_marker_pending,
                 theme,
                 width,
             );
         }
-        if details
-            .stderr
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        {
+        if details.stderr.is_some_and(|s| !s.trim().is_empty()) {
             start_output(&mut output_started, lines);
             rendered_text_output = true;
             render_output_text(
                 lines,
-                &normalize_error_details(details.stderr.as_deref().unwrap_or_default()),
+                &normalize_error_details(details.stderr.unwrap_or_default()),
                 &OutputLabel::Err,
                 &mut output_marker_pending,
                 theme,
                 width,
             );
         }
-        let result_text = details.result.as_deref().filter(|s| !s.trim().is_empty());
+        let result_text = details.result.filter(|s| !s.trim().is_empty());
         if let Some(result) = result_text {
-            if !is_edit_confirmation(details.result.as_deref(), &details.diffs)
-                && !is_agent_message_receipt(
-                    details.result.as_deref(),
-                    &details.sent_agent_messages,
-                )
+            if !is_edit_confirmation(details.result, details.diffs)
+                && !is_agent_message_receipt(details.result, details.sent_agent_messages)
             {
                 start_output(&mut output_started, lines);
                 rendered_text_output = true;
@@ -182,7 +171,7 @@ pub(super) fn render_output(
             );
         }
     } else if !text.trim().is_empty()
-        && !is_agent_message_receipt(Some(text.as_str()), &details.sent_agent_messages)
+        && !is_agent_message_receipt(Some(text.as_str()), details.sent_agent_messages)
     {
         start_output(&mut output_started, lines);
         rendered_text_output = true;
@@ -206,7 +195,6 @@ pub(super) fn render_output(
     let background_output = if has_structured_output {
         details
             .background_output
-            .as_deref()
             .filter(|text| !text.trim().is_empty())
     } else {
         None

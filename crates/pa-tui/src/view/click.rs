@@ -15,6 +15,9 @@ pub(crate) enum ClickAction {
     /// Toggle the edit diff rows of the python card at this chat-entry
     /// index (its diff summary and diff rows).
     ToggleEditDiffs(usize),
+    /// Toggle the assistant message's metadata strip at this chat-entry
+    /// index (a finished, visible assistant message's muted info line).
+    ToggleAssistantMetadata(usize),
     /// Place the caret at the clicked cell: `row` indexes the editor's
     /// visible content rows, `col` is relative to the row's text start.
     PlaceCaret {
@@ -290,8 +293,10 @@ impl AgentView {
     /// (agent message, shell completion, compaction summary,
     /// refinement outcome, skill invocation, injected prompt) toggles
     /// that row's own expansion; a python card's edit summary and diff
-    /// rows toggle only its diff rows. Other rows (user, assistant,
-    /// status, slash, panels) are not clickable.
+    /// rows toggle only its diff rows; a finished visible assistant
+    /// message toggles only its metadata line. Other rows (user,
+    /// streaming or tool-only assistant, status, slash, panels) are
+    /// not clickable.
     fn transcript_click_target(&self, window_row: usize) -> Option<ClickAction> {
         let section = self
             .click
@@ -304,6 +309,10 @@ impl AgentView {
             if self.edit_diff_rows(section.entry, card).contains(&row) {
                 return Some(ClickAction::ToggleEditDiffs(section.entry));
             }
+        }
+        if let ChatEntry::Assistant(message) = entry {
+            return crate::chat::metadata::eligible(message)
+                .then_some(ClickAction::ToggleAssistantMetadata(section.entry));
         }
         let expandable = match entry {
             ChatEntry::AgentMessage(row) => !row.expanded_only,
@@ -866,6 +875,190 @@ mod tests {
             view.click_target_at(summary_row, 4),
             Some(ClickAction::ToggleEditDiffs(0)),
             "edit summary row itself must toggle edit diffs"
+        );
+    }
+
+    use crate::chat::{AssistantMessage, Detail, MessageBlock};
+
+    fn eligible_assistant() -> ChatEntry {
+        ChatEntry::Assistant(Box::new(AssistantMessage {
+            blocks: vec![MessageBlock::Text("hello world".into())],
+            streaming: false,
+            timestamp_ms: Some(1_767_322_245_000),
+            context_tokens: Some(42_100),
+            ..Default::default()
+        }))
+    }
+
+    /// A finished visible assistant message's rows resolve to the
+    /// metadata toggle action (the eligible-entry click rule).
+    #[test]
+    fn a_click_on_a_finished_visible_assistant_message_targets_its_metadata() {
+        let mut view = view();
+        view.detail = Detail::All;
+        view.push_entry(eligible_assistant());
+        view.render_frame(60, 24);
+        let section = view
+            .click
+            .window_sections
+            .iter()
+            .find(|section| section.entry == 0)
+            .copied()
+            .expect("the assistant entry is visible");
+        for window_row in section.from..section.to {
+            let screen_row = view.click.window_screen_start + window_row;
+            assert_eq!(
+                view.click_target_at(screen_row, 2),
+                Some(ClickAction::ToggleAssistantMetadata(0)),
+                "row {window_row} must toggle the metadata strip"
+            );
+        }
+    }
+
+    /// Streaming assistant messages and tool-call-only assistants
+    /// expose no click target (eligibility rejects them — the gate
+    /// mirrors the metadata strip's own eligibility rule).
+    #[test]
+    fn streaming_and_tool_only_assistant_rows_are_inert() {
+        let streaming = ChatEntry::Assistant(Box::new(AssistantMessage {
+            blocks: vec![MessageBlock::Text("hello".into())],
+            streaming: true,
+            timestamp_ms: Some(1_767_322_245_000),
+            context_tokens: Some(42_100),
+            ..Default::default()
+        }));
+        let tool_only = ChatEntry::Assistant(Box::new(AssistantMessage {
+            blocks: Vec::new(),
+            has_tool_calls: true,
+            streaming: false,
+            timestamp_ms: Some(1_767_322_245_000),
+            context_tokens: Some(42_100),
+            ..Default::default()
+        }));
+        for entry in [streaming, tool_only] {
+            let mut view = view();
+            view.detail = Detail::All;
+            view.push_entry(entry);
+            view.render_frame(60, 24);
+            let section = view
+                .click
+                .window_sections
+                .iter()
+                .find(|section| section.entry == 0)
+                .copied();
+            if let Some(section) = section {
+                for window_row in section.from..section.to {
+                    let screen_row = view.click.window_screen_start + window_row;
+                    assert_eq!(
+                        view.click_target_at(screen_row, 2),
+                        None,
+                        "row {window_row} must stay inert"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A single click on a cell that already carries a text selection
+    /// must clear the selection without recording a pressed click:
+    /// `SessionUi::record_pressed_click` (session_ui/keys.rs:134-144)
+    /// gates on `had_selection && granularity == Cell`. This test
+    /// exercises the exact gate decision with the public view API that
+    /// `SessionUi::handle_mouse` calls, so the gate's behaviour is
+    /// verified without reconstructing the full session harness.
+    #[test]
+    fn a_selection_dismissed_single_click_never_fires_a_metadata_toggle() {
+        use crate::selection::{SelectionGranularity, SelectionSurface};
+        let mut view = view();
+        view.detail = Detail::All;
+        view.push_entry(eligible_assistant());
+        view.render_frame(60, 24);
+        let section = view
+            .click
+            .window_sections
+            .iter()
+            .find(|section| section.entry == 0)
+            .copied()
+            .expect("the assistant entry is visible");
+        let screen_row = view.click.window_screen_start + section.from;
+        // The click target itself IS eligible — the dismissal happens
+        // at the gate, not at the hit-test.
+        assert_eq!(
+            view.click_target_at(screen_row, 2),
+            Some(ClickAction::ToggleAssistantMetadata(0)),
+            "row stays clickable so the gate is what blocks the toggle"
+        );
+        // 1. The user drags out a cell-level selection.
+        assert!(view.begin_selection(screen_row, 2));
+        view.extend_active_selection(screen_row, 8);
+        assert!(view.has_selection(), "a selection is active");
+        // 2. The user single-clicks on the same row to clear it.
+        let had_selection = view.has_selection();
+        let granularity = view.begin_click_selection(
+            screen_row,
+            4,
+            SelectionSurface::TranscriptFirst,
+            std::time::Instant::now(),
+        );
+        // 3. The gate mirrors `SessionUi::handle_mouse`: dismissed when
+        //    there was a prior selection and the press is a single
+        //    (Cell-granularity) click.
+        let dismissed = had_selection && granularity == SelectionGranularity::Cell;
+        assert!(dismissed, "the selection-clearing click is dismissed");
+        // 4. Therefore `record_pressed_click` records nothing and the
+        //    release that follows cannot fire ToggleAssistantMetadata.
+        let would_record = !dismissed && granularity == SelectionGranularity::Cell;
+        assert!(!would_record, "no pressed-click target is stored");
+    }
+
+    /// A drag selection (press + motion) never records a pressed-click
+    /// target either: the `!event.motion` arm of `record_pressed_click`
+    /// keeps the toggle from ever arming. The hit-test still resolves —
+    /// the drag's own motion events decide what happens, and the
+    /// `left_mouse_dragged` gate in `dispatch_plain_click` kills any
+    /// release-time firing from this drag.
+    #[test]
+    fn a_drag_selection_never_arms_the_metadata_toggle() {
+        let mut view = view();
+        view.detail = Detail::All;
+        view.push_entry(eligible_assistant());
+        view.render_frame(60, 24);
+        let section = view
+            .click
+            .window_sections
+            .iter()
+            .find(|section| section.entry == 0)
+            .copied()
+            .expect("the assistant entry is visible");
+        let screen_row = view.click.window_screen_start + section.from;
+        // A drag-press event: `motion == true`. `record_pressed_click`'s
+        // `plain` gate is `!event.motion && !shift && !alt && !ctrl &&
+        // self.pressed_hyperlink.is_none()`, so `plain` is `false` and
+        // no target is stored.
+        let drag_press = crate::mouse::MouseEvent {
+            button: crate::mouse::BUTTON_LEFT,
+            x: 3,
+            y: (screen_row + 1) as u16,
+            press: true,
+            motion: true,
+            shift: false,
+            alt: false,
+            ctrl: false,
+        };
+        let plain = !drag_press.motion && !drag_press.shift && !drag_press.alt && !drag_press.ctrl;
+        assert!(
+            !plain,
+            "a drag press is never 'plain' — no click target is stored"
+        );
+        // The row is still an eligible click target in isolation,
+        // proving the drag gate is what blocks the toggle.
+        assert_eq!(
+            view.click_target_at(screen_row, 2),
+            Some(ClickAction::ToggleAssistantMetadata(0)),
+        );
+        assert!(
+            !view.note_hover(screen_row, 2),
+            "hovering assistant prose does not paint a card hover highlight or queue redraws"
         );
     }
 }

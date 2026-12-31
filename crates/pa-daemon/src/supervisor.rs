@@ -120,6 +120,20 @@ use crate::update_roster::{
 use crate::update_stop::{stop_workers_gracefully, WorkerStopVerdict, WORKER_REQUEST_TIMEOUT_MS};
 use crate::{socket, util};
 
+/// Per-family reconciliation state tracked by [`Supervisor::reconciled_families`].
+/// Absent = not started; `InFlight` = reconciliation running (if `rerun` is
+/// flagged by a concurrent transcript change or forced fetch, completion clears
+/// back to absent instead of marking `Clean` so a fresh pass runs); `Clean` =
+/// reconciled and safe to read `usage_ledger.spend_summaries` directly.
+#[derive(Clone)]
+pub(crate) enum FamilyReconcileState {
+    Clean,
+    InFlight {
+        notify: Arc<tokio::sync::Notify>,
+        rerun: bool,
+    },
+}
+
 pub struct Supervisor {
     pub(crate) options: SupervisorOptions,
     descriptor_dir: PathBuf,
@@ -203,6 +217,14 @@ pub struct Supervisor {
     /// The usage ledger this supervisor alone writes, folded over the
     /// default sessions dir's spawn ledger.
     pub(crate) usage_ledger: Arc<crate::usage_ledger::UsageLedger>,
+    /// Canonical root session paths whose usage family reconciliation state
+    /// is tracked in this daemon process.
+    pub(crate) reconciled_families:
+        Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, FamilyReconcileState>>>,
+    /// Serializes catalog-index.json load/save cycles so a listing's
+    /// post-scan save and a background reconcile's usage-only update
+    /// never clobber each other.
+    pub(crate) catalog_index_io: Arc<std::sync::Mutex<()>>,
     /// The update-prepare transaction: at most one per supervisor;
     /// empty = `Serving`.
     update_prepare: PrepareCoordinator,
@@ -320,6 +342,8 @@ impl Supervisor {
             log,
             rlm_ledger: tokio::sync::Mutex::new(Some(rlm_ledger)),
             usage_ledger,
+            reconciled_families: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            catalog_index_io: Arc::new(std::sync::Mutex::new(())),
             update_prepare: PrepareCoordinator::new(),
             mutation_drain: MutationDrainLatch::new(),
             update_budget: UpdateTimeoutBudget::from_env(),

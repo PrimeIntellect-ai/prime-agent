@@ -60,6 +60,8 @@ from pathlib import Path
 from typing import IO, Any, Callable
 from uuid import uuid4
 
+from ._wirecap import binary_shrink_list
+
 PORT_TYPES: tuple[str, ...] = ("text", "json")
 TRANSITION_ON_KINDS: tuple[str, ...] = ("settled",)
 # The spec rules and numeric limits live only in the Rust validator
@@ -183,6 +185,7 @@ def _compile_dag(dag: dict[str, Any]) -> dict[str, Any]:
     every input source) becomes ONE guard-less join transition, so a fan-in
     node waits for all its predecessors; a single dependency stays a plain
     ``from``."""
+    # Rust's matching DAG lowering is `crates/pa-factory/src/spec.rs::compile_dag`.
     machine: dict[str, Any] = {"states": [], "transitions": []}
     if dag.get("run") is not None:
         machine["run"] = copy.deepcopy(dag["run"])
@@ -205,6 +208,10 @@ def _compile_dag(dag: dict[str, Any]) -> dict[str, Any]:
 
 def _canonicalize_machine(machine: dict[str, Any]) -> dict[str, Any]:
     """Apply defaults to a validated machine and normalize it into a clean dict.
+
+    Keep the canonical machine shape compatible with
+    ``crates/pa-factory/src/compile.rs``; Python applies executor defaults here,
+    after validation.
 
     Defaults: run failure_policy 'escalate', run max_parallel 8, run
     max_transitions 10 per state (a run caps it at the host's bound), run
@@ -2464,7 +2471,7 @@ class FactoryExecutor:
         except Exception:
             return  # an unreachable roster: the loop's own retry surfaces it
         for row in roster:
-            name = getattr(row, "session_name", None) or ""
+            name = getattr(row, "name", None) or ""
             child_id = getattr(row, "rlm_child_id", None) or ""
             if name not in labels:
                 continue
@@ -2990,7 +2997,7 @@ class FactoryExecutor:
                     if (
                         row is not None
                         and row.settled
-                        and row.status == "done"
+                        and row.status in {"done", "completed"}
                         and row.factory_task_busy is False
                     ):
                         instance.factory_task_activity = "idle"
@@ -2998,7 +3005,7 @@ class FactoryExecutor:
                     if (
                         row is not None
                         and row.settled
-                        and row.status == "done"
+                        and row.status in {"done", "completed"}
                         and row.factory_task_busy is True
                     ):
                         instance.factory_task_activity = "busy"
@@ -3966,7 +3973,7 @@ class FactoryExecutor:
                 resolved.append(
                     RLMChildResult(
                         rlm_child_id=target,
-                        session_name=None,
+                        name=None,
                         session_dir=None,
                         status="error",
                         settled=True,
@@ -5135,7 +5142,7 @@ class FactoryExecutor:
             # otherwise: a second verified death (or an entry a sibling
             # failed first) takes the normal retries/policy path below
         instance.duration_ms = result.duration_ms
-        instance.tool_uses = result.tool_uses or 0
+        instance.tool_uses = result.tool_use_count or 0
         run.settle_count += 1
         run.tool_use_total += instance.tool_uses
         child_reason: str | None = None
@@ -5143,7 +5150,7 @@ class FactoryExecutor:
             child_reason = result.error or f"child settled with status {result.status!r}"
         elif result.status == "cancelled":
             child_reason = "child was cancelled"
-        elif result.status != "done":
+        elif result.status not in {"done", "completed"}:
             child_reason = f"child settled with unexpected status {result.status!r}"
         if child_reason is not None:
             # The exit capture (the M4 class): an exited child's last
@@ -5360,7 +5367,7 @@ class FactoryExecutor:
         # Preserve the verified death as pending; resume admits it for free
         # instead of collecting the deleted child again.
         instance.duration_ms = result.duration_ms
-        instance.tool_uses = result.tool_uses or 0
+        instance.tool_uses = result.tool_use_count or 0
         run.settle_count += 1
         run.tool_use_total += instance.tool_uses
         instance.infra_respawned = True
@@ -6364,7 +6371,7 @@ class FactoryExecutor:
                     if state.spec.get("emit") is not None
                     else None
                 )
-                if result.status == "done" and state.spec.get("emit") is not None and missing:
+                if result.status in {"done", "completed"} and state.spec.get("emit") is not None and missing:
                     if result.factory_task_busy is None and state.lifecycle != "resident":
                         await self._pause_for_unverified_task_activity(run, state, entry, instance)
                         return
@@ -6601,9 +6608,8 @@ def factory_enabled() -> bool:
     ``off`` -- moves the stat key, so the next call re-reads the new
     document; the cache holds no verdict across an observable change.
     """
-    # One home for the agent-dir resolution (harness.py owns it); imported
-    # lazily because harness imports this module at its own top.
-    from .harness import _agent_dir
+    # Resolve through the shared helper at call time.
+    from .paths import _agent_dir
 
     path = _agent_dir() / _SETTINGS_FILE_NAME
     try:
@@ -7168,14 +7174,12 @@ def _shed_factory_frame_to_cap(
             excess = size - cap
             # Removing k items from a non-singleton JSON array reduces the
             # serialized length by exactly len(json.dumps(removed)).
-            lo, hi = 1, len(orig_events) - 1
-            while lo < hi:
-                mid = (lo + hi) // 2
-                if len(json.dumps(orig_events[:mid])) >= excess:
-                    hi = mid
-                else:
-                    lo = mid + 1
-            events[:] = orig_events[lo:]
+            count = binary_shrink_list(
+                len(orig_events) - 1,
+                excess,
+                lambda count: len(json.dumps(orig_events[:count])),
+            )
+            events[:] = orig_events[count:]
             return True
         size = floored_size
 
@@ -7198,15 +7202,12 @@ def _shed_factory_frame_to_cap(
         if floored_size <= cap:
             excess = size - cap
             total_steps = sum(len(orig) - 1 for _, orig in tails)
-            lo, hi = 1, total_steps
-            while lo < hi:
-                mid = (lo + hi) // 2
-                chunks = _dropped_tail_chunks(tails, mid)
-                if len(json.dumps(chunks)) - 2 * len(chunks) >= excess:
-                    hi = mid
-                else:
-                    lo = mid + 1
-            _apply_tail_pops(tails, lo)
+            def removed_tail_bytes(count: int) -> int:
+                chunks = _dropped_tail_chunks(tails, count)
+                return len(json.dumps(chunks)) - 2 * len(chunks)
+
+            count = binary_shrink_list(total_steps, excess, removed_tail_bytes)
+            _apply_tail_pops(tails, count)
             return True
         size = floored_size
 
@@ -7221,14 +7222,12 @@ def _shed_factory_frame_to_cap(
     if len(json.dumps([runs[i] for i in droppable[:max_drop]])) < excess:
         return False
 
-    lo, hi = 1, max_drop
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if len(json.dumps([runs[i] for i in droppable[:mid]])) >= excess:
-            hi = mid
-        else:
-            lo = mid + 1
-    drop_set = set(droppable[:lo])
+    count = binary_shrink_list(
+        max_drop,
+        excess,
+        lambda count: len(json.dumps([runs[i] for i in droppable[:count]])),
+    )
+    drop_set = set(droppable[:count])
     runs[:] = [row for index, row in enumerate(runs) if index not in drop_set]
     return True
 

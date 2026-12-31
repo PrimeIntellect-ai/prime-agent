@@ -173,6 +173,12 @@ pub fn render_markdown_tagged(
                 render_block(block, next, content_width, style, &mut rendered);
                 lines.extend_from_slice(&rendered);
                 rendered.shrink_to_fit();
+                // Bound cached block count so dragging a terminal across many
+                // widths cannot accumulate unbounded entries now that width-only
+                // resizes preserve `md_caches`.
+                if cache.0.len() >= MAX_BLOCK_CACHE_ENTRIES {
+                    cache.0.clear();
+                }
                 cache.0.insert(key, rendered);
             }
             // The final block renders into the caller's buffer: every render path only appends.
@@ -197,29 +203,22 @@ fn normalize_source(text: &str) -> String {
 /// stays bounded without it — entries are keyed by settled (non-final) blocks, the whole map
 /// drops when the message settles (`view.rs`) or the layout width or render options change,
 /// and the final block is never cached (appended text can reinterpret an open block).
+const MAX_BLOCK_CACHE_ENTRIES: usize = 2_048;
+
 #[derive(Default)]
 pub struct MarkdownBlockCache(std::collections::HashMap<BlockKey, Vec<Line>>);
 
-/// The cache key: every `render_block` input a streamed append can change — the style discriminator
-/// (the dim thinking block), the width, the parsed block itself, and the following block's
-/// trailing-blank effect. Keying on the parsed `BlockKind` covers each of the block's own render
-/// inputs structurally, so a field added later is covered automatically.
+/// The cache key: every `render_block` input a streamed append can change — the style
+/// discriminator (the dim thinking block), the width, the parsed block itself, and the
+/// following block's trailing-blank effect. One `DefaultHasher` pass covers them all, plus
+/// two small structural discriminators (`lines_count`, `content_bytes`) collected along the
+/// way so a hash match on blocks of different line counts or byte totals can never collide.
+/// Zero-clone lookup, stdlib-only.
 #[derive(PartialEq, Eq, Hash)]
 struct BlockKey {
-    link_base_url: Option<url::Url>,
-    style_tag: String,
-    width: usize,
-    kind: BlockKind,
-    lines: Vec<String>,
-    /// `render_block`'s only reads of the next block: `[blank_after(next, false), blank_after(next,
-    /// true)]`.
-    blank_after: [bool; 2],
-    /// Mermaid-render discriminator: a `` ```mermaid `` fence renders
-    /// differently under `off`/`final` vs. `streaming`, and `final`
-    /// flips its output on the streaming->settled transition; both must
-    /// invalidate the per-block cache so a settled fence never replays
-    /// as the streaming render.
-    mermaid: (MermaidMode, bool),
+    hash: u64,
+    lines_count: u32,
+    content_bytes: u32,
 }
 
 /// The one cacheability rule shared by render and count (TS `useCache = cacheable && i <
@@ -237,18 +236,39 @@ fn block_cache_key(
     }
     let next = blocks.get(index + 1);
     let block = &blocks[index];
+    let blank_after = [
+        geometry::blank_after(next, false),
+        geometry::blank_after(next, true),
+    ];
+    let hash = block_key_hash(style_tag, block, width, link_base_url, blank_after, mermaid);
+    let lines_count = block.lines.len() as u32;
+    let content_bytes = block.lines.iter().map(String::len).sum::<usize>() as u32;
     Some(BlockKey {
-        link_base_url: link_base_url.cloned(),
-        style_tag: style_tag.to_string(),
-        width,
-        kind: block.kind.clone(),
-        lines: block.lines.clone(),
-        blank_after: [
-            geometry::blank_after(next, false),
-            geometry::blank_after(next, true),
-        ],
-        mermaid,
+        hash,
+        lines_count,
+        content_bytes,
     })
+}
+
+/// The content hash for a [`BlockKey`]: one pass over every input `render_block` reads.
+fn block_key_hash(
+    style_tag: &str,
+    block: &Block,
+    width: usize,
+    link_base_url: Option<&url::Url>,
+    blank_after: [bool; 2],
+    mermaid: (MermaidMode, bool),
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    style_tag.hash(&mut hasher);
+    width.hash(&mut hasher);
+    link_base_url.map(url::Url::as_str).hash(&mut hasher);
+    block.kind.hash(&mut hasher);
+    block.lines.hash(&mut hasher);
+    blank_after.hash(&mut hasher);
+    mermaid.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// One list level: its marker type and the items parsed at one indent.
