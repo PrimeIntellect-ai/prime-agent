@@ -9,6 +9,8 @@ use std::time::SystemTime;
 
 use serde_json::{json, Value};
 
+use crate::session_engine::semantic_edges;
+
 #[cfg(test)]
 mod tests;
 
@@ -266,6 +268,9 @@ fn now_ms() -> u64 {
 struct TraceUploadSignature {
     size: u64,
     mtime_ms: u64,
+    /// The bytes of the session's request ledgers, which the upload carries
+    /// too. `None` on a cursor from a build that did not upload them.
+    ledger_bytes: Option<u64>,
 }
 
 impl TraceUploadSignature {
@@ -280,9 +285,14 @@ impl TraceUploadSignature {
             .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|since| since.as_millis() as u64)
             .unwrap_or_default();
+        let ledger_bytes = semantic_edges::session_ledger_paths(path)
+            .filter_map(|ledger| std::fs::metadata(ledger).ok())
+            .map(|ledger| ledger.len())
+            .sum();
         Some(TraceUploadSignature {
             size: metadata.len(),
             mtime_ms,
+            ledger_bytes: Some(ledger_bytes),
         })
     }
 }
@@ -489,6 +499,54 @@ fn trace_content_preview(body: &str, max_chars: usize) -> (String, bool) {
     )
 }
 
+// Request ledger
+
+/// The line that carries a session's request ledger, added to the uploaded
+/// copy only: the session file never holds one.
+#[derive(serde::Serialize)]
+struct SemanticEdgesLine<'a> {
+    r#type: &'static str,
+    session_id: &'a str,
+    events: Vec<Box<serde_json::value::RawValue>>,
+}
+
+/// End the uploaded copy of a session with its request ledger, on one line.
+/// The copy stays as it is when the session has no ledger, or when the two
+/// together pass the upload limit.
+async fn append_session_ledger(
+    body: &mut String,
+    session_file: &Path,
+    session_id: &str,
+) -> std::io::Result<()> {
+    let (file, id) = (session_file.to_path_buf(), session_id.to_string());
+    let events =
+        tokio::task::spawn_blocking(move || semantic_edges::session_ledger_lines(&file, &id))
+            .await?;
+    if events.is_empty() {
+        return Ok(());
+    }
+    let line = serde_json::to_string(&SemanticEdgesLine {
+        r#type: "semantic_edges",
+        session_id,
+        events,
+    })?;
+    // Bytes after the last newline are a row that lacks its newline, or a torn
+    // append, which must not gain one here and pass for a row.
+    let last_row = body.rfind('\n').map_or(0, |end| end + 1);
+    let is_row = serde_json::from_str::<serde::de::IgnoredAny>(&body[last_row..]).is_ok();
+    let kept = if is_row { body.len() + 1 } else { last_row };
+    if (kept + line.len() + 1) as u64 <= MAX_TRACE_BYTES {
+        if is_row {
+            body.push('\n');
+        } else {
+            body.truncate(last_row);
+        }
+        body.push_str(&line);
+        body.push('\n');
+    }
+    Ok(())
+}
+
 // Outbox
 
 fn agent_trace_outbox_dir(agent_dir: &Path) -> PathBuf {
@@ -518,7 +576,11 @@ fn parse_outbox_entry(raw: &str) -> Option<(String, Option<TraceUploadSignature>
         parsed.get("size").and_then(Value::as_u64),
         parsed.get("mtimeMs").and_then(Value::as_u64),
     ) {
-        (Some(size), Some(mtime_ms)) => Some(TraceUploadSignature { size, mtime_ms }),
+        (Some(size), Some(mtime_ms)) => Some(TraceUploadSignature {
+            size,
+            mtime_ms,
+            ledger_bytes: parsed.get("ledgerBytes").and_then(Value::as_u64),
+        }),
         _ => None,
     };
     Some((session_file, uploaded))
@@ -546,8 +608,15 @@ fn read_agent_trace_outbox_entry(
     uploaded
 }
 
+/// Whether the recorded cursor covers the current files. A cursor without
+/// ledger bytes covers its session file: an upgrade must not send every
+/// session ever uploaded again.
 fn signature_equals(recorded: Option<TraceUploadSignature>, current: TraceUploadSignature) -> bool {
-    recorded.is_some_and(|recorded| recorded == current)
+    recorded.is_some_and(|recorded| {
+        recorded.size == current.size
+            && recorded.mtime_ms == current.mtime_ms
+            && (recorded.ledger_bytes.is_none() || recorded.ledger_bytes == current.ledger_bytes)
+    })
 }
 
 // Separate short mutation leases from delivery leases (which cover network
@@ -591,6 +660,7 @@ fn record_agent_trace_outbox_upload(
                 "sessionFile": session_file.to_string_lossy(),
                 "size": signature.size,
                 "mtimeMs": signature.mtime_ms,
+                "ledgerBytes": signature.ledger_bytes,
             })
         ),
     )?;
@@ -643,6 +713,13 @@ pub async fn preview_trace_file(
     } else {
         active_git_context(&body, &header)
     };
+    if !body.is_empty() {
+        if let Err(error) = append_session_ledger(&mut body, session_file, &header.id).await {
+            return TracePreviewResult::Failed {
+                message: error.to_string(),
+            };
+        }
+    }
     let (content_preview, truncated) = if body.is_empty() {
         (String::new(), true)
     } else {

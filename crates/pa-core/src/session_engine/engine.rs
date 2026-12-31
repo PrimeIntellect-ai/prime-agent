@@ -846,26 +846,33 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // session's request-id ledger, and its stream wrapper goes OUTERMOST
     // over the timing-instrumented fn (TS `sdk.ts` instruments first, the
     // `AgentSession` constructor wraps semantic edges over it). The side
-    // question keeps the pre-semantic fn, so its calls carry no id.
+    // question's calls are side requests of the same recorder: they carry
+    // ids, and never become turns of the conversation.
     let timing_stream_fn = super::request_timing::instrument_stream_fn(
         std::sync::Arc::clone(&request_timing_wiring),
         stream_fn,
     );
-    // The side question's agent converts with the loop default, not the
-    // session's `convert_to_llm`, so the image gate rides its stream fn.
-    let side_question_stream_fn = super::image_gate::gate_stream_fn(
-        refinement_settings.reopen(),
-        std::sync::Arc::clone(&timing_stream_fn),
-    );
     let semantic_recorder = config.semantic_edges.take().map(|identity| {
         std::sync::Arc::new(super::semantic_edges::SemanticEdgeRecorder::open(identity))
     });
-    let agent_stream_fn = match &semantic_recorder {
-        Some(recorder) => {
-            super::semantic_edges::wrap_stream_fn(std::sync::Arc::clone(recorder), timing_stream_fn)
-        }
-        None => timing_stream_fn,
+    let (agent_stream_fn, side_question_stream_fn) = match &semantic_recorder {
+        Some(recorder) => (
+            super::semantic_edges::wrap_stream_fn(
+                std::sync::Arc::clone(recorder),
+                std::sync::Arc::clone(&timing_stream_fn),
+            ),
+            super::semantic_edges::wrap_side_stream_fn(
+                std::sync::Arc::clone(recorder),
+                super::semantic_edges::RequestPurpose::SideQuestion,
+                timing_stream_fn,
+            ),
+        ),
+        None => (std::sync::Arc::clone(&timing_stream_fn), timing_stream_fn),
     };
+    // The side question's agent converts with the loop default, not the
+    // session's `convert_to_llm`, so the image gate rides its stream fn.
+    let side_question_stream_fn =
+        super::image_gate::gate_stream_fn(refinement_settings.reopen(), side_question_stream_fn);
     let agent = Agent::new(AgentOptions {
         // Every request in the session carries this identity: providers key prompt caching
         // (`prompt_cache_key`), session headers, and WebSocket/`previous_response_id` reuse on it

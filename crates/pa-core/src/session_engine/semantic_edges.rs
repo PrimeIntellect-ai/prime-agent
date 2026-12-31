@@ -25,7 +25,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -33,12 +33,17 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use compaction::{summary_slice_call, SemanticCompaction};
 pub use fold::{fold_semantic_edges, is_valid_acp_id, SemanticEdge, SemanticEdgeSet};
-pub(crate) use stream::wrap_stream_fn;
+pub(crate) use stream::{wrap_side_stream_fn, wrap_stream_fn};
 
 /// The outbound request-id header (TS `MODEL_REQUEST_ID_HEADER`).
 pub const MODEL_REQUEST_ID_HEADER: &str = "X-ACP-Model-Request-ID";
 /// The outbound agent-session-id header (`verifiers.v1.semantic.ACP_AGENT_SESSION_ID_HEADER`).
 pub const AGENT_SESSION_ID_HEADER: &str = "X-ACP-Agent-Session-ID";
+/// The header naming the parent request that spawned this subagent session
+/// (the ledger's `spawned_by_request_id`), on every request the session sends.
+pub const SPAWNED_BY_REQUEST_ID_HEADER: &str = "X-ACP-Spawned-By-Request-ID";
+/// The header saying what the request is for ([`RequestPurpose`]).
+pub const REQUEST_PURPOSE_HEADER: &str = "X-ACP-Request-Purpose";
 /// The idempotency header carrying the same id (TS `IDEMPOTENCY_KEY_HEADER`).
 pub const IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
 /// The ACP `_meta` key for exported semantic edges (`verifiers.v1.semantic.ACP_SEMANTIC_EDGES_METADATA_KEY`).
@@ -54,6 +59,38 @@ pub enum CompactionStatus {
     Completed,
     Failed,
     Cancelled,
+}
+
+/// What a model request is for. A session's `Turn`s are its conversation and
+/// `Compaction`s rewrite it; every other request is a side request, which
+/// reads the session and whose reply never joins the conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestPurpose {
+    Turn,
+    Compaction,
+    SideQuestion,
+    Refinement,
+    BranchSummary,
+    Decision,
+    /// A purpose this build does not know, from a newer writer's ledger.
+    #[serde(other)]
+    Unknown,
+}
+
+impl RequestPurpose {
+    /// The header value, which is also the ledger's spelling.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Turn => "turn",
+            Self::Compaction => "compaction",
+            Self::SideQuestion => "side_question",
+            Self::Refinement => "refinement",
+            Self::BranchSummary => "branch_summary",
+            Self::Decision => "decision",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// Which parent-side action cancelled a child (the `ChildCancelled`
@@ -100,6 +137,13 @@ pub enum SemanticEdgeLedgerEvent {
     },
     RequestFailed {
         request_id: String,
+    },
+    /// A request beside the conversation. It is no turn, so it draws no edge
+    /// and settles nothing: the event only names the id on the wire.
+    SideRequest {
+        request_id: String,
+        session_id: String,
+        purpose: RequestPurpose,
     },
     CompactionBegun {
         compaction_id: String,
@@ -151,6 +195,29 @@ pub fn semantic_edge_ledger_path(
         .map(|dir| dir.join(SEMANTIC_EDGES_LEDGER_FILENAME))
 }
 
+/// The ledgers a session file's session may have written: beside the file for
+/// a spawned child, in the artifact dir for a top-level session. A child
+/// resumed at top level has written both.
+pub(crate) fn session_ledger_paths(session_file: &Path) -> impl Iterator<Item = PathBuf> {
+    let artifact_dir = super::harness_digest::session_artifact_dir_for_log(session_file);
+    [
+        semantic_edge_ledger_path(session_file.parent(), None),
+        semantic_edge_ledger_path(None, artifact_dir.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Every event the session recorded, as its ledgers hold them.
+pub(crate) fn session_ledger_lines(
+    session_file: &Path,
+    session_id: &str,
+) -> Vec<Box<serde_json::value::RawValue>> {
+    session_ledger_paths(session_file)
+        .flat_map(|path| ledger::read_session_lines(&path, session_id))
+        .collect()
+}
+
 /// One session's ledger identity: the durable session id the events name,
 /// where the ledger lives, and the spawn provenance a child registers with
 /// (TS `SemanticEdgeRecorder`'s constructor options).
@@ -168,21 +235,20 @@ fn mint_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// The id-carrying headers one request sends (`X-ACP-Model-Request-ID`,
-/// `Idempotency-Key`, and `X-ACP-Agent-Session-ID` when the session id
-/// satisfies the ACP id pattern).
-#[must_use]
-pub(crate) fn model_request_headers(
-    request_id: &str,
-    agent_session_id: Option<&str>,
-) -> std::collections::BTreeMap<String, String> {
-    let mut headers = std::collections::BTreeMap::new();
-    headers.insert(MODEL_REQUEST_ID_HEADER.to_string(), request_id.to_string());
-    headers.insert(IDEMPOTENCY_KEY_HEADER.to_string(), request_id.to_string());
-    if let Some(session_id) = agent_session_id.filter(|id| is_valid_acp_id(id)) {
-        headers.insert(AGENT_SESSION_ID_HEADER.to_string(), session_id.to_string());
-    }
-    headers
+/// The headers of one side request: `headers`, plus the ids and purpose the
+/// session's recorder gives it. Without a recorder, or with a disabled one,
+/// the request carries no id.
+pub(crate) fn side_request_headers(
+    recorder: Option<&SemanticEdgeRecorder>,
+    purpose: RequestPurpose,
+    headers: Option<BTreeMap<String, String>>,
+) -> Option<BTreeMap<String, String>> {
+    let Some(ids) = recorder.and_then(|recorder| recorder.start_side_request(purpose)) else {
+        return headers;
+    };
+    let mut headers = headers.unwrap_or_default();
+    headers.extend(ids);
+    Some(headers)
 }
 
 /// The in-flight turn a parked retry may reuse (TS `_lastTurn`): the id,
@@ -218,6 +284,7 @@ struct RecorderState {
 /// registration is idempotent across resumes.
 pub struct SemanticEdgeRecorder {
     session_id: String,
+    spawned_by_request_id: Option<String>,
     ledger_path: Option<PathBuf>,
     state: Mutex<RecorderState>,
 }
@@ -246,15 +313,20 @@ impl SemanticEdgeRecorder {
                 }
             },
         };
+        let mut spawned_by_request_id = identity.spawned_by_request_id.clone();
         if !replay_failed {
-            let registered = existing.iter().any(|event| {
-                matches!(
-                    event,
-                    SemanticEdgeLedgerEvent::SessionRegistered { session_id, .. }
-                        if session_id == &identity.session_id
-                )
+            let registered = existing.iter().find_map(|event| match event {
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id,
+                    spawned_by_request_id,
+                    ..
+                } if session_id == &identity.session_id => Some(spawned_by_request_id),
+                _ => None,
             });
-            if registered {
+            if let Some(registered_spawn) = registered {
+                // The ledger's registration outlives the identity a resume
+                // is opened with, and the wire must agree with the ledger.
+                spawned_by_request_id.clone_from(registered_spawn);
                 for event in &existing {
                     replay_event(&mut state, &identity.session_id, event);
                 }
@@ -273,6 +345,7 @@ impl SemanticEdgeRecorder {
         }
         Self {
             session_id: identity.session_id,
+            spawned_by_request_id,
             ledger_path: identity.ledger_path,
             state: Mutex::new(state),
         }
@@ -303,6 +376,55 @@ impl SemanticEdgeRecorder {
     /// the event recorded (a disabled or failed recorder records nothing).
     fn append(&self, state: &mut RecorderState, event: &SemanticEdgeLedgerEvent) -> bool {
         append_locked(state, &self.session_id, self.ledger_path.as_deref(), event)
+    }
+
+    /// The headers one of this session's requests sends: its own id, the
+    /// session's, the parent request that spawned the session, and what the
+    /// request is for. An id that does not satisfy the ACP id pattern is left
+    /// out. A turn's or compaction's id is also its idempotency key. A side
+    /// request has none: its resend without images carries another body.
+    pub(crate) fn request_headers(
+        &self,
+        request_id: &str,
+        purpose: RequestPurpose,
+    ) -> BTreeMap<String, String> {
+        let mut headers = BTreeMap::from([
+            (MODEL_REQUEST_ID_HEADER.to_string(), request_id.to_string()),
+            (
+                REQUEST_PURPOSE_HEADER.to_string(),
+                purpose.as_str().to_string(),
+            ),
+        ]);
+        for (name, id) in [
+            (AGENT_SESSION_ID_HEADER, Some(&self.session_id)),
+            (
+                SPAWNED_BY_REQUEST_ID_HEADER,
+                self.spawned_by_request_id.as_ref(),
+            ),
+        ] {
+            if let Some(id) = id.filter(|id| is_valid_acp_id(id)) {
+                headers.insert(name.to_string(), id.clone());
+            }
+        }
+        if matches!(purpose, RequestPurpose::Turn | RequestPurpose::Compaction) {
+            headers.insert(IDEMPOTENCY_KEY_HEADER.to_string(), request_id.to_string());
+        }
+        headers
+    }
+
+    /// Record one side request and return its headers; `None` when the
+    /// recorder is disabled, so no id reaches the wire that the ledger lacks.
+    fn start_side_request(&self, purpose: RequestPurpose) -> Option<BTreeMap<String, String>> {
+        let request_id = mint_id();
+        let recorded = self.append(
+            &mut self.state(),
+            &SemanticEdgeLedgerEvent::SideRequest {
+                request_id: request_id.clone(),
+                session_id: self.session_id.clone(),
+                purpose,
+            },
+        );
+        recorded.then(|| self.request_headers(&request_id, purpose))
     }
 
     /// Mint (or, for a body-identical retry, reuse) the id for one turn
@@ -550,6 +672,7 @@ fn replay_event(state: &mut RecorderState, session_id: &str, event: &SemanticEdg
         | SemanticEdgeLedgerEvent::RequestFinished { .. }
         | SemanticEdgeLedgerEvent::RequestFailed { .. }
         | SemanticEdgeLedgerEvent::SessionRegistered { .. }
+        | SemanticEdgeLedgerEvent::SideRequest { .. }
         | SemanticEdgeLedgerEvent::CompactionBegun { .. }
         | SemanticEdgeLedgerEvent::ChildReturned { .. }
         | SemanticEdgeLedgerEvent::ChildCancelled { .. }

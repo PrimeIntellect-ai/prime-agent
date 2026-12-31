@@ -17,8 +17,8 @@ use crate::agent_messaging::{FamilyIdentity, LinkAgentMessageController};
 use crate::async_safe_runtime::AsyncSafeRuntime;
 use crate::engine::{
     AssistantSnapshot, BranchSummaryOutcome, BranchSummaryRequest, CompactionOutcome,
-    CompactionRequest, EngineEvent, PromptRequest, SessionEngine, SideQuestionOutcome,
-    SideQuestionRequest,
+    CompactionRequest, EngineEvent, PromptRequest, RlmSessionIdentity, SessionEngine,
+    SideQuestionOutcome, SideQuestionRequest,
 };
 use pa_core::session_engine::agent_messaging::{
     AgentFamilyRelationship, AgentMessageSendInput, SPAWN_KICKOFF_ID_PREFIX,
@@ -26,6 +26,7 @@ use pa_core::session_engine::agent_messaging::{
 use pa_core::session_engine::decision_api::{
     RefusedDecisionReply, ResolvedDecisionModel, ServedDecision,
 };
+use pa_core::session_engine::semantic_edges::SemanticEdgeRecorder;
 use pa_core::session_engine::side_question::SideQuestionSink;
 use tokio_util::sync::CancellationToken;
 
@@ -42,6 +43,8 @@ pub struct DecisionEngine {
     /// async, `run_prompt` is not — a current-thread runtime serves every
     /// `block_on` (the engine spawns nothing).
     runtime: AsyncSafeRuntime,
+    /// The session's request-id ledger, once the create named the session.
+    semantic_edges: Mutex<Option<Arc<SemanticEdgeRecorder>>>,
     /// The running turn's cancellation: replaced at the start of every
     /// `run_prompt`, cancelled by `abort_in_flight_turn`.
     turn_cancel: Mutex<CancellationToken>,
@@ -82,6 +85,7 @@ impl DecisionEngine {
             own_summary,
             sender,
             runtime: AsyncSafeRuntime::new_current_thread().expect("decision engine runtime"),
+            semantic_edges: Mutex::new(None),
             turn_cancel: Mutex::new(CancellationToken::new()),
         }
     }
@@ -159,11 +163,17 @@ impl DecisionEngine {
             Ok(resolved) => resolved,
             Err(refusal) => return Err(anyhow!(refusal.clone())),
         };
+        let recorder = self
+            .semantic_edges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let served = self.runtime.block_on(async {
             tokio::select! {
                 result = pa_core::session_engine::decision_api::serve_decision_request(
                     request,
                     resolved,
+                    recorder.as_deref(),
                 ) => result,
                 () = cancel.cancelled() => Err(anyhow!("the decision call was aborted")),
             }
@@ -234,6 +244,16 @@ impl SessionEngine for DecisionEngine {
             .own_summary
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(summary);
+    }
+
+    fn configure_rlm_identity(&self, identity: RlmSessionIdentity) -> anyhow::Result<()> {
+        *self
+            .semantic_edges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = identity
+            .semantic_edges()
+            .map(|identity| Arc::new(SemanticEdgeRecorder::open(identity)));
+        Ok(())
     }
 
     /// The whole-worker gate passes: the engine holds no kernel, no cron,

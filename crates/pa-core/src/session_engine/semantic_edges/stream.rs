@@ -10,7 +10,7 @@ use pa_agent::stream::{
 use pa_agent::types::{AssistantMessage, Model, StopReason};
 use sha2::{Digest as _, Sha256};
 
-use super::{model_request_headers, SemanticEdgeRecorder};
+use super::{RequestPurpose, SemanticEdgeRecorder};
 
 /// Bind a stream function to one session's recorder (TS
 /// `wrapStreamFnWithSemanticEdges`; the Rust engine wraps it OUTERMOST,
@@ -28,10 +28,7 @@ pub(crate) fn wrap_stream_fn(recorder: Arc<SemanticEdgeRecorder>, inner: StreamF
                 return inner(model, context, options).await;
             };
             let headers = options.headers.get_or_insert_with(BTreeMap::new);
-            headers.extend(model_request_headers(
-                &request_id,
-                Some(recorder.session_id()),
-            ));
+            headers.extend(recorder.request_headers(&request_id, RequestPurpose::Turn));
             // The inner call can park past a poll — the live-auth seam
             // resolves auth off the executor — and the agent loop races it
             // with an unbiased abort select that DROPS this future before
@@ -62,6 +59,20 @@ pub(crate) fn wrap_stream_fn(recorder: Arc<SemanticEdgeRecorder>, inner: StreamF
                 }
             }
         })
+    })
+}
+
+/// Bind a stream function to the session's recorder for requests beside the
+/// conversation: each call is one side request.
+pub(crate) fn wrap_side_stream_fn(
+    recorder: Arc<SemanticEdgeRecorder>,
+    purpose: RequestPurpose,
+    inner: StreamFn,
+) -> StreamFn {
+    Arc::new(move |model, context, mut options| {
+        options.headers =
+            super::side_request_headers(Some(&*recorder), purpose, options.headers.take());
+        inner(model, context, options)
     })
 }
 

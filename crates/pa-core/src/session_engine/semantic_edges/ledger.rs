@@ -9,10 +9,26 @@
 //! Interior malformed lines fail closed. Repair runs only on append,
 //! never on read: a viewer may replay a live writer's log.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
 use super::SemanticEdgeLedgerEvent;
+
+/// The committed lines of a ledger, each with its number. The unterminated
+/// final line (the last split element when the contents do not end in a
+/// newline) is an uncommitted append.
+fn committed_lines(contents: &str) -> impl Iterator<Item = (usize, &str)> {
+    let committed = contents.rfind('\n').map_or("", |end| &contents[..end]);
+    committed
+        .split('\n')
+        .enumerate()
+        .map(|(index, line)| (index + 1, line.trim()))
+        .filter(|(_, line)| !line.is_empty())
+}
 
 /// Read every terminated line (the missing-file decision at the open: no
 /// check-then-read window). A torn final line is skipped; an interior
@@ -28,29 +44,59 @@ pub(super) fn read_events(path: &Path) -> std::io::Result<Option<Vec<SemanticEdg
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let ends_with_newline = contents.last() == Some(&b'\n');
-    let lines = String::from_utf8_lossy(&contents);
-    let lines = lines.split('\n').collect::<Vec<_>>();
+    let contents = String::from_utf8_lossy(&contents);
     let mut events = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // The unterminated final line (the last split element when the
-        // contents do not end in a newline): an uncommitted append.
-        if index == lines.len() - 1 && !ends_with_newline {
-            continue;
-        }
+    for (number, line) in committed_lines(&contents) {
         let event: SemanticEdgeLedgerEvent = serde_json::from_str(line).map_err(|error| {
             std::io::Error::other(format!(
-                "corrupt semantic-edge ledger line {}: {error}",
-                index + 1
+                "corrupt semantic-edge ledger line {number}: {error}"
             ))
         })?;
         events.push(event);
     }
     Ok(Some(events))
+}
+
+/// What says whose event a line is: its session, or for the event that ends
+/// a request or a compaction, the id its start gave it.
+#[derive(Deserialize)]
+struct EventOwner {
+    #[serde(rename = "session_id")]
+    session: Option<String>,
+    #[serde(rename = "request_id")]
+    request: Option<String>,
+    #[serde(rename = "compaction_id")]
+    compaction: Option<String>,
+}
+
+/// The lines of `session_id`'s own events as written, so an event this build
+/// does not know keeps its fields. A ledger can hold several sessions: one
+/// that replaces a spawned child's may record beside it. A missing or corrupt
+/// ledger has no lines.
+pub(super) fn read_session_lines(path: &Path, session_id: &str) -> Vec<Box<RawValue>> {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut started = HashSet::new();
+    let mut lines = Vec::new();
+    for (_, line) in committed_lines(&contents) {
+        let (Ok(raw), Ok(owner)) = (
+            serde_json::from_str(line),
+            serde_json::from_str::<EventOwner>(line),
+        ) else {
+            return Vec::new();
+        };
+        let ids = [owner.request, owner.compaction];
+        let own = match owner.session {
+            Some(owner) => owner == session_id,
+            None => ids.iter().flatten().any(|id| started.contains(id)),
+        };
+        if own {
+            started.extend(ids.into_iter().flatten());
+            lines.push(raw);
+        }
+    }
+    lines
 }
 
 /// Append one event as a single `O_APPEND` write, repairing a torn tail

@@ -454,13 +454,15 @@ impl AgentSession {
         let agent_dir = self.agent_dir.clone();
         let auxiliary = self.auxiliary_model.clone();
         let usage_store = self.usage_store.clone();
+        let recorder = self.semantic_edges();
         let Ok(stores) = self.refinement_stores() else {
             return tokio::spawn(async { Err(refine::refinement_stores_missing_error()) });
         };
         tokio::spawn(async move {
             let session_id = session.lock().await.get_session_id().to_string();
             let refiner =
-                refine::session_refiner_call(auxiliary, &model, api_key, session_id).await?;
+                refine::session_refiner_call(auxiliary, &model, api_key, session_id, recorder)
+                    .await?;
             let refiner =
                 refine::recorded_refiner_call(refiner, "refine", session.clone(), usage_store);
             refine::run_refinement(

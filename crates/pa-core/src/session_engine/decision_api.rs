@@ -18,6 +18,7 @@ use anyhow::{anyhow, bail};
 use pa_types::ai::{ModelInput, StopReason};
 use serde_json::{json, Value};
 
+use super::semantic_edges::{side_request_headers, RequestPurpose, SemanticEdgeRecorder};
 use crate::models::{find_exact_model_reference_match, ModelRegistry};
 
 /// The default decision instructions (the choice question's default).
@@ -484,6 +485,7 @@ pub struct ServedDecision {
 async fn serve_decision(
     resolved: &ResolvedDecisionModel,
     request: &DecisionRequest,
+    recorder: Option<&SemanticEdgeRecorder>,
 ) -> anyhow::Result<ServedDecision> {
     // One wall-clock budget for the whole call: the auth resolution and
     // the completion share this deadline, so a slow credential phase
@@ -493,7 +495,8 @@ async fn serve_decision(
     // This call's credential, resolved at request time: the model
     // selection stays cached for the engine's lifetime, the auth does
     // not.
-    let auth = resolved.resolve_request_auth(deadline).await?;
+    let mut auth = resolved.resolve_request_auth(deadline).await?;
+    auth.headers = side_request_headers(recorder, RequestPurpose::Decision, auth.headers);
     if resolved.model.api == SYSTEMONE_API {
         return serve_systemone(resolved, &auth, deadline, request).await;
     }
@@ -703,7 +706,8 @@ pub fn decision_model_selector(cwd: &Path, agent_dir: &Path) -> Result<String, S
 /// validate the request body, then run one provider completion. The
 /// decision engine resolves the model selection once at start and passes
 /// it here; the request auth is resolved again for every call, so an
-/// expired credential never replays the engine-start key.
+/// expired credential never replays the engine-start key. `recorder` is the
+/// decision child's, which gives the call its request id.
 ///
 /// # Errors
 ///
@@ -711,6 +715,7 @@ pub fn decision_model_selector(cwd: &Path, agent_dir: &Path) -> Result<String, S
 pub async fn serve_decision_request(
     request: Value,
     resolved: &ResolvedDecisionModel,
+    recorder: Option<&SemanticEdgeRecorder>,
 ) -> anyhow::Result<ServedDecision> {
     let Value::Object(request) = request else {
         bail!("a decision request needs a request object");
@@ -726,19 +731,20 @@ pub async fn serve_decision_request(
             resolved.label()
         );
     }
-    serve_decision(resolved, &request).await
+    serve_decision(resolved, &request, recorder).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_engine::semantic_edges::SemanticEdgeIdentity;
     use serde_json::json;
     use std::path::Path;
 
     /// Serve one decision synchronously over the fixture dirs.
     async fn decide(request: Value, dir: &Path) -> anyhow::Result<ServedDecision> {
         let resolved = resolve_decision_model(dir, dir).map_err(anyhow::Error::msg)?;
-        serve_decision_request(request, &resolved).await
+        serve_decision_request(request, &resolved, None).await
     }
 
     /// A fixture agent dir: settings.json naming the decision model and a
@@ -930,7 +936,7 @@ mod tests {
         let request = json!({ "state": {}, "questions": { "action": {
             "type": "choice", "criteria": { "left": "go left", "right": "go right" }
         } }, "images": [ "data:image/png;base64,AA==" ] });
-        let error = serve_decision_request(request, &resolved)
+        let error = serve_decision_request(request, &resolved, None)
             .await
             .unwrap_err()
             .to_string();
@@ -985,7 +991,7 @@ mod tests {
         // The engine resolves the model ONCE; both decisions serve
         // through the same resolved model, the engine-lifetime shape.
         let resolved = resolve_decision_model(dir.path(), dir.path()).unwrap();
-        serve_decision_request(request.clone(), &resolved)
+        serve_decision_request(request.clone(), &resolved, None)
             .await
             .unwrap();
         // Another process stores a key for the provider between the two
@@ -996,7 +1002,9 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        serve_decision_request(request, &resolved).await.unwrap();
+        serve_decision_request(request, &resolved, None)
+            .await
+            .unwrap();
         // The faux provider records the api key each decision sent.
         assert_eq!(
             registration.received_api_keys(),
@@ -1258,14 +1266,6 @@ mod tests {
                         break (head.to_string(), body.to_string());
                     }
                 };
-                let authorization = head
-                    .lines()
-                    .find_map(|line| {
-                        let line = line.to_ascii_lowercase();
-                        line.strip_prefix("authorization:")
-                            .map(|v| v.trim().to_string())
-                    })
-                    .unwrap_or_default();
                 let request_line = head.lines().next().unwrap_or_default().split(' ');
                 let path = request_line
                     .into_iter()
@@ -1274,7 +1274,7 @@ mod tests {
                     .to_string();
                 seen.lock().unwrap().push((
                     path,
-                    authorization,
+                    head.to_ascii_lowercase(),
                     serde_json::from_str(&body).unwrap_or(Value::Null),
                 ));
                 let reply = reply.to_string();
@@ -1354,7 +1354,16 @@ mod tests {
         let request = json!({ "state": {"observation": 1}, "questions": { "action": {
             "type": "choice", "criteria": {"left": "go left", "right": "go right"}
         } }, "images": ["data:image/png;base64,AA=="] });
-        let answer = decide(request, dir.path()).await.unwrap();
+        let recorder = SemanticEdgeRecorder::open(SemanticEdgeIdentity {
+            session_id: "decision-child".to_string(),
+            ledger_path: None,
+            parent_session_id: None,
+            spawned_by_request_id: Some("parent-request".to_string()),
+        });
+        let resolved = resolve_decision_model(dir.path(), dir.path()).unwrap();
+        let answer = serve_decision_request(request, &resolved, Some(&recorder))
+            .await
+            .unwrap();
         assert_eq!(answer.action["choice"], "left", "{answer:?}");
         // The endpoint's two token counts map into the typed Usage the
         // cost ledger bills (the raw shape parses as no usage, so every
@@ -1372,7 +1381,18 @@ mod tests {
         let requests = seen.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].0, "/systemone");
-        assert_eq!(requests[0].1, "bearer fixture-key");
+        for header in [
+            "authorization: bearer fixture-key",
+            "x-acp-agent-session-id: decision-child",
+            "x-acp-spawned-by-request-id: parent-request",
+            "x-acp-request-purpose: decision",
+        ] {
+            assert!(
+                requests[0].1.contains(header),
+                "{header}: {}",
+                requests[0].1
+            );
+        }
         let body = &requests[0].2;
         assert_eq!(body["model"], "systemone-model");
         assert_eq!(
