@@ -103,17 +103,6 @@ fn worker_journal_batched_checkpoint_matches_sequential_form() {
             std::slice::from_ref(&item),
             &[],
             false,
-        )
-        .unwrap();
-    batched
-        .record_queue_checkpoint(
-            "s1",
-            "sess1",
-            Some("/a.jsonl"),
-            false,
-            "turn_end",
-            &[],
-            &[],
             false,
         )
         .unwrap();
@@ -126,6 +115,20 @@ fn worker_journal_batched_checkpoint_matches_sequential_form() {
             "turn_end",
             &[],
             &[],
+            false,
+            false,
+        )
+        .unwrap();
+    batched
+        .record_queue_checkpoint(
+            "s1",
+            "sess1",
+            Some("/a.jsonl"),
+            false,
+            "turn_end",
+            &[],
+            &[],
+            false,
             false,
         )
         .unwrap();
@@ -178,6 +181,7 @@ fn worker_journal_batched_checkpoint_is_all_or_nothing() {
         "prompt_accepted",
         &[],
         &[],
+        false,
         false,
     );
     assert!(result.is_err());
@@ -253,6 +257,7 @@ fn worker_journal_batched_settle_compacts_and_restores() {
             std::slice::from_ref(&item),
             &[],
             false,
+            false,
         )
         .unwrap();
     journal
@@ -264,6 +269,7 @@ fn worker_journal_batched_settle_compacts_and_restores() {
             "turn_end",
             &[],
             &[],
+            false,
             false,
         )
         .unwrap();
@@ -278,6 +284,7 @@ fn worker_journal_batched_settle_compacts_and_restores() {
             std::slice::from_ref(&item),
             &[],
             false,
+            false,
         )
         .unwrap();
     let after_second_admission = fs::read_to_string(&path).unwrap().lines().count();
@@ -290,6 +297,7 @@ fn worker_journal_batched_settle_compacts_and_restores() {
             "turn_end",
             &[],
             &[],
+            false,
             false,
         )
         .unwrap();
@@ -333,14 +341,35 @@ fn worker_journal_unchanged_verdict_does_not_compact() {
             &[],
             &[],
             false,
+            false,
         )
         .unwrap();
     journal
-        .record_queue_checkpoint("s1", "sess1", None, false, "turn_end", &[], &[], false)
+        .record_queue_checkpoint(
+            "s1",
+            "sess1",
+            None,
+            false,
+            "turn_end",
+            &[],
+            &[],
+            false,
+            false,
+        )
         .unwrap();
     let lines_after_settle = fs::read_to_string(&path).unwrap().lines().count();
     journal
-        .record_queue_checkpoint("s1", "sess1", None, false, "turn_end", &[], &[], false)
+        .record_queue_checkpoint(
+            "s1",
+            "sess1",
+            None,
+            false,
+            "turn_end",
+            &[],
+            &[],
+            false,
+            false,
+        )
         .unwrap();
     let lines_after_unchanged = fs::read_to_string(&path).unwrap().lines().count();
     assert_eq!(lines_after_unchanged, lines_after_settle + 1);
@@ -381,6 +410,7 @@ fn worker_journal_open_skips_torn_utf8_tail() {
             std::slice::from_ref(&item),
             &[],
             /*suspended*/ false,
+            false,
         )
         .unwrap();
     let whole = serde_json::to_string(&WorkerRecoveryRecord {

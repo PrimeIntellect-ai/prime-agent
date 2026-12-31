@@ -82,15 +82,29 @@ impl TurnRunner {
                     inbox_hold = Some(due);
                     None
                 } else if core.steering.front().is_some() {
-                    Some((
-                        Lane::Steering,
-                        self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline),
-                    ))
+                    let picked = self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline);
+                    if picked.len() > 1 {
+                        core.unaccepted_turn_tail = Some((
+                            Lane::Steering,
+                            crate::worker::queue::queue_item_records(&picked)
+                                .into_iter()
+                                .map(Some)
+                                .collect(),
+                        ));
+                    }
+                    Some((Lane::Steering, picked))
                 } else if core.follow_up.front().is_some() {
-                    Some((
-                        Lane::FollowUp,
-                        self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline),
-                    ))
+                    let picked = self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline);
+                    if picked.len() > 1 {
+                        core.unaccepted_turn_tail = Some((
+                            Lane::FollowUp,
+                            crate::worker::queue::queue_item_records(&picked)
+                                .into_iter()
+                                .map(Some)
+                                .collect(),
+                        ));
+                    }
+                    Some((Lane::FollowUp, picked))
                 } else {
                     core.busy = false;
                     None
@@ -219,6 +233,8 @@ impl TurnRunner {
         let events = self.events.clone();
         let turn_coalescer = Arc::clone(&coalescer);
         let herdr = std::sync::Arc::clone(&self.herdr);
+        let turn_recovery = std::sync::Arc::clone(&self.recovery);
+        let turn_core = Arc::clone(&self.core);
         let agent_dir = crate::paths::agent_dir().unwrap_or_default();
         // Own engine clone, fenced on the session identity it serviced:
         // a branch move or replacement swaps the store mid-review.
@@ -273,8 +289,9 @@ impl TurnRunner {
         // A plain prompt's accepted rows are the core's admitted user rows, so
         // a notice row emitted before admission must not take a slot. An
         // injected row or a session command's echo row is a host custom row.
-        let custom_accepted_row = request.custom_message.is_some()
-            || crate::session_commands::parse_prompt_session_command(&request.message).is_some();
+        let is_session_command =
+            crate::session_commands::parse_prompt_session_command(&request.message).is_some();
+        let custom_accepted_row = request.custom_message.is_some() || is_session_command;
         // The arrival row's accepted transcript row consumes what it shows.
         let arrival_row = items
             .iter()
@@ -306,6 +323,9 @@ impl TurnRunner {
                     herdr_run_end_seen: &herdr_run_end_seen,
                     batch_len,
                     custom_accepted_row,
+                    is_session_command,
+                    turn_recovery: &turn_recovery,
+                    turn_core: &turn_core,
                     arrival_row,
                     inbox_arrivals: &inbox_arrivals,
                     inbox: &inbox,
@@ -512,6 +532,8 @@ impl TurnRunner {
             settle_engine.clear_progress_note();
         }
         core.busy = false;
+        core.turn_started = false;
+        core.unaccepted_turn_tail = None;
         core.active_action = None;
         core.running_admission_ids.clear();
         more_queued

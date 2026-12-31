@@ -641,3 +641,236 @@ async fn a_prompt_ahead_of_a_background_row_acks_after_its_agent_start() {
         "the ack waits for its run's agent_start: {before_ack:?}"
     );
 }
+
+#[test]
+fn crash_after_turn_started_restores_continuation_prompt_and_preserves_unstarted_queue() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("crash-started.recovery.jsonl");
+
+    {
+        let mut journal = WorkerRecoveryJournal::open(&path).expect("open journal");
+        let prompt1 = crate::journal::WorkerQueueItemRecord {
+            message: "run side-effect tool once".to_string(),
+            priority: Some(QueuePriority::Human),
+            preview: None,
+            custom_message: None,
+            queue_key: None,
+            queue_visible: true,
+            policy: "queued".to_string(),
+            forced_batch: false,
+            images: Vec::new(),
+        };
+        let prompt2 = crate::journal::WorkerQueueItemRecord {
+            message: "unstarted queued follow-up".to_string(),
+            priority: Some(QueuePriority::Human),
+            preview: None,
+            custom_message: None,
+            queue_key: None,
+            queue_visible: true,
+            policy: "queued".to_string(),
+            forced_batch: false,
+            images: Vec::new(),
+        };
+        journal
+            .record_queue_checkpoint(
+                "s-crash",
+                "sess-1",
+                None,
+                true,
+                "prompt_accepted",
+                &[prompt1],
+                &[],
+                false,
+                false,
+            )
+            .expect("admit prompt1");
+        journal
+            .record_queue_checkpoint(
+                "s-crash",
+                "sess-1",
+                None,
+                true,
+                "turn_started",
+                &[],
+                &[],
+                false,
+                true,
+            )
+            .expect("turn started");
+        journal
+            .record_queue_checkpoint(
+                "s-crash",
+                "sess-1",
+                None,
+                true,
+                "prompt_accepted",
+                &[prompt2],
+                &[],
+                false,
+                true,
+            )
+            .expect("admit prompt2 while turn running");
+    }
+
+    let reopened = WorkerRecoveryJournal::open(&path).expect("reopen journal");
+    let (steering, follow_up, suspended) = restore_queue_snapshot(&reopened, "s-crash");
+    assert!(!suspended);
+    assert!(follow_up.is_empty());
+    let messages: Vec<&str> = steering.iter().map(|item| item.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        vec![
+            crate::update_restore::UPDATE_RESTART_CONTINUATION_PROMPT,
+            "unstarted queued follow-up",
+        ]
+    );
+    assert_eq!(steering[0].policy, TurnPolicy::Direct);
+    assert!(!steering[0].queue_visible);
+    assert_eq!(steering[1].policy, TurnPolicy::Queued);
+}
+
+#[test]
+fn crash_before_turn_started_replays_original_unstarted_prompt_verbatim() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("crash-unstarted.recovery.jsonl");
+    {
+        let mut journal = WorkerRecoveryJournal::open(&path).expect("open journal");
+        let prompt1 = crate::journal::WorkerQueueItemRecord {
+            message: "never started prompt".to_string(),
+            priority: Some(QueuePriority::Human),
+            preview: None,
+            custom_message: None,
+            queue_key: None,
+            queue_visible: true,
+            policy: "queued".to_string(),
+            forced_batch: false,
+            images: Vec::new(),
+        };
+        journal
+            .record_queue_checkpoint(
+                "s-unstarted",
+                "sess-2",
+                None,
+                true,
+                "prompt_accepted",
+                &[prompt1],
+                &[],
+                false,
+                false,
+            )
+            .expect("admit prompt");
+    }
+
+    let reopened = WorkerRecoveryJournal::open(&path).expect("reopen journal");
+    let (steering, follow_up, _) = restore_queue_snapshot(&reopened, "s-unstarted");
+    assert!(follow_up.is_empty());
+    assert_eq!(steering.len(), 1);
+    assert_eq!(steering[0].message, "never started prompt");
+}
+
+#[test]
+fn settled_turn_clears_turn_started_recovery_marker() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("settled.recovery.jsonl");
+    {
+        let mut journal = WorkerRecoveryJournal::open(&path).expect("open journal");
+        journal
+            .record_queue_checkpoint(
+                "s-settled",
+                "sess-3",
+                None,
+                true,
+                "turn_started",
+                &[],
+                &[],
+                false,
+                true,
+            )
+            .expect("turn started");
+        journal
+            .record_queue_checkpoint(
+                "s-settled",
+                "sess-3",
+                None,
+                false,
+                "turn_end",
+                &[],
+                &[],
+                false,
+                false,
+            )
+            .expect("settle");
+    }
+
+    let reopened = WorkerRecoveryJournal::open(&path).expect("reopen journal");
+    let (steering, follow_up, _) = restore_queue_snapshot(&reopened, "s-settled");
+    assert!(steering.is_empty());
+    assert!(follow_up.is_empty());
+}
+
+#[test]
+fn mid_turn_settle_checkpoint_and_queue_snapshot_preserve_turn_started() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("mid-turn-settle.recovery.jsonl");
+    let recovery = std::sync::Mutex::new(Some(
+        WorkerRecoveryJournal::open(&path).expect("open journal"),
+    ));
+    let mut core =
+        crate::worker::SessionCore::test_core(None, dir.path().to_string_lossy().into_owned());
+    core.active_session_id = "s-mid".to_string();
+    core.busy = true;
+    core.turn_started = true;
+    core.unaccepted_turn_tail = Some((
+        crate::worker::Lane::Steering,
+        vec![Some(crate::journal::WorkerQueueItemRecord {
+            message: "unaccepted batch tail".to_string(),
+            priority: Some(QueuePriority::Human),
+            preview: None,
+            custom_message: None,
+            queue_key: None,
+            queue_visible: true,
+            policy: "queued".to_string(),
+            forced_batch: false,
+            images: Vec::new(),
+        })],
+    ));
+    let core_lock = std::sync::Mutex::new(core);
+
+    crate::worker::checkpoint_queue_recovery(
+        &recovery,
+        &core_lock,
+        crate::worker::QueueCheckpoint::Admitted {
+            operation: "turn_started",
+        },
+    );
+    // Simulate mid-turn queue withdrawal / edit calling QueueCheckpoint::Settle while turn_in_flight=true.
+    crate::worker::checkpoint_queue_recovery(
+        &recovery,
+        &core_lock,
+        crate::worker::QueueCheckpoint::Settle {
+            operation: "queue_edit",
+        },
+    );
+    // Simulate mid-turn update_snapshot calling record_queue_snapshot with current queue_lanes(&core).
+    let lanes = crate::worker::queue_lanes(&core_lock.lock().unwrap());
+    recovery
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .record_queue_snapshot("s-mid", &lanes.steering, &lanes.follow_up, false)
+        .expect("record queue snapshot");
+    drop(recovery);
+
+    let reopened = WorkerRecoveryJournal::open(&path).expect("reopen journal");
+    let (steering, follow_up, _) = restore_queue_snapshot(&reopened, "s-mid");
+    assert!(follow_up.is_empty());
+    let messages: Vec<&str> = steering.iter().map(|item| item.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        vec![
+            crate::update_restore::UPDATE_RESTART_CONTINUATION_PROMPT,
+            "unaccepted batch tail",
+        ]
+    );
+}
