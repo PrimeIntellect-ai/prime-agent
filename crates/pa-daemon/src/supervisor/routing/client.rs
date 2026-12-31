@@ -308,7 +308,10 @@ impl Supervisor {
                 if crate::supervisor::worker_lifecycle::worker_process_gone(pid, start_id).await {
                     let child_descriptor = resident.descriptor.lock().await.clone();
                     let _ = self.finish_plain_kill_stop(&resident, rest).await;
-                    if !rest.contains_key("rlmLedgerDelete") {
+                    if (!rest.contains_key("rlmLedgerDelete")
+                        && !rest.contains_key("rlmCloseReason")
+                        && !rest.contains_key("rlmParentOwnedKill"))
+                    {
                         self.notify_parent_of_child_termination(
                             &child_descriptor,
                             "exited",
@@ -639,7 +642,10 @@ impl Supervisor {
                     if plain_kill {
                         let child_descriptor = resident.descriptor.lock().await.clone();
                         let _ = self.finish_plain_kill_stop(&resident, rest).await;
-                        if !rest.contains_key("rlmLedgerDelete") {
+                        if (!rest.contains_key("rlmLedgerDelete")
+                            && !rest.contains_key("rlmCloseReason")
+                            && !rest.contains_key("rlmParentOwnedKill"))
+                        {
                             self.notify_parent_of_child_termination(
                                 &child_descriptor,
                                 "exited",
@@ -724,7 +730,10 @@ impl Supervisor {
                             crate::supervisor::worker_lifecycle::worker_process_gone(pid, start_id)
                                 .await;
                         let stopped = self.finish_plain_kill_stop(&resident, rest).await;
-                        if (stopped || worker_already_gone) && !rest.contains_key("rlmLedgerDelete")
+                        if (stopped || worker_already_gone)
+                            && (!rest.contains_key("rlmLedgerDelete")
+                                && !rest.contains_key("rlmCloseReason")
+                                && !rest.contains_key("rlmParentOwnedKill"))
                         {
                             self.notify_parent_of_child_termination(
                                 &child_descriptor,

@@ -158,44 +158,65 @@ impl Supervisor {
         let Some(info) = child_termination_target(child_descriptor) else {
             return;
         };
-        if let Some(child_dir) = info.child_session_dir.clone() {
+        let parent = if parent_is_alive {
+            self.registry
+                .resolve(&info.parent_active_session_id)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        if let Some(parent) = parent {
+            let supervisor = Arc::clone(self);
+            let child_dir = info.child_session_dir.clone();
             let child_id = info.child_id.clone();
             let reason_disk = reason.clone();
+            let payload = json!({
+                "childId": info.child_id,
+                "activeSessionId": info.child_active_session_id,
+                "sessionName": info.session_name,
+                "kind": kind,
+                "reason": reason,
+            });
+            tokio::spawn(async move {
+                let delivered = supervisor
+                    .route_command_typed(
+                        &parent,
+                        "worker_child_terminated",
+                        payload,
+                        ROUTE_TIMEOUT_MS,
+                        RouteAdmission::SupervisorInternal,
+                    )
+                    .await
+                    .is_ok_and(|response| response.success);
+                if !delivered {
+                    if let Some(child_dir) = child_dir {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = crate::rlm_ledger::record_rlm_subagent_display_error(
+                                std::path::Path::new(&child_dir),
+                                &child_id,
+                                &reason_disk,
+                                Some(kind),
+                            );
+                        })
+                        .await;
+                    }
+                }
+            });
+            return;
+        }
+        if let Some(child_dir) = info.child_session_dir {
+            let child_id = info.child_id;
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = crate::rlm_ledger::record_rlm_subagent_display_error(
                     std::path::Path::new(&child_dir),
                     &child_id,
-                    &reason_disk,
+                    &reason,
                     Some(kind),
                 );
             })
             .await;
         }
-        if !parent_is_alive {
-            return;
-        }
-        let Ok(parent) = self.registry.resolve(&info.parent_active_session_id).await else {
-            return;
-        };
-        let supervisor = Arc::clone(self);
-        let payload = json!({
-            "childId": info.child_id,
-            "activeSessionId": info.child_active_session_id,
-            "sessionName": info.session_name,
-            "kind": kind,
-            "reason": reason,
-        });
-        tokio::spawn(async move {
-            let _ = supervisor
-                .route_command_typed(
-                    &parent,
-                    "worker_child_terminated",
-                    payload,
-                    ROUTE_TIMEOUT_MS,
-                    RouteAdmission::SupervisorInternal,
-                )
-                .await;
-        });
     }
 
     async fn resident_children_of(&self, parent: &Arc<ResidentWorker>) -> Vec<Arc<ResidentWorker>> {

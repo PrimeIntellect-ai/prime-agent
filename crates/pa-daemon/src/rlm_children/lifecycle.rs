@@ -357,6 +357,7 @@ impl SupervisorChildSessionsInner {
         reason: ChildCloseReason,
     ) -> Result<()> {
         let mut rest = serde_json::Map::new();
+        rest.insert("rlmParentOwnedKill".to_string(), json!(true));
         if let Some(marker) = reason.wire_marker() {
             rest.insert("rlmCloseReason".to_string(), json!(marker));
         }
