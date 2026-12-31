@@ -83,7 +83,7 @@ impl TurnRunner {
                     None
                 } else if core.steering.front().is_some() {
                     let picked = self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline);
-                    if picked.len() > 1 {
+                    if !picked.is_empty() {
                         core.unaccepted_turn_tail = Some((
                             Lane::Steering,
                             crate::worker::queue::queue_item_records(&picked)
@@ -95,7 +95,7 @@ impl TurnRunner {
                     Some((Lane::Steering, picked))
                 } else if core.follow_up.front().is_some() {
                     let picked = self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline);
-                    if picked.len() > 1 {
+                    if !picked.is_empty() {
                         core.unaccepted_turn_tail = Some((
                             Lane::FollowUp,
                             crate::worker::queue::queue_item_records(&picked)
