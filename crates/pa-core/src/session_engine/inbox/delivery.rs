@@ -5,6 +5,11 @@ use serde_json::{json, Map, Value};
 
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 use pa_types::ai::UserContent;
+// The notice rows' wire vocabulary — the customType, the notice-class
+// words, and the sender identity — lives in `pa_types::inbox_notice`: ONE
+// definition the daemon's queue lanes and the TUI's decode import too
+// (the TUI cannot import the session engine, so a twin constant would
+// drift silently); this module keeps only its own private use.
 use pa_types::inbox_notice::{
     inbox_class_for_custom_type, INBOX_CLASS_BASH_DONE, INBOX_CLASS_CHILD_EXITED,
     INBOX_CLASS_CHILD_FAILED, INBOX_CLASS_HEARTBEAT, INBOX_NOTICE_CUSTOM_TYPE, INBOX_NOTICE_SENDER,

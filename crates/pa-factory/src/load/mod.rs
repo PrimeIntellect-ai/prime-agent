@@ -130,7 +130,7 @@ fn parse_machine(source: FileSource<'_>, text: &str) -> Result<Machine, Vec<Diag
     }
 }
 
-pub(super) fn line_suffix(text: &str, span: Option<std::ops::Range<usize>>) -> String {
+fn line_suffix(text: &str, span: Option<std::ops::Range<usize>>) -> String {
     span.map_or_else(String::new, |span| {
         let line = text[..span.start.min(text.len())].matches('\n').count() + 1;
         format!(" (line {line})")
