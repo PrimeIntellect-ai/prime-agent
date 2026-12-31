@@ -139,6 +139,7 @@ impl AgentSessionEngine {
             kernel_notice_sink: std::sync::Mutex::new(None),
             cell_wake: std::sync::Arc::new(pa_core::kernel::cell_wake::CellWake::new()),
             bash_consumed_sink: std::sync::Mutex::new(None),
+            background_work_settled_sink: std::sync::Mutex::new(None),
             inbox: std::sync::Mutex::new(None),
             inbox_read_hook: std::sync::Mutex::new(None),
             inbox_router: std::sync::Arc::new(
@@ -1181,9 +1182,15 @@ impl AgentSessionEngine {
             .lock()
             .expect("progress note emit lock")
             .clone();
-        // The kernel's last live background `bash()` handle settling
-        // (or a mid-run teardown) retries the owed continuations. No
-        // registered arc wires nothing.
+        // A live background `bash()` handle settling (or a mid-run
+        // teardown) retries the owed continuations and wakes
+        // the worker's turn runner for a held wake row. No registered arc
+        // wires nothing.
+        let settled_sink = self
+            .background_work_settled_sink
+            .lock()
+            .expect("background work settled sink lock")
+            .clone();
         let on_background_work_settled = self
             .self_weak
             .lock()
@@ -1200,6 +1207,9 @@ impl AgentSessionEngine {
                         // TUI drops a stale "working" status when no
                         // wake turn follows the completion.
                         engine.fire_roster_push_hook();
+                    }
+                    if let Some(sink) = &settled_sink {
+                        sink();
                     }
                 }) as pa_core::kernel::shared::BackgroundWorkSettledCallback
             });
