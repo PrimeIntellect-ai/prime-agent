@@ -1,15 +1,8 @@
-//! The structural check of a factory JSON spec (machine form, or dag sugar
-//! that compiles to it). This is the one validator: harness writes, run
-//! starts, the machine library, and `factory import` all ask it. Error
-//! sentences render values the way the runtime always printed them (Python
-//! `repr`), so they read the same in every surface.
-
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 
-use crate::limits::check_spec_limits;
+use super::{py_repr, py_str};
 
 const FAILURE_POLICIES: [&str; 3] = ["fail_fast", "continue", "escalate"];
 const PORT_TYPES: [&str; 2] = ["text", "json"];
@@ -19,99 +12,6 @@ const GUARD_OPS: [&str; 8] = ["eq", "ne", "gt", "gte", "lt", "lte", "exists", "c
 const SUBAGENT_NAME_MAX_LENGTH: usize = 64;
 /// Nesting bound on one guard comparison value (`when.value`).
 const MAX_GUARD_VALUE_DEPTH: usize = 256;
-
-/// Every structural problem of a factory spec, then its numeric limits;
-/// empty when the spec is valid.
-#[must_use]
-pub fn check_spec(spec: &Value) -> Vec<String> {
-    let mut errors = check_structure(spec);
-    errors.extend(check_spec_limits(spec));
-    errors
-}
-
-/// The structural rules alone (the form, states, ports, guards, joins).
-fn check_structure(spec: &Value) -> Vec<String> {
-    let Some(object) = spec.as_object() else {
-        return vec!["factory dag must be a JSON object".to_string()];
-    };
-    let machine_form = object.contains_key("states") || object.contains_key("transitions");
-    if machine_form && object.contains_key("nodes") {
-        return vec!["pass either dag or machine form, not both".to_string()];
-    }
-    if machine_form {
-        return check_machine(spec);
-    }
-    match compile_dag(object) {
-        Ok(machine) => check_machine(&machine),
-        Err(errors) => errors,
-    }
-}
-
-/// Python's `repr` of a JSON value, the form every error sentence uses.
-#[must_use]
-pub fn py_repr(value: &Value) -> String {
-    match value {
-        Value::Null => "None".to_string(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
-        Value::Number(number) => match (number.as_i64(), number.as_u64(), number.as_f64()) {
-            (Some(int), _, _) => int.to_string(),
-            (None, Some(int), _) => int.to_string(),
-            (_, _, Some(float)) => py_float(float),
-            _ => number.to_string(),
-        },
-        Value::String(text) => py_str(text),
-        Value::Array(items) => format!(
-            "[{}]",
-            items.iter().map(py_repr).collect::<Vec<_>>().join(", ")
-        ),
-        Value::Object(map) => format!(
-            "{{{}}}",
-            map.iter()
-                .map(|(key, item)| format!("{}: {}", py_str(key), py_repr(item)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
-
-fn py_float(float: f64) -> String {
-    let text = format!("{float:?}");
-    match text.split_once('e') {
-        Some((mantissa, exponent)) if !exponent.starts_with('-') => {
-            format!("{mantissa}e+{exponent}")
-        }
-        _ => text,
-    }
-}
-
-fn py_str(text: &str) -> String {
-    let quote = if text.contains('\'') && !text.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push(quote);
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
-}
 
 fn str_list(items: &[&str]) -> String {
     format!(
@@ -124,7 +24,7 @@ fn str_list(items: &[&str]) -> String {
     )
 }
 
-fn nonempty_str(value: Option<&Value>) -> Option<&str> {
+pub(super) fn nonempty_str(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
@@ -179,7 +79,7 @@ fn valid_param_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-fn port_list<'a>(node: &'a Map<String, Value>, key: &str) -> &'a [Value] {
+pub(super) fn port_list<'a>(node: &'a Map<String, Value>, key: &str) -> &'a [Value] {
     node.get(key)
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
@@ -202,15 +102,7 @@ fn declared_port_types(node: &Map<String, Value>, key: &str) -> BTreeMap<String,
     ports
 }
 
-fn input_sources(node: &Map<String, Value>) -> Vec<String> {
-    port_list(node, "inputs")
-        .iter()
-        .filter_map(|input| input.get("from").and_then(Value::as_str))
-        .filter_map(|source| source.split_once('.').map(|(state, _)| state.to_string()))
-        .collect()
-}
-
-fn is_resident(node: &Map<String, Value>) -> bool {
+pub(super) fn is_resident(node: &Map<String, Value>) -> bool {
     node.get("lifecycle").and_then(Value::as_str) == Some("resident")
 }
 
@@ -226,7 +118,10 @@ fn value_is_finite(value: &Value, depth: usize) -> bool {
 }
 
 /// Run-block checks shared by both forms; returns the run budget.
-fn check_run_fields(run: Option<&Map<String, Value>>, errors: &mut Vec<String>) -> Option<u64> {
+pub(super) fn check_run_fields(
+    run: Option<&Map<String, Value>>,
+    errors: &mut Vec<String>,
+) -> Option<u64> {
     let run = run?;
     if run.contains_key("budget_ms") && positive_int(run.get("budget_ms")).is_none() {
         errors.push("run budget_ms must be a positive integer".to_string());
@@ -252,7 +147,7 @@ fn check_run_fields(run: Option<&Map<String, Value>>, errors: &mut Vec<String>) 
     clippy::too_many_lines,
     reason = "one block per state field, in the runtime's order"
 )]
-fn check_state_fields(
+pub(super) fn check_state_fields(
     state: &Map<String, Value>,
     run_budget: Option<u64>,
     states_by_id: &[(String, &Map<String, Value>)],
@@ -650,7 +545,7 @@ fn suffixed_spawn_form(base: &str, candidate: &str) -> bool {
 
 /// Collect the well-formed states by id (first one wins), reporting
 /// malformed and duplicate ids under `list_name[index]`.
-fn states_by_id<'a>(
+pub(super) fn states_by_id<'a>(
     items: &'a [Value],
     list_name: &str,
     noun: &str,
@@ -683,7 +578,7 @@ fn states_by_id<'a>(
     clippy::too_many_lines,
     reason = "the machine rules in the runtime's order"
 )]
-fn check_machine(machine: &Value) -> Vec<String> {
+pub(super) fn check_machine(machine: &Value) -> Vec<String> {
     let Some(machine) = machine.as_object() else {
         return vec!["factory machine must be a JSON object".to_string()];
     };
@@ -922,125 +817,3 @@ fn check_machine(machine: &Value) -> Vec<String> {
     }
     errors
 }
-
-/// Dependency edges of one dag node: `depends_on`, then input sources,
-/// each once.
-fn dag_edges(node: &Map<String, Value>) -> Vec<String> {
-    let mut edges: Vec<String> = Vec::new();
-    for dep in port_list(node, "depends_on") {
-        if let Some(dep) = nonempty_str(Some(dep)) {
-            if !edges.iter().any(|edge| edge == dep) {
-                edges.push(dep.to_string());
-            }
-        }
-    }
-    for source in input_sources(node) {
-        if !edges.contains(&source) {
-            edges.push(source);
-        }
-    }
-    edges
-}
-
-/// Check a dag-form spec and compile it to machine form.
-fn compile_dag(dag: &Map<String, Value>) -> Result<Value, Vec<String>> {
-    let mut errors = Vec::new();
-    let mut run = None;
-    match dag.get("run") {
-        None | Some(Value::Null) => {}
-        Some(Value::Object(object)) => run = Some(object),
-        Some(_) => errors.push("run must be an object".to_string()),
-    }
-    let run_budget = check_run_fields(run, &mut errors);
-    let Some(nodes) = dag.get("nodes").and_then(Value::as_array) else {
-        errors.push("factory dag requires a nodes list".to_string());
-        return Err(errors);
-    };
-    if nodes.is_empty() {
-        errors.push("factory dag must declare at least one node".to_string());
-        return Err(errors);
-    }
-    let by_id = states_by_id(nodes, "nodes", "node", &mut errors);
-    for (node_id, node) in &by_id {
-        check_state_fields(node, run_budget, &by_id, "node", &mut errors);
-        if input_sources(node).iter().any(|source| source == node_id) {
-            errors.push(format!("node {node_id} cannot depend on itself"));
-        }
-        match node.get("depends_on") {
-            None | Some(Value::Null) => {}
-            Some(Value::Array(deps)) => {
-                for dep in deps {
-                    match nonempty_str(Some(dep)) {
-                        None => errors.push(format!(
-                            "node {node_id} depends_on entries must be non-empty node id strings"
-                        )),
-                        Some(dep) if dep == node_id => {
-                            errors.push(format!("node {node_id} cannot depend on itself"));
-                        }
-                        Some(dep) => match by_id.iter().find(|(id, _)| id == dep) {
-                            None => errors.push(format!(
-                                "node {node_id} depends on unknown node {}",
-                                py_str(dep)
-                            )),
-                            Some((_, target)) if is_resident(target) => errors.push(format!(
-                                "node {node_id} cannot depend on resident node {}",
-                                py_str(dep)
-                            )),
-                            Some(_) => {}
-                        },
-                    }
-                }
-            }
-            Some(_) => errors.push(format!(
-                "node {node_id} depends_on must be a list of node ids"
-            )),
-        }
-    }
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-    let mut states = Vec::new();
-    let mut transitions = Vec::new();
-    for node in nodes {
-        let node = node.as_object().expect("checked above");
-        let edges = dag_edges(node);
-        let mut state = Map::new();
-        state.insert("id".to_string(), node["id"].clone());
-        state.insert("entry".to_string(), Value::Bool(edges.is_empty()));
-        state.insert("max_entries".to_string(), Value::from(1));
-        for key in [
-            "subagent",
-            "python",
-            "lifecycle",
-            "budget_ms",
-            "retries",
-            "failure_policy",
-            "inputs",
-            "outputs",
-            "foreach",
-        ] {
-            if let Some(value) = node.get(key) {
-                state.insert(key.to_string(), value.clone());
-            }
-        }
-        states.push(Value::Object(state));
-        if !edges.is_empty() {
-            let from = if edges.len() == 1 {
-                Value::from(edges[0].clone())
-            } else {
-                Value::from(edges)
-            };
-            transitions.push(serde_json::json!({"from": from, "to": node["id"].clone()}));
-        }
-    }
-    let mut machine = Map::new();
-    if let Some(run) = run {
-        machine.insert("run".to_string(), Value::Object(run.clone()));
-    }
-    machine.insert("states".to_string(), Value::Array(states));
-    machine.insert("transitions".to_string(), Value::Array(transitions));
-    Ok(Value::Object(machine))
-}
-
-#[cfg(test)]
-mod tests;
