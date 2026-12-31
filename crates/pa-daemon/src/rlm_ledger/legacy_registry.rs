@@ -107,13 +107,15 @@ pub fn record_rlm_subagent_display_error(
     if display.child_id != child_id
         || matches!(
             display.status.as_str(),
-            "completed" | "deleted" | "cancelled" | "error"
+            "completed" | "deleted" | "cancelled"
         )
     {
         return Ok(false);
     }
+    if display.status != "error" {
+        display.error = Some(error.to_string());
+    }
     display.status = "error".to_string();
-    display.error = Some(error.to_string());
     if let Some(kind) = pending_parent_notice_kind {
         display.pending_parent_notice = true;
         display.pending_parent_notice_kind = Some(kind.to_string());
