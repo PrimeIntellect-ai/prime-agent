@@ -9,7 +9,8 @@ use serde_json::Value;
 
 use crate::agents_view_forest::session_title;
 use crate::agents_view_search::score_search;
-use crate::width::str_width;
+use crate::width::{pad_scalar_cell, str_width};
+pub(crate) use crate::width::{pad_start, truncate_scalar_width as truncate_text};
 
 /// One of the three sections every unified record sorts into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -835,39 +836,13 @@ impl RowLayout {
 }
 
 fn table_cell(value: &str, width: usize) -> String {
-    let truncated = truncate_text(value, width);
-    format!(
-        "{truncated}{}",
-        " ".repeat(width.saturating_sub(str_width(&truncated)))
-    )
-}
-
-/// Hard-truncate to a display width (no ellipsis, TS `truncateToWidth(_, "")`).
-pub(crate) fn truncate_text(value: &str, width: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in value.chars() {
-        let ch_width = crate::width::char_width(ch);
-        if used + ch_width > width {
-            break;
-        }
-        out.push(ch);
-        used += ch_width;
-    }
-    out
+    pad_scalar_cell(value, width)
 }
 
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
-}
-
-pub(crate) fn pad_start(value: &str, width: usize) -> String {
-    format!(
-        "{}{value}",
-        " ".repeat(width.saturating_sub(str_width(value)))
-    )
 }
 
 /// Compute the compact column layout for the rows at `width`.
@@ -883,7 +858,7 @@ pub fn build_layout(rows: &[crate::agents_view_forest::AgentsViewRow], width: us
         if row.kind == crate::agents_view_forest::RowKind::PersistentShell {
             "-".to_string()
         } else {
-            format!("${:.2}", row.cost)
+            crate::fmt::cost_usd_two_decimals(row.cost)
         }
     };
     let cost_width = rows

@@ -2,8 +2,8 @@
 //! over the mounted onboarding screens, and the phase that runs the flow before the session screen.
 
 use super::{
-    mpsc, AgentView, Duration, ExitGuard, Future, Instant, KeybindingsManager, Pin, Renderer,
-    Result, SessionUi, UiInput,
+    mpsc, render_headless_pane, AgentView, Duration, ExitGuard, Future, Instant,
+    KeybindingsManager, Pin, Renderer, Result, SessionUi, UiInput,
 };
 
 /// Persistence for the first-run onboarding answers. The TUI crate owns only the surface; the
@@ -169,7 +169,7 @@ async fn drive_onboarding_pane(
         view.overlay = Some(crate::view::Overlay::Onboarding(screen));
         match drive.renderer {
             Renderer::Terminal { .. } => {
-                if let Some(renderer) = drive.renderer.is_terminal_mut() {
+                if let Some(renderer) = drive.renderer.terminal_mut() {
                     if let Err(error) = crate::app::draw(renderer, view) {
                         // A failed frame ends the pane: end a still-running login flow with it
                         // (the cooperative cancel reaches the blocking login body, so no path
@@ -181,7 +181,7 @@ async fn drive_onboarding_pane(
                     }
                 }
             }
-            Renderer::Headless { .. } => drive.renderer.render_headless_pane(view),
+            Renderer::Headless { .. } => render_headless_pane(drive.renderer, view),
         }
         if drive.renderer.is_terminal() {
             crate::program_status::report(

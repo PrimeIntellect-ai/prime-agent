@@ -40,7 +40,7 @@ mod open_incident;
 mod render;
 #[cfg(test)]
 use render::cell;
-use render::Renderer;
+use render::{draw as draw_renderer, setup as setup_renderer, Renderer};
 
 mod child_state;
 mod content_search;
@@ -955,7 +955,7 @@ async fn run_agents_view_surface(
     // A panic anywhere between the mount below and the deliberate teardown must still hand the
     // terminal back whole (the same unwind-guard contract the session surface arms).
     let _surface_restore = crate::exit_restore::SurfaceRestore::armed();
-    let mut renderer = Renderer::setup(
+    let mut renderer = setup_renderer(
         ui,
         ui_tx.clone(),
         exit_guard.clone(),
@@ -964,7 +964,7 @@ async fn run_agents_view_surface(
     )?;
     // The first frame renders from the live roster the moment the surface mounts: the
     // saved-catalog fetch applies as an input when it lands instead of holding the frame.
-    renderer.draw(&mut mode);
+    draw_renderer(&mut renderer, &mut mode);
     if matches!(renderer, Renderer::Terminal { .. }) {
         crate::program_resume::Target::Agents(&mode.options.cwd).report();
     }
@@ -1570,7 +1570,7 @@ async fn run_agents_view_surface(
             }
         }
         if redraw {
-            renderer.draw(&mut mode);
+            draw_renderer(&mut renderer, &mut mode);
         }
     }
 
@@ -1585,7 +1585,11 @@ async fn run_agents_view_surface(
     }
     // A selection hands the pane to the chat it opened (TS `result.type !== "exit"`);
     // exiting releases the alternate screen.
-    let frames = renderer.finish(mode.opened.is_some());
+    let frames = renderer.finish_agents(if mode.opened.is_some() {
+        crate::surface::TeardownMode::Handoff
+    } else {
+        crate::surface::TeardownMode::Exit
+    });
     // TS `AgentsViewRosterStore.dispose` fires the roster unsubscribe
     // fire-and-forget ("nobody needs the ack"; the supervisor also drops
     // the subscription with the socket), so no handoff ever waits on it.

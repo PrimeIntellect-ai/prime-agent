@@ -312,18 +312,14 @@ impl FactoryCounts {
 /// `app.modal.open` or `app.modal.back` drops that key (a hint never
 /// advertises a key the handler does not take).
 fn drill_keys(kb: &KeybindingsManager) -> (String, String) {
-    let key = |binding: &str, fallback: &str| {
-        kb.first_key(binding)
-            .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
-    };
     let bound = |binding: &str| kb.first_key(binding).map(|key| format_key_text(&key));
     let open = match bound("app.modal.open") {
-        Some(open) => format!("{}/{open}", key("tui.select.confirm", "Enter")),
-        None => key("tui.select.confirm", "Enter"),
+        Some(open) => format!("{}/{open}", kb.display_or("tui.select.confirm", "Enter")),
+        None => kb.display_or("tui.select.confirm", "Enter"),
     };
     let back = match bound("app.modal.back") {
-        Some(back) => format!("{back}/{}", key("tui.select.cancel", "Esc")),
-        None => key("tui.select.cancel", "Esc"),
+        Some(back) => format!("{back}/{}", kb.display_or("tui.select.cancel", "Esc")),
+        None => kb.display_or("tui.select.cancel", "Esc"),
     };
     (open, back)
 }
@@ -1155,14 +1151,7 @@ impl FactoryView {
             if let Some(error) = &self.error {
                 rows.insert(
                     rows.len().saturating_sub(2),
-                    truncate_line(
-                        &vec![
-                            Span::raw("  "),
-                            theme.fg_span(ThemeColor::Error, format!("Error: {error}")),
-                        ],
-                        width,
-                        "",
-                    ),
+                    crate::chrome::error_line(theme, width, error),
                 );
             }
             if rows.len() > self.viewport_rows {
@@ -1224,11 +1213,7 @@ impl FactoryView {
     /// else the keys, with stop/resume only when the selected row offers
     /// them.
     fn hint(&self, kb: &KeybindingsManager) -> (String, ThemeColor) {
-        let key = |binding: &str, fallback: &str| {
-            kb.first_key(binding)
-                .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
-        };
-        let stop_key = key("app.agents.delete", "ctrl+x");
+        let stop_key = kb.display_or("app.agents.delete", "ctrl+x");
         if let Some((armed, _)) = &self.armed {
             return (
                 format!(
@@ -1241,18 +1226,20 @@ impl FactoryView {
         let (open, back) = drill_keys(kb);
         let pages = format!(
             "{}/{}",
-            key("tui.select.pageUp", "PgUp").replace("PageUp", "PgUp"),
-            key("tui.select.pageDown", "PgDn").replace("PageDown", "PgDn"),
+            kb.display_or("tui.select.pageUp", "PgUp")
+                .replace("PageUp", "PgUp"),
+            kb.display_or("tui.select.pageDown", "PgDn")
+                .replace("PageDown", "PgDn"),
         );
         let edges = format!(
             "{}/{}",
-            key("tui.select.top", "Home"),
-            key("tui.select.bottom", "End"),
+            kb.display_or("tui.select.top", "Home"),
+            kb.display_or("tui.select.bottom", "End"),
         );
         let mut parts = vec![format!(
             "{}/{} · {pages}/{edges}",
-            key("tui.select.up", "\u{2191}"),
-            key("tui.select.down", "\u{2193}"),
+            kb.display_or("tui.select.up", "\u{2191}"),
+            kb.display_or("tui.select.down", "\u{2193}"),
         )];
         parts.extend([
             format!("{open} node view"),
@@ -1469,14 +1456,4 @@ impl FactoryView {
     }
 }
 
-/// A compact duration: seconds under a minute, minutes under an hour.
-pub(crate) fn format_duration(ms: u64) -> String {
-    let seconds = ms / 1_000;
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds < 3_600 {
-        format!("{}m{:02}s", seconds / 60, seconds % 60)
-    } else {
-        format!("{}h{:02}m", seconds / 3_600, (seconds % 3_600) / 60)
-    }
-}
+pub(crate) use crate::fmt::duration_hms as format_duration;

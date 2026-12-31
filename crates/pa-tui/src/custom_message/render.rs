@@ -8,8 +8,12 @@ use super::{
 };
 use crate::chat::Detail;
 use crate::theme::{Theme, ThemeColor};
-use crate::width::{pad_line, str_width, truncate_line, wrap_line, wrap_text};
+use crate::width::{pad_line, truncate_line, wrap_line, wrap_text};
+pub(crate) use crate::width::{
+    pad_line_with as pad_with, truncate_plain_with_styled_rules as truncate_text,
+};
 use crate::{Line, Span};
+#[cfg(test)]
 use ratatui::style::Style;
 
 pub(crate) fn spacer() -> Line {
@@ -157,16 +161,6 @@ pub(crate) fn agent_message_body(message: &str, theme: &Theme, width: usize) -> 
         .collect()
 }
 
-/// Plain-text truncate with an explicit ellipsis.
-pub(crate) fn truncate_text(text: &str, width: usize, ellipsis: &str) -> String {
-    let line: Line = vec![Span::raw(text.to_string())];
-    let truncated = truncate_line(&line, width, ellipsis);
-    truncated
-        .iter()
-        .map(|s| s.content.as_str())
-        .collect::<String>()
-}
-
 /// One shell-completion row, standalone form: the header mark, then the
 /// raw content under the branch gutter when expanded.
 pub(crate) fn render_shell_completion(
@@ -198,15 +192,6 @@ pub(crate) fn render_shell_completion(
         out.extend(body);
     }
     out
-}
-
-/// Pad a rendered line to the full width with a base style.
-pub(crate) fn pad_with(mut line: Line, width: usize, base: Style) -> Line {
-    let used: usize = line.iter().map(|s| str_width(&s.content)).sum();
-    if used < width {
-        line.push(Span::styled(" ".repeat(width - used), base));
-    }
-    line
 }
 
 /// One generic custom row: a leading blank, the bold `[<customType>]` label, then the

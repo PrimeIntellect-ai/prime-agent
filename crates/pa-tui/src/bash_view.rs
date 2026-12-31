@@ -494,7 +494,7 @@ impl BashView {
         if height == 0 {
             return BashViewAction::None;
         }
-        let from_end = self.scroll_from_end.min(output.saturating_sub(height));
+        let from_end = crate::view::clamp_scroll(output, height, self.scroll_from_end);
         if delta < 0 {
             if from_end < output.saturating_sub(height) {
                 self.scroll_from_end = from_end + 1;
@@ -600,9 +600,11 @@ impl BashView {
             lines.push(columns.header_row(theme, width));
             let selected = self.selected_index();
             let visible = self.visible_items();
-            let start = selected
-                .saturating_sub(visible / 2)
-                .min(self.activities.len().saturating_sub(visible));
+            let start = crate::view::clamp_scroll(
+                self.activities.len(),
+                visible,
+                selected.saturating_sub(visible / 2),
+            );
             let end = (start + visible).min(self.activities.len());
             for (index, activity) in self.activities[start..end].iter().enumerate() {
                 let is_selected = start + index == selected;
@@ -697,7 +699,8 @@ impl BashView {
             match tail {
                 Some((_, output)) if !output.is_empty() => {
                     let len = output.len();
-                    let from_end = self.scroll_from_end.min(len.saturating_sub(output_rows));
+                    let from_end =
+                        crate::view::clamp_scroll(len, output_rows, self.scroll_from_end);
                     // The `output_rows` window lifted `from_end` lines
                     // off the newest output (0 = newest at the bottom).
                     let window_start = len.saturating_sub(output_rows + from_end);
@@ -769,37 +772,29 @@ impl BashView {
     /// binding drops its key (the hint never advertises a key the handler
     /// does not take).
     fn list_hint(kb: &KeybindingsManager) -> String {
-        let key = |binding: &str, fallback: &str| {
-            kb.first_key(binding)
-                .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
-        };
         let bound = |binding: &str| kb.first_key(binding).map(|key| format_key_text(&key));
         let open = match bound("app.modal.open") {
-            Some(open) => format!("{}/{open}", key("tui.select.confirm", "Enter")),
-            None => key("tui.select.confirm", "Enter"),
+            Some(open) => format!("{}/{open}", kb.display_or("tui.select.confirm", "Enter")),
+            None => kb.display_or("tui.select.confirm", "Enter"),
         };
         let close = match bound("app.modal.back") {
-            Some(back) => format!("{back}/{}", key("tui.select.cancel", "Esc")),
-            None => key("tui.select.cancel", "Esc"),
+            Some(back) => format!("{back}/{}", kb.display_or("tui.select.cancel", "Esc")),
+            None => kb.display_or("tui.select.cancel", "Esc"),
         };
         format!(
             "{}/{} move \u{b7} {open} open \u{b7} {close} close",
-            key("tui.select.up", "\u{2191}"),
-            key("tui.select.down", "\u{2193}"),
+            kb.display_or("tui.select.up", "\u{2191}"),
+            kb.display_or("tui.select.down", "\u{2193}"),
         )
     }
 
     /// The detail pane's bottom hint: the scroll keys, and the run key
     /// only while the open row still offers its cancel action.
     fn detail_hint(&self, kb: &KeybindingsManager) -> String {
-        let key = |binding: &str, fallback: &str| {
-            kb.first_key(binding)
-                .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
-        };
         let up_down = format!(
             "{}/{}",
-            key("tui.select.up", "\u{2191}"),
-            key("tui.select.down", "\u{2193}")
+            kb.display_or("tui.select.up", "\u{2191}"),
+            kb.display_or("tui.select.down", "\u{2193}")
         );
         let running = self
             .detail_id()
@@ -808,15 +803,15 @@ impl BashView {
         if running {
             format!(
                 "{up_down} scroll \u{b7} {} run \u{b7} {} back \u{b7} {} close",
-                key("tui.select.confirm", "Enter"),
-                key("app.modal.back", "\u{2190}"),
-                key("tui.select.cancel", "Esc"),
+                kb.display_or("tui.select.confirm", "Enter"),
+                kb.display_or("app.modal.back", "\u{2190}"),
+                kb.display_or("tui.select.cancel", "Esc"),
             )
         } else {
             format!(
                 "{up_down} scroll \u{b7} {} back \u{b7} {} close",
-                key("app.modal.back", "\u{2190}"),
-                key("tui.select.cancel", "Esc"),
+                kb.display_or("app.modal.back", "\u{2190}"),
+                kb.display_or("tui.select.cancel", "Esc"),
             )
         }
     }
