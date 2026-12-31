@@ -3795,6 +3795,15 @@ impl BotManager {
             {
                 let winner_id = winner.id.clone();
                 let winner_millis = checkpoint_millis(winner);
+                let mut newest_listed: Option<&BotCheckpoint> = None;
+                for checkpoint in &listed {
+                    if newest_listed.is_none_or(|found| {
+                        checkpoint_millis(checkpoint) >= checkpoint_millis(found)
+                    }) {
+                        newest_listed = Some(checkpoint);
+                    }
+                }
+                let newest_listed_id = newest_listed.map(|checkpoint| checkpoint.id.as_str());
                 let head_is_pending = record.checkpoint_id.as_deref().is_some_and(|head| {
                     head != winner_id
                         && listed
@@ -3814,7 +3823,9 @@ impl BotManager {
                                 listed.iter().find(|checkpoint| checkpoint.id == head)
                             {
                                 if !listed_head.durable
-                                    && checkpoint_millis(listed_head) < winner_millis
+                                    && (checkpoint_millis(listed_head) < winner_millis
+                                        || (listed_head.failed
+                                            && newest_listed_id != Some(listed_head.id.as_str())))
                                 {
                                     record.checkpoint_id = Some(winner_id.clone());
                                     changed = true;
@@ -3839,7 +3850,11 @@ impl BotManager {
                     match listed.iter().find(|checkpoint| checkpoint.id == id) {
                         Some(checkpoint)
                             if checkpoint.is_pending()
-                                || checkpoint_millis(checkpoint) >= winner_millis =>
+                                || (!checkpoint.failed
+                                    && checkpoint_millis(checkpoint) >= winner_millis)
+                                || (checkpoint.failed
+                                    && newest_listed_id == Some(checkpoint.id.as_str())
+                                    && checkpoint_millis(checkpoint) >= winner_millis) =>
                         {
                             kept_older.push(id);
                         }
@@ -3869,9 +3884,15 @@ impl BotManager {
                 }
                 record.older_checkpoint_ids = kept_older;
                 for checkpoint in &listed {
-                    if (checkpoint.durable || checkpoint.failed)
-                        && checkpoint.id != winner_id
-                        && checkpoint_millis(checkpoint) < winner_millis
+                    let prune_external = if checkpoint.failed {
+                        checkpoint_millis(checkpoint) < winner_millis
+                            || newest_listed_id != Some(checkpoint.id.as_str())
+                    } else {
+                        checkpoint.durable
+                            && checkpoint.id != winner_id
+                            && checkpoint_millis(checkpoint) < winner_millis
+                    };
+                    if prune_external
                         && record.checkpoint_id.as_deref() != Some(checkpoint.id.as_str())
                         && !record.older_checkpoint_ids.contains(&checkpoint.id)
                         && !stale.contains(&checkpoint.id)
