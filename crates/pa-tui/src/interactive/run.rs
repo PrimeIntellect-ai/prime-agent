@@ -617,6 +617,12 @@ async fn run_interactive_surface(
                             if let Ok((_width, height)) = crossterm::terminal::size() {
                                 view.set_terminal_rows(height);
                             }
+                            if renderer.is_terminal() {
+                                view.set_image_surface(
+                                    view.image_protocol,
+                                    crate::terminal_image::terminal_cell_px(),
+                                );
+                            }
                             opening_dirty = true;
                         }
                         // A write boundary carries no input: the echo continues, and queued

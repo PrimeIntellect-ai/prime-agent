@@ -263,7 +263,7 @@ pub(super) fn finish_renderer(
     view: &mut AgentView,
     mode: crate::surface::TeardownMode,
 ) -> Vec<String> {
-    if matches!(mode, crate::surface::TeardownMode::Exit) && renderer.is_terminal() {
+    if renderer.is_terminal() {
         let _ = crate::terminal_image::clear_image_placements(
             view.image_protocol,
             &mut view.kitty_image_cache,

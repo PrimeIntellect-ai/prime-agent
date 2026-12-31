@@ -271,7 +271,8 @@ pub(crate) fn resolve_local_image_path(target: &str, base: Option<&url::Url>) ->
         return home_dir();
     }
     if let Some(rest) = target.strip_prefix("~/") {
-        return Some(home_dir()?.join(rest));
+        let decoded = percent_decode(rest)?;
+        return Some(home_dir()?.join(decoded));
     }
     let decoded = percent_decode(target)?;
     let path = PathBuf::from(&decoded);

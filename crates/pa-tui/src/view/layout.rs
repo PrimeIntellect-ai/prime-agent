@@ -459,11 +459,11 @@ impl AgentView {
             let before = if paused {
                 self.entry_heights
                     .get(index)
-                    .and_then(|slot| slot[detail_idx].map(|(_, h)| h))
+                    .and_then(|slot| slot[detail_idx])
                     .or_else(|| {
-                        self.entry_layout
-                            .get(index)
-                            .and_then(|slot| slot[detail_idx].as_ref().map(|l| l.rows.len()))
+                        self.entry_layout.get(index).and_then(|slot| {
+                            slot[detail_idx].as_ref().map(|l| (l.spacing, l.rows.len()))
+                        })
                     })
             } else {
                 None
@@ -475,8 +475,11 @@ impl AgentView {
             if let Some(slot) = self.entry_heights.get_mut(index) {
                 *slot = [None, None, None];
             }
-            if let Some(before) = before {
+            if let Some((spacing, before)) = before {
                 let after = self.count_entry_rows(index, self.layout_width);
+                if let Some(slot) = self.entry_heights.get_mut(index) {
+                    slot[detail_idx] = Some((spacing, after));
+                }
                 self.sparse_tail_delta(after as isize - before as isize, index);
             }
         }

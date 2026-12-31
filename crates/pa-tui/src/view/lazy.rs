@@ -416,18 +416,18 @@ impl AgentView {
         width: usize,
         height: usize,
     ) -> (Vec<Line>, usize) {
-        self.image_window_rows = height;
         // The window build restarts the click surface's section
         // recording: a fresh window's spans replace the last frame's.
         self.click.window_sections.clear();
-        // A paused width change preserves the reference's absolute row
-        // offset; a paused detail change keeps the walked cursor.
+        // Resolve the old sparse geometry before updating `image_window_rows`
+        // so paused tail offsets use the prior viewport cap.
         if self.sparse_window.is_some_and(|window| {
             !self.following && (window.width != width
                 || matches!(window.anchor, Anchor::Tail(distance) if height > self.window_rows.saturating_add(distance)))
         }) {
             self.resolve_sparse_geometry();
         }
+        self.image_window_rows = height;
         if self.following
             && self.sparse_enabled
             && (!self.has_selection()
