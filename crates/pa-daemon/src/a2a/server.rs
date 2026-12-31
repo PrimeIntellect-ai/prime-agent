@@ -26,8 +26,10 @@ use super::types::{
 };
 use crate::acp::daemon::{
     acquire_session_input_pause, attach_daemon_session, create_daemon_session,
-    release_session_input_pause, stop_session_work, summary_str, DaemonLink, LinkFrame,
+    release_session_input_pause, stop_session_work,
 };
+use crate::daemon_link::{DaemonLink, LinkFrame};
+use crate::summary::summary_str;
 
 pub struct A2aOptions {
     pub socket_path: PathBuf,
@@ -694,8 +696,8 @@ impl Server {
             let summary = create_daemon_session(&self.link, create)
                 .await
                 .map_err(|error| format!("{error:#}"))?;
-            let created = summary_str(&summary, "activeSessionId");
-            let session_file = summary_str(&summary, "sessionFile");
+            let created = summary_str(&summary, "activeSessionId").to_string();
+            let session_file = summary_str(&summary, "sessionFile").to_string();
             let mut state = self.state();
             state.sessions.remove(&active);
             state.sessions.insert(created.clone(), key.clone());
