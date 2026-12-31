@@ -1,0 +1,1 @@
+- Resolve and emit source paths in `attach_image` and pair each labeled image attachment with a `[Image: <path>]` text block so multi-image turns distinguish every screenshot.

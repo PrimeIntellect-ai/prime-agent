@@ -194,11 +194,12 @@ def _resize_image(filepath: Path, mime_type: str, size: int, dimensions: tuple[i
 def _emit_attachment(filepath: Path, mime_type: str, size: int, dimensions: tuple[int, int]) -> str | None:
     from rlm import emit
 
+    resolved = filepath.resolve(strict=False)
     data_b64, emitted_mime_type, resize_note = _resize_image(filepath, mime_type, size, dimensions)
     emit(
         {
-            _ATTACHMENT_DISPLAY_MIME: {"mime_type": emitted_mime_type, "data": data_b64, "path": str(filepath)},
-            "text/plain": f"Loaded image into context: {filepath}",
+            _ATTACHMENT_DISPLAY_MIME: {"mime_type": emitted_mime_type, "data": data_b64, "path": str(resolved)},
+            "text/plain": f"Loaded image into context: {resolved}",
         }
     )
     return resize_note
@@ -246,12 +247,15 @@ async def run(*paths: str) -> str:
     # leaves a partial subset injected.
     validated = [_validate_image(path) for path in paths]
     resize_notes = []
+    resolved_labels = []
     for filepath, mime, size, dimensions in validated:
+        resolved = str(filepath.resolve(strict=False))
+        resolved_labels.append(resolved)
         note = _emit_attachment(filepath, mime, size, dimensions)
         if note:
-            resize_notes.append(f"{filepath}: {note}")
+            resize_notes.append(f"{resolved}: {note}")
 
-    message = f"Loaded {len(validated)} image(s) into context: {', '.join(paths)}"
+    message = f"Loaded {len(validated)} image(s) into context: {', '.join(resolved_labels)}"
     if resize_notes:
         message += "\nResized for efficient inline rendering/replay:\n- " + "\n- ".join(resize_notes)
     return message
