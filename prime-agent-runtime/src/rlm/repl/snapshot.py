@@ -12,7 +12,6 @@ from typing import Any
 
 from .. import file_guard
 from . import execute, protocol, state
-from .execute import _safe_str
 
 DEFAULT_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024
 DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES = 16 * 1024 * 1024
@@ -161,7 +160,7 @@ def _snapshot_state(
                         # A lone-surrogate name (e.g. "\ud800") cannot ride the
                         # v2 record header; skip it like any other unserializable
                         # name instead of failing the whole snapshot.
-                        skipped.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
+                        skipped.append({"name": name, "reason": f"{type(err).__name__}: {execute._safe_str(err)[:200]}"})
                         continue
                     # Record header: 4-byte name length + 8-byte blob length, plus the name itself.
                     budget = max_bytes - total - 12 - len(encoded)
@@ -181,7 +180,7 @@ def _snapshot_state(
                             oversized.append(name)
                         continue
                     except Exception as err:  # noqa: BLE001 - one unpicklable name must not abort the snapshot
-                        skipped.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
+                        skipped.append({"name": name, "reason": f"{type(err).__name__}: {execute._safe_str(err)[:200]}"})
                         continue
                     if total + 12 + len(encoded) + len(blob) > max_bytes:
                         # Only reachable in prune mode, where the measurement cap ignores the budget.
@@ -467,7 +466,7 @@ def _restore_state(
                 fh.seek(0)
                 payload = unpickler(fh).load()
     except Exception as err:  # noqa: BLE001 - a corrupt snapshot yields an empty restore
-        return {"error": f"load failed: {_safe_str(err)}"}
+        return {"error": f"load failed: {execute._safe_str(err)}"}
     if not isinstance(payload, dict):
         return {"error": "corrupt snapshot: not a dict"}
 
@@ -479,7 +478,7 @@ def _restore_state(
         try:
             staged[name] = unpickler(io.BytesIO(blob)).load()
         except Exception as err:  # noqa: BLE001 - revive every other name regardless
-            failed.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
+            failed.append({"name": name, "reason": f"{type(err).__name__}: {execute._safe_str(err)[:200]}"})
     # Revive every staged name before parking: a failure must never abort the
     # apply halfway and leave the namespace half old, half new.
     prepared: dict[str, Any] = {}
@@ -493,7 +492,7 @@ def _restore_state(
         try:
             prepared[name] = _revive_with_live_globals(value, ns, name_backfill)
         except Exception as err:  # noqa: BLE001 - one broken revival must not abort the restore
-            revive_failed.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
+            revive_failed.append({"name": name, "reason": f"{type(err).__name__}: {execute._safe_str(err)[:200]}"})
             continue
         backfill.extend(name_backfill)
     result = {"restored": sorted(prepared), "failed": failed + revive_failed}

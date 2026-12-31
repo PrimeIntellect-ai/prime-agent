@@ -96,5 +96,5 @@ def active_cell_task() -> asyncio.Task[Any] | None:
     with _interrupt_lock:
         tasks = list(_active.values())
     return next((task for task in reversed(tasks) if not task.done()), None)
-_pump_out: _Pump
-_pump_err: _Pump
+_pump_out: Any
+_pump_err: Any

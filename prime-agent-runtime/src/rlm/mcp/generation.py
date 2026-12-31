@@ -9,8 +9,6 @@ import threading
 from contextlib import AsyncExitStack
 from typing import Any
 
-from . import McpCredentialsUnavailable, McpDiscoveryError, McpStartupError
-
 mcp_mod = sys.modules[__package__]
 
 class _StderrTail(io.TextIOBase):

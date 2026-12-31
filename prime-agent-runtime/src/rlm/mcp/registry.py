@@ -6,7 +6,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from . import _T, _validate_name
+from . import _T
 from .generation import _Generation
 
 mcp_mod = sys.modules[__package__]

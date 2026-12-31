@@ -225,8 +225,22 @@ def _finish_request(rid: str) -> None:
 
 _RUNTIME_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "repl.py")
 _RUNTIME_FILES = frozenset(
-    os.path.join(os.path.dirname(__file__), filename)
-    for filename in ("state.py", "protocol.py", "execute.py", "snapshot.py", "host.py", "loop.py")
+    {
+        _RUNTIME_FILE,
+        *(
+            os.path.join(os.path.dirname(__file__), filename)
+            for filename in (
+                "__init__.py",
+                "__main__.py",
+                "state.py",
+                "protocol.py",
+                "execute.py",
+                "snapshot.py",
+                "host.py",
+                "loop.py",
+            )
+        ),
+    }
 )
 
 
