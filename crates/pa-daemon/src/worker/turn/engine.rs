@@ -323,6 +323,7 @@ pub(super) fn drive_engine_events(
                 .lock()
                 .unwrap()
                 .replace(error.clone());
+            herdr_run_end_seen.store(false, std::sync::atomic::Ordering::SeqCst);
             let mut direct = Vec::new();
             if let EngineEvent::Compaction {
                 event: compaction_event,
@@ -684,6 +685,7 @@ pub(super) fn drive_engine_events(
                             .lock()
                             .unwrap()
                             .replace(persist_error.clone());
+                        herdr_run_end_seen.store(false, std::sync::atomic::Ordering::SeqCst);
                         let retry_end_payload = encode_session_event(&mut core, event.clone());
                         let turn_end_payload = encode_session_event(
                             &mut core,

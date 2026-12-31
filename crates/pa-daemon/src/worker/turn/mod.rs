@@ -416,8 +416,13 @@ impl TurnRunner {
         let mut sync_error: Option<String> = None;
         if !persist_failed.load(std::sync::atomic::Ordering::SeqCst) {
             if let Some(path) = session_path {
-                match tokio::task::spawn_blocking(move || std::fs::File::open(&path)?.sync_all())
-                    .await
+                match tokio::task::spawn_blocking(move || {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)?
+                        .sync_all()
+                })
+                .await
                 {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
@@ -443,6 +448,10 @@ impl TurnRunner {
                 core.turn_completed = false;
                 core.last_turn_error = Some(error.clone());
             }
+            self.herdr
+                .lock()
+                .unwrap()
+                .run_ended(Some(error.clone()), more_queued);
             self.emit_turn_event(json!({ "type": "turn_end", "error": error }));
         }
         let _ = self.emit_action_update(&snapshot);
