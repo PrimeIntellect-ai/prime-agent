@@ -1,12 +1,114 @@
 //! Refinement completion, fenced to the session that scheduled it.
 
-use super::{
-    emit_refinement_event_for_generation, emit_refinement_row_for_generation,
-    refine_complete_event, EventPump, SessionCore,
-};
+use super::{broadcast_custom_row_locked, EventPump, OutboundFrame, SessionCore};
+use crate::session_store::SessionFile;
 use pa_core::session_engine::refine::RefinementSource;
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
+
+pub(crate) fn refine_complete_event(
+    result: &pa_core::refinement::RefinementResult,
+) -> serde_json::Value {
+    json!({
+        "type": "refine_complete",
+        "result": serde_json::to_value(result).unwrap_or(Value::Null),
+    })
+}
+
+/// Send a background refinement result only if the session that started
+/// the review is still current. Hold the core lock through the broadcast so
+/// navigation cannot move the event onto a different session.
+pub(super) fn emit_refinement_event_for_session(
+    core: &Arc<Mutex<SessionCore>>,
+    events: &Arc<EventPump>,
+    review_session_id: &str,
+    event: Value,
+) -> bool {
+    emit_refinement_event_for_generation(
+        core,
+        events,
+        review_session_id,
+        /*expected_generation*/ None,
+        event,
+    )
+}
+
+pub(crate) fn emit_refinement_event_for_generation(
+    core: &Arc<Mutex<SessionCore>>,
+    events: &Arc<EventPump>,
+    review_session_id: &str,
+    expected_generation: Option<&str>,
+    event: Value,
+) -> bool {
+    let mut core = core.lock().unwrap();
+    if expected_generation.is_some_and(|generation| core.generation != generation) {
+        return false;
+    }
+    if core.store.as_ref().map(SessionFile::session_id) != Some(review_session_id) {
+        return false;
+    }
+    let sequence = core.last_event_sequence + 1;
+    core.last_event_sequence = sequence;
+    let meta = crate::protocol::create_daemon_event_meta(
+        &core.active_session_id,
+        sequence,
+        None,
+        Some(&core.generation),
+    );
+    let outbound = crate::protocol::DaemonOutbound::SessionEvent {
+        active_session_id: core.active_session_id.clone(),
+        event,
+        meta: Some(meta),
+        rest: Map::default(),
+    };
+    let payload = serde_json::to_vec(&outbound).unwrap_or_default();
+    events.send(OutboundFrame::session_event(payload));
+    true
+}
+
+pub(crate) fn emit_refinement_row_for_generation(
+    core: &Arc<Mutex<SessionCore>>,
+    events: &Arc<EventPump>,
+    review_session_id: &str,
+    expected_generation: Option<&str>,
+    message: &Value,
+) -> bool {
+    let mut core = core.lock().unwrap();
+    if expected_generation.is_some_and(|generation| core.generation != generation) {
+        return false;
+    }
+    {
+        let Some(store) = core.store.as_mut() else {
+            return false;
+        };
+        if store.session_id() != review_session_id {
+            pa_core::session_engine::compaction_trace::trace(
+                "autorefine.rows_dropped_session_moved",
+                &serde_json::Value::Null,
+            );
+            return false;
+        }
+        let _ = store.persist_entry(
+            "custom_message",
+            json!({
+                "customType": message.get("customType").cloned().unwrap_or(Value::Null),
+                "content": message.get("content").cloned().unwrap_or(Value::Null),
+                "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
+                "details": message.get("details").cloned().unwrap_or(Value::Null),
+            }),
+        );
+    }
+    #[cfg(test)]
+    crate::worker::tests::BEFORE_REFINEMENT_ROW_BROADCAST.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    // Persistence and both frames belong to the same session generation. A
+    // navigation cannot replace the store between the check and either send.
+    broadcast_custom_row_locked(&mut core, events, message);
+    true
+}
 
 /// Emit one finished refinement: its durable rows and `refine_complete`, or
 /// `refine_failed` naming who triggered it (print mode fails its run on a
@@ -81,107 +183,4 @@ fn matches_refinement_target(core: &SessionCore, session_id: &str, generation: &
 }
 
 #[cfg(test)]
-mod tests {
-    use super::emit_refinement_outcome;
-    use crate::session_store::SessionFile;
-    use crate::worker::{EventPump, SessionCore};
-    use pa_core::refinement::RefinementResult;
-    use pa_core::session_engine::refine::{CommittedRefinement, RefinementSource};
-    use std::sync::{Arc, Mutex};
-
-    fn empty_committed() -> CommittedRefinement {
-        CommittedRefinement {
-            result: RefinementResult {
-                id: "ref_1".to_string(),
-                summary: "ok".to_string(),
-                rationale: String::new(),
-                expected_outcome: String::new(),
-                applied_edits: Vec::new(),
-                harness_state_path: "/tmp/harness.json".to_string(),
-                rollback_of: None,
-                scope: None,
-            },
-            rows: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn emit_refinement_outcome_records_and_clears_user_refine_error_by_file_session_id_and_generation(
-    ) {
-        let store = SessionFile::create("/tmp", None, 0);
-        let file_session_id = store.session_id().to_string();
-        let mut core = SessionCore::test_core(Some(store), "/tmp".to_string());
-        core.active_session_id = "active-worker-distinct-from-file-id".to_string();
-        core.generation = "gen-2".to_string();
-        assert_ne!(core.active_session_id, file_session_id);
-
-        let core = Arc::new(Mutex::new(core));
-        let events = Arc::new(EventPump::new());
-
-        // Passing active_session_id or a stale generation must not store an error.
-        emit_refinement_outcome(
-            &core,
-            &events,
-            "active-worker-distinct-from-file-id",
-            "gen-2",
-            RefinementSource::User,
-            Err(anyhow::anyhow!("wrong id")),
-        );
-        emit_refinement_outcome(
-            &core,
-            &events,
-            &file_session_id,
-            "gen-1",
-            RefinementSource::User,
-            Err(anyhow::anyhow!("stale generation")),
-        );
-        emit_refinement_outcome(
-            &core,
-            &events,
-            &file_session_id,
-            "gen-2",
-            RefinementSource::Auto,
-            Err(anyhow::anyhow!("auto failure")),
-        );
-        assert_eq!(core.lock().unwrap().last_user_refine_error, None);
-
-        // Matching file session id + generation records the user refine error.
-        emit_refinement_outcome(
-            &core,
-            &events,
-            &file_session_id,
-            "gen-2",
-            RefinementSource::User,
-            Err(anyhow::anyhow!("Refiner did not return a JSON object")),
-        );
-        assert_eq!(
-            core.lock().unwrap().last_user_refine_error.as_deref(),
-            Some("Refiner did not return a JSON object")
-        );
-
-        // A stale generation's success must not clear the current error.
-        emit_refinement_outcome(
-            &core,
-            &events,
-            &file_session_id,
-            "gen-1",
-            RefinementSource::User,
-            Ok(empty_committed()),
-        );
-        assert_eq!(
-            core.lock().unwrap().last_user_refine_error.as_deref(),
-            Some("Refiner did not return a JSON object")
-        );
-
-        // Matching file session id + generation success clears the stored error.
-        emit_refinement_outcome(
-            &core,
-            &events,
-            &file_session_id,
-            "gen-2",
-            RefinementSource::User,
-            Ok(empty_committed()),
-        );
-        assert_eq!(core.lock().unwrap().last_user_refine_error, None);
-    }
-}
+mod tests;
