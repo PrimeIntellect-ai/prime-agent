@@ -59,7 +59,8 @@ pub struct RlmSubagentEntry {
     pub rlm_child_id: String,
     pub active_session_id: Option<String>,
     pub session_id: Option<String>,
-    pub session_name: String,
+    #[serde(rename = "session_name")]
+    pub name: String,
     pub session_dir: String,
     /// `running` | `completed` | `error` | `cancelled` (a cancelled run
     /// keeps its status verbatim in the registry row).
@@ -79,7 +80,8 @@ pub struct RlmSubagentEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_activity_at: Option<u64>,
+    #[serde(rename = "last_activity_at")]
+    pub last_activity_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_stale_ms: Option<u64>,
 }
@@ -105,15 +107,27 @@ pub struct RlmDeleteSubagentResult {
     pub outcome: Option<&'static str>,
 }
 
-/// One `rlm.collect` result envelope.
+/// Keep the legacy collect status spelling on the compatibility wire.
+fn serialize_collect_status<S>(status: &&'static str, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(if *status == "completed" {
+        "done"
+    } else {
+        status
+    })
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RlmChildResult {
     pub rlm_child_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_name: Option<String>,
+    #[serde(rename = "session_name", skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_dir: Option<String>,
-    /// `queued` | `running` | `done` | `error` | `cancelled`.
+    /// `running` | `completed` | `error` | `cancelled`.
+    #[serde(serialize_with = "serialize_collect_status")]
     pub status: &'static str,
     pub settled: bool,
     /// Optional factory task-background observation: true means busy, false
@@ -130,8 +144,8 @@ pub struct RlmChildResult {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_uses: Option<u64>,
+    #[serde(rename = "tool_uses", skip_serializing_if = "Option::is_none")]
+    pub tool_use_count: Option<u64>,
     /// The child's own token usage as last observed live (the session
     /// summary's usage fold): input tokens fold cache reads and writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1139,7 +1153,7 @@ mod tests {
                     rlm_child_id: "sub-1".into(),
                     active_session_id: Some("live-2".into()),
                     session_id: Some("s-2".into()),
-                    session_name: "worker".into(),
+                    name: "worker".into(),
                     session_dir: "/tmp/sub-1".into(),
                     status: "running",
                     activity: Some(RlmSubagentActivity {
@@ -1152,7 +1166,7 @@ mod tests {
                     replied_since_task: Some(false),
                     progress_note: Some("halfway".into()),
                     label: Some("child agent".into()),
-                    last_activity_at: Some(1_000),
+                    last_activity_at_ms: Some(1_000),
                     activity_stale_ms: None,
                 }])
             })
@@ -1166,7 +1180,7 @@ mod tests {
                         rlm_child_id: "sub-1".into(),
                         active_session_id: None,
                         session_id: None,
-                        session_name: "worker".into(),
+                        name: "worker".into(),
                         session_dir: "/tmp/sub-1".into(),
                         status: "completed",
                         activity: None,
@@ -1176,7 +1190,7 @@ mod tests {
                         replied_since_task: None,
                         progress_note: None,
                         label: None,
-                        last_activity_at: None,
+                        last_activity_at_ms: None,
                         activity_stale_ms: None,
                     },
                     outcome: Some("deleted"),
@@ -1194,16 +1208,16 @@ mod tests {
                 collects.lock().await.push((targets, timeout_ms, wait_any));
                 Ok(vec![RlmChildResult {
                     rlm_child_id: "sub-1".into(),
-                    session_name: Some("worker".into()),
+                    name: Some("worker".into()),
                     session_dir: Some("/tmp/sub-1".into()),
-                    status: "done",
+                    status: "completed",
                     settled: true,
                     factory_task_busy: None,
                     answer_preview: Some("all done".into()),
                     answer_text: Some("all done".into()),
                     error: None,
                     duration_ms: Some(2_000),
-                    tool_uses: Some(3),
+                    tool_use_count: Some(3),
                     input_tokens: Some(1_200),
                     output_tokens: Some(340),
                     cost_usd: Some(0.42),
@@ -1796,11 +1810,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(collected["results"][0]["status"], "done");
+        assert_eq!(collected["results"][0]["session_name"], "worker");
+        assert_eq!(collected["results"][0].get("name"), None);
         assert_eq!(collected["results"][0]["settled"], true);
         assert_eq!(collected["results"][0]["answer_preview"], "all done");
         // The per-child telemetry rides the envelope, and `None` fields
         // stay absent on the wire.
         assert_eq!(collected["results"][0]["tool_uses"], 3);
+        assert_eq!(collected["results"][0].get("tool_use_count"), None);
         assert_eq!(collected["results"][0]["input_tokens"], 1_200);
         assert_eq!(collected["results"][0]["output_tokens"], 340);
         assert_eq!(collected["results"][0]["cost_usd"], 0.42);

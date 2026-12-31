@@ -72,7 +72,7 @@ class SelectorReceiptTests(unittest.TestCase):
 
     def children(self, ready=True):
         return {'children': [
-            {'session_name': name, 'rlm_child_id': child_id, 'status': 'running', 'label': task,
+            {'name': name, 'rlm_child_id': child_id, 'status': 'running', 'label': task,
              'active_session_id': active, 'session_id': durable}
             for name, child_id, task, active, durable in (
                 ('observe-child-a', 'child-a', 'OBSERVE_TASK_A', 'active-a', 'durable-a'),
@@ -181,7 +181,7 @@ class SelectorReceiptTests(unittest.TestCase):
             fixture.selected(row, expected, 'OBSERVE_TASK_A')
 
     def test_single_foreign_child_uses_same_strict_identity_readiness_guards(self):
-        snapshot = {'children': [{'session_name': 'observe-foreign-child', 'rlm_child_id': 'foreign-child',
+        snapshot = {'children': [{'name': 'observe-foreign-child', 'rlm_child_id': 'foreign-child',
             'label': 'OBSERVE_TASK_FOREIGN', 'status': 'running', 'active_session_id': 'foreign-a', 'session_id': 'foreign-s'}]}
         rows = fixture.await_child_identities(snapshot, lambda *_args: self.fail('already ready'), {},
                                               expected_tasks=fixture.FOREIGN_CHILD_TASKS, clock=lambda: 100)
