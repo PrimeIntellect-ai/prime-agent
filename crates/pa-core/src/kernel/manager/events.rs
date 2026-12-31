@@ -29,7 +29,7 @@ impl Inner {
                         && matches!(awaited_snapshot, None | Some(Value::Bool(_)))
                     {
                         let mut settled = false;
-                        let mut released_awaited = false;
+                        let mut released_handle = false;
                         {
                             let mut g = lock(&self.guarded);
                             if active == Some(true) {
@@ -50,14 +50,12 @@ impl Inner {
                                 .get(activity_id)
                                 .is_some_and(|activity| activity.pid == pid as i32)
                             {
-                                if let Some(removed) = g.background_bash_handles.remove(activity_id)
-                                {
-                                    released_awaited = removed.awaited_snapshot;
-                                }
+                                released_handle =
+                                    g.background_bash_handles.remove(activity_id).is_some();
                                 settled = g.background_bash_handles.is_empty();
                             }
                         }
-                        if released_awaited {
+                        if released_handle {
                             self.pending_detached_completions.notify_release();
                         }
                         if settled {
@@ -571,5 +569,81 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), notified)
             .await
             .expect("awaited bash release must wake completion barrier waiters");
+    }
+
+    #[tokio::test]
+    async fn releasing_a_non_awaited_background_bash_handle_wakes_completion_waiters() {
+        let pending =
+            std::sync::Arc::new(crate::kernel::shared::PendingDetachedCompletions::default());
+        let manager = ReplKernelManager::new(KernelManagerOptions {
+            pending_detached_completions: Some(std::sync::Arc::clone(&pending)),
+            ..Default::default()
+        });
+        let id = "b".repeat(32);
+        deliver_activity(&manager, json!({ "id": id, "pid": 4242, "active": true }));
+        assert_eq!(manager.background_bash_handle_count(), 1);
+        assert_eq!(manager.pending_awaited_bash_snapshots(), 0);
+
+        let notified = pending.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        deliver_activity(&manager, json!({ "id": id, "pid": 4242, "active": false }));
+        assert_eq!(manager.background_bash_handle_count(), 0);
+        tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+            .await
+            .expect("non-awaited background bash release must wake completion waiters");
+    }
+
+    #[tokio::test]
+    async fn cleanup_resources_wakes_completion_waiters_for_non_awaited_bash_handles() {
+        let pending =
+            std::sync::Arc::new(crate::kernel::shared::PendingDetachedCompletions::default());
+        let manager = ReplKernelManager::new(KernelManagerOptions {
+            pending_detached_completions: Some(std::sync::Arc::clone(&pending)),
+            ..Default::default()
+        });
+        let id = "c".repeat(32);
+        deliver_activity(&manager, json!({ "id": id, "pid": 4343, "active": true }));
+        assert_eq!(manager.background_bash_handle_count(), 1);
+
+        let notified = pending.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        manager
+            .inner
+            .cleanup_resources(crate::platform::Signal::Term);
+        assert_eq!(manager.background_bash_handle_count(), 0);
+        tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+            .await
+            .expect("cleanup_resources must wake completion waiters for non-awaited handles");
+    }
+
+    #[tokio::test]
+    async fn mark_background_bash_handles_held_promotes_and_releases_cleanly() {
+        let pending =
+            std::sync::Arc::new(crate::kernel::shared::PendingDetachedCompletions::default());
+        let manager = ReplKernelManager::new(KernelManagerOptions {
+            pending_detached_completions: Some(std::sync::Arc::clone(&pending)),
+            ..Default::default()
+        });
+        let id = "d".repeat(32);
+        deliver_activity(&manager, json!({ "id": id, "pid": 4444, "active": true }));
+        assert_eq!(manager.background_bash_handle_count(), 1);
+        assert_eq!(manager.pending_awaited_bash_snapshots(), 0);
+
+        assert_eq!(manager.mark_background_bash_handles_held(), 1);
+        assert_eq!(manager.mark_background_bash_handles_held(), 0);
+        assert_eq!(manager.pending_awaited_bash_snapshots(), 1);
+
+        let notified = pending.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        deliver_activity(&manager, json!({ "id": id, "pid": 4444, "active": false }));
+        assert_eq!(manager.pending_awaited_bash_snapshots(), 0);
+        tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+            .await
+            .expect("promoted background bash handle release must wake waiters");
     }
 }

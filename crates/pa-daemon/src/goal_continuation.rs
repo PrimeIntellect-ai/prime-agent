@@ -274,6 +274,19 @@ impl AgentSessionEngine {
     /// Stop the session's current USER kernel execution out-of-band
     /// (attached or detached): the session abort path's kernel arm. No
     /// kernel (daemonless, unbuilt) is a no-op.
+    /// Whether autonomous mode is currently enabled for this session (reads the
+    /// authoritative lock-free mirror synced on create and `/autonomous` toggles,
+    /// so it stays accurate even while `self.autonomous` is held across awaits).
+    pub(crate) fn is_autonomous_enabled(&self) -> bool {
+        self.autonomous_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn kernel_background_bash_handle_count(&self) -> usize {
+        self.kernel_manager()
+            .map_or(0, |manager| manager.background_bash_handle_count())
+    }
+
     pub(crate) fn pending_awaited_bash_snapshots(&self) -> usize {
         self.kernel_manager()
             .map_or(0, |manager| manager.pending_awaited_bash_snapshots())
@@ -282,6 +295,13 @@ impl AgentSessionEngine {
     pub(crate) async fn abort_awaited_bash_snapshots(&self) -> usize {
         match self.kernel_manager() {
             Some(manager) => manager.kill_awaited_bash_snapshots().await,
+            None => 0,
+        }
+    }
+
+    pub(crate) async fn abort_background_bash_handles(&self) -> usize {
+        match self.kernel_manager() {
+            Some(manager) => manager.kill_background_bash_handles().await,
             None => 0,
         }
     }
