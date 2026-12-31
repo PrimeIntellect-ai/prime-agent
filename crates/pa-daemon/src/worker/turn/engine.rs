@@ -204,11 +204,13 @@ pub(super) fn drive_engine_events(
                 herdr_run_end_seen.store(false, std::sync::atomic::Ordering::SeqCst);
             }
             EngineEvent::AgentEnd { messages, .. } => {
-                herdr
-                    .lock()
-                    .unwrap()
-                    .run_ended(crate::herdr::error_hold_message(messages), more_queued);
-                herdr_run_end_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(error_hold) = crate::herdr::error_hold_message(messages) {
+                    herdr
+                        .lock()
+                        .unwrap()
+                        .run_ended(Some(error_hold), more_queued);
+                    herdr_run_end_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
             }
             EngineEvent::AutoRetryStart { .. } => {
                 herdr.lock().unwrap().retry_started();

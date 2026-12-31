@@ -382,13 +382,6 @@ impl TurnRunner {
             // `core.busy` flipped to false above; queued lanes still
             // holding items keep the settle debounced so the next pickup
             // cancels the idle flip.
-            let error_hold = herdr_settle_error.lock().unwrap().take();
-            if !herdr_run_end.load(std::sync::atomic::Ordering::SeqCst) {
-                self.herdr
-                    .lock()
-                    .unwrap()
-                    .run_ended(error_hold, more_queued);
-            }
         }
         let snapshot = {
             let core = self.core.lock().unwrap();
@@ -448,11 +441,16 @@ impl TurnRunner {
                 core.turn_completed = false;
                 core.last_turn_error = Some(error.clone());
             }
+            self.emit_turn_event(json!({ "type": "turn_end", "error": error }));
+        }
+        let error_hold = sync_error
+            .clone()
+            .or_else(|| herdr_settle_error.lock().unwrap().take());
+        if !herdr_run_end.load(std::sync::atomic::Ordering::SeqCst) {
             self.herdr
                 .lock()
                 .unwrap()
-                .run_ended(Some(error.clone()), more_queued);
-            self.emit_turn_event(json!({ "type": "turn_end", "error": error }));
+                .run_ended(error_hold, more_queued);
         }
         let _ = self.emit_action_update(&snapshot);
         self.idle_notify.notify_waiters();
