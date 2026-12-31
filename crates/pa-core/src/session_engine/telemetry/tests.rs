@@ -194,6 +194,7 @@ fn tool_execution_event(tool: &str, is_error: bool) -> (AgentEvent, AgentEvent) 
                 content: vec![ToolResultContent::text("private tool output")],
                 details: serde_json::Value::Null,
                 terminate: None,
+                is_error,
             },
             is_error,
         },

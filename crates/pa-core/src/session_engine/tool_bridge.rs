@@ -106,6 +106,7 @@ impl AgentTool for ToolDefinitionBridge {
                         content: convert_content_blocks(update.content),
                         details: update.details.unwrap_or(serde_json::Value::Null),
                         terminate: None,
+                        is_error: false,
                     });
                 }));
             let f = definition.execute.clone();
@@ -114,11 +115,11 @@ impl AgentTool for ToolDefinitionBridge {
             let details = result.details.clone().unwrap_or(serde_json::Value::Null);
             let is_error = result.is_error;
             let terminate = result.terminate;
-            let _ = is_error;
             Ok(AgentToolResult {
                 content: convert_content(result),
                 details,
                 terminate,
+                is_error,
             })
         })
     }
@@ -269,5 +270,51 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("echo failed"));
+    }
+
+    #[tokio::test]
+    async fn bridge_forwards_is_error_flag_and_preserves_content_and_details() {
+        for expected_error in [false, true] {
+            let def = ToolDefinition {
+                name: "python_repl".to_string(),
+                label: "Python".to_string(),
+                description: "test".to_string(),
+                prompt_snippet: String::new(),
+                parameters: serde_json::json!({ "type": "object" }),
+                execution_mode: None,
+                prepare_arguments: None,
+                execute: Arc::new(move |_, _, _, _| {
+                    Box::pin(async move {
+                        let mut res = ToolExecutionResult::text(if expected_error {
+                            "Traceback: ZeroDivisionError"
+                        } else {
+                            "42"
+                        });
+                        res.details = Some(serde_json::json!({
+                            "status": if expected_error { "error" } else { "ok" }
+                        }));
+                        res.is_error = expected_error;
+                        Ok(res)
+                    })
+                }),
+            };
+            let bridged = bridge_tool(def);
+            let result = bridged
+                .execute(
+                    "call-1".to_string(),
+                    serde_json::json!({}),
+                    AbortSignal::never(),
+                    Arc::new(|_| {}),
+                )
+                .await
+                .expect("bridge returns Ok");
+            assert_eq!(result.is_error, expected_error);
+            let serialized = serde_json::to_value(&result).expect("serialize result");
+            if expected_error {
+                assert_eq!(serialized["isError"], serde_json::json!(true));
+            } else {
+                assert!(serialized.get("isError").is_none());
+            }
+        }
     }
 }
