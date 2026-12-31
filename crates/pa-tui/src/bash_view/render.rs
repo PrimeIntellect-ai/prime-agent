@@ -218,23 +218,7 @@ pub(super) fn clean_line(value: &str) -> String {
     scrub_controls(value)
 }
 
-/// The duration cell: whole milliseconds read as a compact human word
-/// (`780ms`, `3.4s`, `2m 05s`), `—` when the wire carries none.
-pub(crate) fn format_duration(duration_ms: Option<u64>) -> String {
-    let Some(ms) = duration_ms else {
-        return "\u{2014}".to_string();
-    };
-    if ms < 1_000 {
-        return format!("{ms}ms");
-    }
-    let total_seconds = ms / 1_000;
-    if total_seconds < 60 {
-        return format!("{total_seconds}.{}s", (ms % 1_000) / 100);
-    }
-    let minutes = total_seconds / 60;
-    let seconds = total_seconds % 60;
-    format!("{minutes}m {seconds:02}s")
-}
+pub(crate) use crate::fmt::duration_ms_compact as format_duration;
 
 /// The pane's header block: a muted separator rule, then the title row with the status
 /// counts trailing flush right, an optional muted subtitle, and a blank line.
@@ -283,20 +267,4 @@ pub(super) fn pane_header_lines(
     lines
 }
 
-/// The hint row: dim key text, muted ` description`.
-pub(super) fn hint_line(theme: &Theme, width: usize, hint: &str) -> Line {
-    let line = vec![
-        Span::raw("  "),
-        theme.fg_span(ThemeColor::Dim, hint.to_string()),
-    ];
-    truncate_line(&line, width, "")
-}
-
-/// An error line (`Error: <message>` in the error color).
-pub(super) fn error_line(theme: &Theme, width: usize, message: &str) -> Line {
-    let line = vec![
-        Span::raw("  "),
-        theme.fg_span(ThemeColor::Error, format!("Error: {message}")),
-    ];
-    truncate_line(&line, width, "")
-}
+pub(super) use crate::chrome::{error_line, hint_line};

@@ -70,6 +70,7 @@ fn persist_appends_after_first_assistant() {
     // Pre-model entries are not flushed until an assistant message exists.
     let first = manager.append_thinking_level_change("high");
     assert!(!manager.get_session_file().unwrap().exists());
+    let before_syncs = crate::platform::fs::atomic_write_sync_calls();
     manager
         .append_message(AgentMessage::Assistant(pa_types::ai::AssistantMessage {
             content: vec![],
@@ -87,6 +88,10 @@ fn persist_appends_after_first_assistant() {
             rest: serde_json::Map::default(),
         }))
         .unwrap();
+    let after_syncs = crate::platform::fs::atomic_write_sync_calls();
+    assert_eq!(after_syncs.file, before_syncs.file + 1);
+    assert_eq!(after_syncs.directory, before_syncs.directory);
+    assert_eq!(after_syncs.settings_opt_in, before_syncs.settings_opt_in);
     let file = manager.get_session_file().unwrap().to_path_buf();
     assert!(file.exists());
     // The assistant append rewrote the whole file, including the earlier entry.

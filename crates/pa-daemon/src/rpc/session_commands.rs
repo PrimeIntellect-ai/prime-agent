@@ -610,16 +610,9 @@ async fn get_commands(state: &Arc<RpcState>) -> Result<ResponseData, String> {
 /// The concatenated text blocks of one assistant message.
 fn assistant_text(message: &pa_types::session::AgentMessage) -> Option<String> {
     match message {
-        pa_types::session::AgentMessage::Assistant(assistant) => Some(
-            assistant
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    pa_types::ai::AssistantContentBlock::Text(text) => Some(text.text.clone()),
-                    _ => None,
-                })
-                .collect::<String>(),
-        ),
+        pa_types::session::AgentMessage::Assistant(assistant) => {
+            Some(pa_types::ai::assistant_message_text(assistant))
+        }
         _ => None,
     }
 }

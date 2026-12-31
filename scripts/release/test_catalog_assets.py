@@ -164,13 +164,15 @@ class SyntheticRepo:
         runtime = root / "runtime"
         runtime.mkdir()
         (runtime / "pyproject.toml").write_text("[project]\nname='rlm'\n")
-        (runtime / "src" / "rlm").mkdir(parents=True)
-        (runtime / "src" / "rlm" / "repl.py").write_text("# fixture REPL\n")
+        (runtime / "src" / "rlm" / "repl").mkdir(parents=True)
+        (runtime / "src" / "rlm" / "repl" / "__init__.py").write_text("def main(): pass\n")
+        (runtime / "src" / "rlm" / "repl" / "__main__.py").write_text("from . import main\nmain()\n")
         # The exe-adjacent kernel runtime tree package_release.py stages.
         kernel = root / "prime-agent-runtime"
-        (kernel / "src" / "rlm").mkdir(parents=True)
+        (kernel / "src" / "rlm" / "repl").mkdir(parents=True)
         (kernel / "pyproject.toml").write_text("[project]\nname='rlm'\n")
-        (kernel / "src" / "rlm" / "repl.py").write_text("# repl\n")
+        (kernel / "src" / "rlm" / "repl" / "__init__.py").write_text("def main(): pass\n")
+        (kernel / "src" / "rlm" / "repl" / "__main__.py").write_text("from . import main\nmain()\n")
         printed = version if sha is None else f"{version}-continuous.{sha}"
         (runtime / "src" / "repl.py").write_text("# repl\n")
         source = root / "prime-agent.c"
@@ -787,6 +789,12 @@ class PackerGates(unittest.TestCase):
         staged = self.tmp / "release-package" / "prime-agent-9.9.9-linux-x64"
         self.assertTrue((staged / "models.bundled.json").is_file())
         self.assertTrue((staged / "mcp-services.bundled.json").is_file())
+        self.assertTrue(
+            (staged / "prime-agent-runtime/src/rlm/repl/__init__.py").is_file()
+        )
+        self.assertTrue(
+            (staged / "prime-agent-runtime/src/rlm/repl/__main__.py").is_file()
+        )
 
     def test_kernel_packer_rejects_decoder_leak(self):
         leaked = self.repo.root / "prime-agent-runtime" / "leak.debug.gz"

@@ -39,9 +39,14 @@ fn resolve_runtime_source_dir(package: &Path, checkout: Option<&Path>) -> Option
         // Always pass an absolute filesystem path to uv, including when
         // PI_PACKAGE_DIR was relative. A manifest alone is not a runtime.
         let candidate = candidate.canonicalize().ok()?;
-        if !["pyproject.toml", "src/rlm/__init__.py", "src/rlm/repl.py"]
-            .iter()
-            .all(|file| candidate.join(file).is_file())
+        if ![
+            "pyproject.toml",
+            "src/rlm/__init__.py",
+            "src/rlm/repl/__init__.py",
+            "src/rlm/repl/__main__.py",
+        ]
+        .iter()
+        .all(|file| candidate.join(file).is_file())
         {
             return None;
         }
@@ -131,7 +136,10 @@ mod tests {
 ",
         )?;
         std::fs::write(rlm.join("__init__.py"), "")?;
-        std::fs::write(rlm.join("repl.py"), "")?;
+        let repl = rlm.join("repl");
+        std::fs::create_dir_all(&repl)?;
+        std::fs::write(repl.join("__init__.py"), "")?;
+        std::fs::write(repl.join("__main__.py"), "")?;
         let machines = rlm.join("machines").join("review-sweep");
         std::fs::create_dir_all(&machines)?;
         std::fs::write(machines.join("MACHINE.md"), machine_body)?;
@@ -149,7 +157,12 @@ mod tests {
         assert_eq!(resolve_runtime_source_dir(package, None), None);
         let runtime = package.join("prime-agent-runtime");
         runtime_fixture(&runtime, "machine")?;
-        for file in ["pyproject.toml", "src/rlm/__init__.py", "src/rlm/repl.py"] {
+        for file in [
+            "pyproject.toml",
+            "src/rlm/__init__.py",
+            "src/rlm/repl/__init__.py",
+            "src/rlm/repl/__main__.py",
+        ] {
             let path = runtime.join(file);
             let contents = std::fs::read(&path)?;
             std::fs::remove_file(&path)?;
@@ -183,7 +196,7 @@ mod tests {
             );
         }
         // An incomplete first candidate must not hide a valid dist payload.
-        std::fs::remove_file(direct.join("src/rlm/repl.py"))?;
+        std::fs::remove_file(direct.join("src/rlm/repl/__main__.py"))?;
         assert_eq!(
             resolve_runtime_source_dir(&package, Some(&checkout)),
             Some(dist.canonicalize()?)

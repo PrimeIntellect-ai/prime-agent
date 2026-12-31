@@ -12,6 +12,7 @@
 
 use crate::chat::{AssistantMessage, Detail};
 use crate::chrome::format_token_count;
+use pa_types::time::civil_from_days;
 
 /// Build the metadata text for one assistant message. Returns `None`
 /// when nothing eligible is available (no timestamp, no context tokens).
@@ -113,23 +114,6 @@ fn break_down(secs: i64) -> (String, u32, u32, u32) {
         minute,
         second,
     )
-}
-
-/// Howard Hinnant's civil-from-days algorithm (same math pa-daemon uses
-/// for its ISO formatter — kept inline so this module has no cross-crate
-/// dependency on daemon internals).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
 }
 
 fn local_parts(unix_secs: i64) -> Option<(i32, String)> {

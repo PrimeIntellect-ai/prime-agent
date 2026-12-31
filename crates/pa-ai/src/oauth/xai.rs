@@ -353,9 +353,8 @@ async fn cancel_aware_sleep(ui: &dyn OAuthLoginUi, total: Duration) -> Result<()
 // Epoch millis fit i64 for ~292 million years.
 #[allow(clippy::cast_possible_truncation)]
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(i64::MAX, |elapsed| elapsed.as_millis() as i64)
+    pa_types::time::epoch_millis(std::time::SystemTime::now())
+        .map_or(i64::MAX, |millis| millis as i64)
 }
 
 #[cfg(test)]

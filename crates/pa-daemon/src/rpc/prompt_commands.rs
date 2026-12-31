@@ -2,6 +2,7 @@
 //! execution the admitted turn hands back), `steer`/`follow_up`
 //! queueing, and the queued-work pump that delivers the agent's queues turn by turn.
 
+use pa_types::time::now_ms as now_millis;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -288,9 +289,4 @@ fn user_prompt_message(text: &str, images: &[pa_agent::types::ImageContent]) -> 
             timestamp: now_millis() as i64,
         },
     ))
-}
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
 }

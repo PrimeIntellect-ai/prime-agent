@@ -3,6 +3,7 @@
 //! custom entries and the branch-seed/reload rules.
 
 use pa_types::session::CustomMessage;
+use pa_types::time::now_ms as now_millis;
 
 use crate::goals::{
     create_goal_context_message, empty_goal_state, goal_token_delta_for_usage,
@@ -67,13 +68,6 @@ pub struct GoalDriver {
     /// accounting ([`Self::billed_row_recorder`]); the next accounted turn
     /// charges them. In-memory only.
     billed_tokens: std::sync::Arc<std::sync::atomic::AtomicU64>,
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
 }
 
 mod progress;

@@ -20,6 +20,7 @@
 //! model calls classify through [`super::error_classify`]: only fixed
 //! diagnostics and reviewed fixed strings ride events.
 
+use pa_types::time::now_ms as now_millis;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -1184,11 +1185,4 @@ pub fn telemetry_enabled_switch(
 
 fn uuid() -> String {
     uuid::Uuid::new_v4().to_string()
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
 }

@@ -2,10 +2,9 @@
 //! the durable append arm, and the atomic session-file write
 //! (TS `writeFileAtomicSync`).
 
-use super::{
-    serialize_entry, AgentMessage, FileEntry, Path, PathBuf, SessionManager,
-    SessionPersistListener, Write,
-};
+use super::{serialize_entry, AgentMessage, FileEntry, SessionManager, SessionPersistListener};
+
+use crate::platform::fs::{atomic_write, AtomicWriteDurability};
 
 impl SessionManager {
     pub(super) fn refresh_has_assistant_entry(&mut self, entries: &[FileEntry]) {
@@ -75,7 +74,7 @@ impl SessionManager {
         if let Some(parent) = session_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        atomic_write(session_file, &content)?;
+        atomic_write(session_file, &content, AtomicWriteDurability::File)?;
         self.unpersisted_ids.clear();
         self.notify_persist_listeners();
         Ok(())
@@ -149,22 +148,4 @@ impl SessionManager {
         }
         Ok(())
     }
-}
-
-/// Atomic session-file write: private temp + fsync + rename (the
-/// `writeFileAtomicSync` shape; the win32 destination-busy retry rides
-/// along in `rename_onto`). The fsync is deliberate (TS passes none; a
-/// non-synced rename can zero the file on a hard crash); other sites are
-/// TS-default.
-pub(super) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
-    let temp = PathBuf::from(format!("{}.tmp{}", path.display(), std::process::id()));
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).write(true).truncate(true);
-        crate::platform::perms::set_private_mode(&mut options);
-        let mut file = options.open(&temp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    }
-    crate::platform::rename_onto(&temp, path)
 }

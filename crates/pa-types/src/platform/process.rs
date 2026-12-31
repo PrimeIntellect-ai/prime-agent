@@ -35,7 +35,7 @@ pub fn process_start_id(pid: u32) -> Option<String> {
 /// answers `None` without spawning `ps`.
 #[cfg(all(unix, not(target_vendor = "apple")))]
 fn ps_process_start_id(pid: u32) -> Option<String> {
-    if matches!(pid_exists(pid), Ok(false)) {
+    if matches!(probe_pid_exists(pid), Ok(false)) {
         return None;
     }
     let output = std::process::Command::new("ps")
@@ -293,7 +293,7 @@ pub fn restore_default_sigint() -> anyhow::Result<()> {
 /// "every process" argument) do not exist; EPERM does - the pid is just
 /// not ours to signal.
 #[cfg(unix)]
-fn pid_exists(pid: u32) -> std::io::Result<bool> {
+fn probe_pid_exists(pid: u32) -> std::io::Result<bool> {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return Ok(false);
     };
@@ -339,7 +339,7 @@ pub fn is_process_alive(pid: u32) -> anyhow::Result<bool> {
         return Ok(true);
     }
     // No /proc entry: either the platform has no /proc or the pid is gone.
-    if !pid_exists(pid)
+    if !probe_pid_exists(pid)
         .map_err(|error| anyhow::anyhow!("kill(0) liveness probe failed: {error}"))?
     {
         return Ok(false);
@@ -377,6 +377,36 @@ pub fn is_process_alive(pid: u32) -> anyhow::Result<bool> {
 #[cfg(not(any(unix, windows)))]
 pub fn is_process_alive(_pid: u32) -> anyhow::Result<bool> {
     anyhow::bail!("process liveness is not implemented on this platform")
+}
+
+/// Cheap PID existence check used by bootstrap locks. Unlike
+/// [`is_process_alive`], this performs one probe and counts zombies as existing.
+#[cfg(unix)]
+#[must_use]
+pub fn pid_exists(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+/// Windows PID existence check used by bootstrap locks.
+///
+/// Unlike [`is_process_alive`], this preserves the existing cheap core policy.
+#[cfg(windows)]
+#[must_use]
+pub fn pid_exists(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    is_process_alive(pid).unwrap_or(false)
+}
+
+/// No PID probe on unsupported platforms.
+#[cfg(not(any(unix, windows)))]
+#[must_use]
+pub fn pid_exists(_pid: u32) -> bool {
+    false
 }
 
 /// Whether a recorded pid still names the process that recorded it, from the

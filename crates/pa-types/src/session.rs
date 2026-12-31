@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::ai::{
     AssistantMessage, ServiceTier, ToolResultMessage, Usage, UserContent, UserMessage,
 };
+use crate::time::now_ms as now_millis;
 use crate::JsonMap;
 
 /// Git repository identity captured alongside session headers and `git_state` entries.
@@ -84,14 +85,6 @@ pub struct BashExecutionMessage {
     /// True excludes this message from LLM context (`!!` prefix).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_from_context: Option<bool>,
-}
-
-/// The missing-clock fill for [`CustomMessage::timestamp`].
-#[allow(clippy::cast_possible_truncation)] // epoch millis fit u64 for ~584M years
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
 }
 
 /// `role: "custom"`: bookkeeping message with a `customType` tag.

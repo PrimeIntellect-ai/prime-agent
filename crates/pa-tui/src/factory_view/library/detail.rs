@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::super::blocks::{block_diagram, LayerNav};
 use super::super::node::NodeFiles;
 use super::super::{parse_run, FactoryRunSnapshot, ScrollEdge};
-use crate::keybindings::{format_key_text, KeybindingsManager};
+use crate::keybindings::KeybindingsManager;
 use crate::theme::{Theme, ThemeColor};
 use crate::width::truncate_line;
 use crate::{Line, Span};
@@ -267,7 +267,6 @@ impl DetailView {
         let (document, node_rows, nav) = self.diagram_document(&theme, usize::MAX);
         let total = document.len();
         let visible = Self::visible_rows(viewport_rows, error, total);
-        let max_scroll = total.saturating_sub(visible);
         if to_top || to_bottom {
             let edge = if to_bottom {
                 ScrollEdge::Bottom
@@ -303,7 +302,8 @@ impl DetailView {
             if top < self.diagram_scroll {
                 self.diagram_scroll = top.saturating_sub(2);
             } else if bottom > self.diagram_scroll + visible {
-                self.diagram_scroll = (bottom + 2).saturating_sub(visible).min(max_scroll);
+                self.diagram_scroll =
+                    crate::view::clamp_scroll(total, visible, (bottom + 2).saturating_sub(visible));
             }
         }
         DetailKey::Handled
@@ -326,7 +326,7 @@ impl DetailView {
         };
         let total = document.len();
         let visible = Self::visible_rows(viewport_rows, error.is_some(), total);
-        let scroll = scroll.min(total.saturating_sub(visible));
+        let scroll = crate::view::clamp_scroll(total, visible, scroll);
         let mut rows: Vec<Line> = document.into_iter().skip(scroll).take(visible).collect();
         while rows.len() < viewport_rows.saturating_sub(PINNED_ROWS + usize::from(error.is_some()))
         {
@@ -349,24 +349,20 @@ impl DetailView {
     }
 
     fn hint(&self, kb: &KeybindingsManager, parallel: bool) -> String {
-        let key = |binding: &str, fallback: &str| {
-            kb.first_key(binding)
-                .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
-        };
         let arrows = format!(
             "{}/{}",
-            key("tui.select.up", "\u{2191}"),
-            key("tui.select.down", "\u{2193}")
+            kb.display_or("tui.select.up", "\u{2191}"),
+            kb.display_or("tui.select.down", "\u{2193}")
         );
         let pages = format!(
             "{}/{}",
-            key("tui.select.pageUp", "PgUp"),
-            key("tui.select.pageDown", "PgDn")
+            kb.display_or("tui.select.pageUp", "PgUp"),
+            kb.display_or("tui.select.pageDown", "PgDn")
         );
         let edges = format!(
             "{}/{}",
-            key("tui.select.top", "Home"),
-            key("tui.select.bottom", "End")
+            kb.display_or("tui.select.top", "Home"),
+            kb.display_or("tui.select.bottom", "End")
         );
         let (open, back) = super::super::drill_keys(kb);
         if self.files_open {

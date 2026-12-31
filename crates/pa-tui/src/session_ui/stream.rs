@@ -165,10 +165,7 @@ pub(super) fn streaming_tray_hint(
     if !turn_active || draft.trim().is_empty() {
         return None;
     }
-    let follow_up = keybindings
-        .first_key("app.message.followUp")
-        .map(|key| crate::keybindings::format_key_text(&key))
-        .unwrap_or_default();
+    let follow_up = keybindings.display_or("app.message.followUp", "");
     Some(format!("{follow_up} to queue message"))
 }
 
@@ -177,10 +174,7 @@ pub(super) fn streaming_tray_hint(
 pub(super) fn already_running_warning(
     keybindings: &crate::keybindings::KeybindingsManager,
 ) -> String {
-    let key = keybindings.first_key("app.clear").map_or_else(
-        || "Ctrl+C".to_string(),
-        |key| crate::keybindings::format_key_text(&key),
-    );
+    let key = keybindings.display_or("app.clear", "Ctrl+C");
     // The ⚠ prefix travels with the row text (the StatusKind tier is color
     // only).
     format!("\u{26a0} A bash command is already running. Press {key} to cancel it first.")

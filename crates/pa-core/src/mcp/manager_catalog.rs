@@ -3,6 +3,7 @@
 //! over resolved descriptors with ENDPOINT PINNING (an installed record keeps
 //! its approved endpoint even when the catalog URL moves), the paste install.
 
+use pa_types::time::now_ms;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -223,23 +224,11 @@ impl McpManager {
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_millis() as u64)
-        .unwrap_or_default()
-}
-
 fn expand_tilde(path: &str) -> PathBuf {
-    if path == "~" {
-        return std::env::var("HOME").map_or_else(|_| PathBuf::from("~"), PathBuf::from);
-    }
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(path)
+    pa_types::platform::dirs::expand_tilde_with_home(path, || {
+        std::env::var("HOME").ok().map(PathBuf::from)
+    })
+    .unwrap_or_else(|| PathBuf::from(path))
 }
 
 /// The catalog path: every HTTP catalog service is an integration whose config URL is the REPAIR

@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::cell::Cell;
 use std::fmt::Write as _;
 
-use crate::keybindings::{format_key_text, KeybindingsManager};
+use crate::keybindings::KeybindingsManager;
 use crate::markdown::{render_markdown, MarkdownStyle};
 use crate::theme::{Theme, ThemeColor};
 use crate::width::{truncate_line, wrap_line};
@@ -1050,7 +1050,7 @@ impl NodeView {
         };
         let error_rows = usize::from(error.is_some());
         let visible = visible_rows(viewport_rows, error.is_some());
-        let scroll = scroll.min(document.len().saturating_sub(visible));
+        let scroll = crate::view::clamp_scroll(document.len(), visible, scroll);
         rows.extend(document.into_iter().skip(scroll).take(visible));
         while rows.len() < viewport_rows.saturating_sub(2 + error_rows) {
             rows.push(vec![]);
@@ -1073,24 +1073,20 @@ impl NodeView {
 
     /// The bottom hint line.
     fn hint(&self, kb: &KeybindingsManager) -> String {
-        let key = |binding: &str, fallback: &str| {
-            kb.first_key(binding)
-                .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
-        };
         let arrows = format!(
             "{}/{}",
-            key("tui.select.up", "\u{2191}"),
-            key("tui.select.down", "\u{2193}")
+            kb.display_or("tui.select.up", "\u{2191}"),
+            kb.display_or("tui.select.down", "\u{2193}")
         );
         let pages = format!(
             "{}/{}",
-            key("tui.select.pageUp", "PgUp"),
-            key("tui.select.pageDown", "PgDn")
+            kb.display_or("tui.select.pageUp", "PgUp"),
+            kb.display_or("tui.select.pageDown", "PgDn")
         );
         let ends = format!(
             "{}/{}",
-            key("tui.select.top", "Home"),
-            key("tui.select.bottom", "End")
+            kb.display_or("tui.select.top", "Home"),
+            kb.display_or("tui.select.bottom", "End")
         );
         let (open, back) = super::drill_keys(kb);
         if self.files_open {

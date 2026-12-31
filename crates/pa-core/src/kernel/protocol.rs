@@ -21,7 +21,7 @@ pub enum Request {
         /// The runtime's own bootstrap execute (the host sends it after
         /// every restore attempt). The runtime's only use of the flag is
         /// to skip `boot_arm_persisted_runs()` in `_handle_execute`
-        /// (`prime-agent-runtime/src/rlm/repl.py`), so this execute never
+        /// (`prime-agent-runtime/src/rlm/repl/execute.py`), so this execute never
         /// releases the factory boot arm.
         runtime_bootstrap: bool,
     },

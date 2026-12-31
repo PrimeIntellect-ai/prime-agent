@@ -250,20 +250,6 @@ pub fn single_line(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// ISO timestamps cut to `YYYY-MM-DD HH:MM`.
-#[must_use]
-pub fn format_timestamp(value: &str) -> String {
-    let Some(cut) = value.get(..16) else {
-        return value.to_string();
-    };
-    let formatted = cut.replacen('T', " ", 1);
-    if formatted.contains(' ') && formatted.len() == 16 {
-        formatted
-    } else {
-        value.to_string()
-    }
-}
-
 /// The next-run label as a bare countdown ("45s", "5m", "10h"):
 /// rounded seconds under a minute, then rounded minutes, hours, and days,
 /// with a one-second floor. Bare countdown, no `in ` prefix (operator
