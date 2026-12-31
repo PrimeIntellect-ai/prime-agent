@@ -90,7 +90,7 @@ impl ActiveExecution {
 /// The kernel error of a user cancel whose interrupt was ignored: the cell
 /// did not stop within the grace, so the kernel was retired — the outcome
 /// names the retirement and the unsnapshotted state it may have lost.
-pub(crate) fn user_cancel_retirement_error() -> crate::kernel::shared::KernelError {
+fn user_cancel_retirement_error() -> crate::kernel::shared::KernelError {
     crate::kernel::shared::KernelError {
         ename: "CellUserCancelRetired".to_string(),
         evalue: "The cell did not stop on its cancel interrupt, so the kernel was retired; \

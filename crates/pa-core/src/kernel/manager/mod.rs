@@ -119,11 +119,6 @@ mod teardown;
 use lifecycle::{KernelLifecycle, Lifecycle, Starting};
 use requests::{append_truncated, describe_failure, HeadTailBuffer, Signal};
 
-#[allow(
-    unused_imports,
-    reason = "preserve the existing crate-visible manager path"
-)]
-pub(crate) use state::user_cancel_retirement_error;
 pub(crate) use state::{ActiveExecution, Inner, InternalExecuteResult};
 use state::{
     CaptureFreshness, ChildHandle, ExecBuffers, ExitInfo, Guarded, ManifestStat, MemoSlot,
