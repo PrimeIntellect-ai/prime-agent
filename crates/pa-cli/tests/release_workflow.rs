@@ -247,8 +247,16 @@ fn write_fixture_tarball(
                 b"[project]\n".to_vec(),
             ),
             (
+                "prime-agent-runtime/src/rlm/repl/__init__.py",
+                b"def main(): pass\n".to_vec(),
+            ),
+            (
+                "prime-agent-runtime/src/rlm/repl/__main__.py",
+                b"from . import main\nmain()\n".to_vec(),
+            ),
+            (
                 "prime-agent-runtime/src/rlm/repl.py",
-                b"# fixture runtime\n".to_vec(),
+                b"compatibility marker\n".to_vec(),
             ),
         ]);
         for name in [

@@ -101,7 +101,6 @@ _OWNERS = {
     '_consume_handoff_interrupt': execute,
     '_finish_locked': execute,
     '_finish_request': execute,
-    '_RUNTIME_FILE': execute,
     '_cell_stack': execute,
     '_safe_str': execute,
     '_cap_text': execute,

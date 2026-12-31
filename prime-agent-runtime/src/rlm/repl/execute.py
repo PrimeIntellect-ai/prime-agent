@@ -223,24 +223,18 @@ def _finish_request(rid: str) -> None:
         _finish_locked(rid)
 
 
-_RUNTIME_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "repl.py")
 _RUNTIME_FILES = frozenset(
-    {
-        _RUNTIME_FILE,
-        *(
-            os.path.join(os.path.dirname(__file__), filename)
-            for filename in (
-                "__init__.py",
-                "__main__.py",
-                "state.py",
-                "protocol.py",
-                "execute.py",
-                "snapshot.py",
-                "host.py",
-                "loop.py",
-            )
-        ),
-    }
+    os.path.join(os.path.dirname(__file__), filename)
+    for filename in (
+        "__init__.py",
+        "__main__.py",
+        "state.py",
+        "protocol.py",
+        "execute.py",
+        "snapshot.py",
+        "host.py",
+        "loop.py",
+    )
 )
 
 
@@ -253,6 +247,24 @@ def _cell_stack(stack: traceback.StackSummary) -> traceback.StackSummary | None:
     if start is None:
         return None
     return traceback.StackSummary.from_list([f for f in stack[start:] if f.filename not in _RUNTIME_FILES])
+
+
+def _filter_runtime_exception(te: traceback.TracebackException, seen: set[int]) -> None:
+    pending = [te]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if current.stack is not None:
+            current.stack = traceback.StackSummary.from_list(
+                [frame for frame in current.stack if frame.filename not in _RUNTIME_FILES]
+            )
+        pending.extend(reversed(current.exceptions or ()))
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
 
 
 def _safe_str(exc: BaseException) -> str:
@@ -299,6 +311,7 @@ def _cap_traceback_lines(lines: list[str]) -> list[str]:
 def _error_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
     # No cell frame (e.g. SyntaxError): exception-only keeps filename, source, and caret.
     te = traceback.TracebackException.from_exception(exc)
+    _filter_runtime_exception(te, set())
     stack = _cell_stack(te.stack)
     if stack is None:
         lines = traceback.format_exception_only(type(exc), exc)

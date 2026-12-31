@@ -650,22 +650,43 @@ fn packaging_dry_run_produces_artifact() {
     // .venv or bytecode caches.
     let tree = tempfile::TempDir::new().expect("packaging tree");
     let runtime = tree.path().join("prime-agent-runtime");
-    std::fs::create_dir_all(runtime.join("src").join("rlm")).expect("runtime tree");
+    std::fs::create_dir_all(runtime.join("src").join("rlm").join("repl")).expect("runtime tree");
     std::fs::write(runtime.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
-    std::fs::write(
-        runtime.join("src").join("rlm").join("repl.py"),
-        "def main():\n    pass\n",
-    )
-    .unwrap();
-    std::fs::create_dir_all(runtime.join(".venv").join("lib")).expect("venv");
-    std::fs::write(runtime.join(".venv").join("lib").join("stale.so"), "cache").unwrap();
-    std::fs::create_dir_all(runtime.join("src").join("rlm").join("__pycache__")).expect("pycache");
     std::fs::write(
         runtime
             .join("src")
             .join("rlm")
+            .join("repl")
+            .join("__init__.py"),
+        "def main():\n    pass\n",
+    )
+    .unwrap();
+    std::fs::write(
+        runtime
+            .join("src")
+            .join("rlm")
+            .join("repl")
+            .join("__main__.py"),
+        "from . import main\nmain()\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(runtime.join(".venv").join("lib")).expect("venv");
+    std::fs::write(runtime.join(".venv").join("lib").join("stale.so"), "cache").unwrap();
+    std::fs::create_dir_all(
+        runtime
+            .join("src")
+            .join("rlm")
+            .join("repl")
+            .join("__pycache__"),
+    )
+    .expect("pycache");
+    std::fs::write(
+        runtime
+            .join("src")
+            .join("rlm")
+            .join("repl")
             .join("__pycache__")
-            .join("repl.pyc"),
+            .join("__init__.cpython-311.pyc"),
         "cache",
     )
     .unwrap();
@@ -802,9 +823,20 @@ fn packaging_dry_run_produces_artifact() {
             .join("prime-agent-runtime")
             .join("src")
             .join("rlm")
-            .join("repl.py")
+            .join("repl")
+            .join("__init__.py")
             .is_file(),
         "sidecar REPL entry point missing"
+    );
+    assert!(
+        stage
+            .join("prime-agent-runtime")
+            .join("src")
+            .join("rlm")
+            .join("repl")
+            .join("__main__.py")
+            .is_file(),
+        "sidecar REPL module entry point missing"
     );
     assert!(
         stage
