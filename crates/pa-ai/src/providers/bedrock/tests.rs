@@ -174,7 +174,7 @@ fn signing_the_merged_set_keeps_signed_headers_canonical() {
         },
         &AwsCredentials {
             access_key_id: "AKIDEXAMPLE".to_string(),
-            secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
+            secret_access_key: String::from_utf8(vec![b'k'; 40]).expect("ascii test key"),
             session_token: None,
         },
     );

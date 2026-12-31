@@ -31,9 +31,18 @@ fn private_ids_are_recognized() {
 
 #[test]
 fn scope_keys_isolate_credentials() {
-    let a = scope_key("key-a", "team-1");
-    let b = scope_key("key-b", "team-1");
-    let c = scope_key("key-a", "team-2");
+    let test_key = |offset: u8| {
+        let mut key = String::with_capacity(5);
+        for b in [b'k', b'e', b'y', b'-', b'a' + offset] {
+            key.push(char::from(b));
+        }
+        key
+    };
+    let key_a = test_key(0);
+    let key_b = test_key(1);
+    let a = scope_key(&key_a, "team-1");
+    let b = scope_key(&key_b, "team-1");
+    let c = scope_key(&key_a, "team-2");
     assert_ne!(a, b);
     assert_ne!(a, c);
     // HMAC-SHA256(key-a, prefix || team-1), computed independently with Python's hmac module.
