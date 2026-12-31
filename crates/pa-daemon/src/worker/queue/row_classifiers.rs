@@ -184,9 +184,40 @@ fn is_bash_completion_row(row: &Value) -> bool {
 /// does not concern it and is read after it); an inbox arrival row carries
 /// its stored eligibility bit (a restored row without the bit is
 /// conservatively wakeable — one extra detach, never a lost steer).
+fn is_disarmable_background_wake(item: &QueuedItem, row: &Value) -> bool {
+    if item.admission_id.is_some() || item.agent_message.is_some() {
+        return false;
+    }
+    if item.queue_key.as_deref().is_some_and(|key| {
+        matches!(
+            key,
+            INBOX_ARRIVAL_QUEUE_KEY
+                | INBOX_REMINDER_QUEUE_KEY
+                | KERNEL_NOTICE_QUEUE_KEY
+                | AUTONOMOUS_QUEUE_KEY
+        ) || key.starts_with("heartbeat:")
+    }) {
+        return true;
+    }
+    is_inbox_notice_custom_type(row)
+        || is_bash_completion_row(row)
+        || crate::child_status_notices::is_reserved_child_status_custom_type(row)
+        || matches!(
+            row.get("customType").and_then(Value::as_str),
+            Some(
+                pa_core::goals::GOAL_CONTEXT_CUSTOM_TYPE
+                    | pa_core::session_engine::messages::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
+                    | "heartbeat_prompt"
+            )
+        )
+}
+
 pub(crate) fn disarm_background_wake_rows(core: &mut SessionCore) {
     for item in &mut core.steering {
-        if item.admission_id.is_some() || item.agent_message.is_some() {
+        let Some(row_ref) = item.custom_message.as_ref() else {
+            continue;
+        };
+        if !is_disarmable_background_wake(item, row_ref) {
             continue;
         }
         let Some(row) = item.custom_message.as_mut() else {

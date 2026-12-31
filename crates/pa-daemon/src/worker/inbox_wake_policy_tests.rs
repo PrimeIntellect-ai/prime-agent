@@ -606,4 +606,56 @@ fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_background_notices_o
         core.steering.iter().any(row_wakes_a_cell),
         "real user steering must stay armed for cell wakes"
     );
+
+    // Caller-supplied custom user steer (no admission_id, no background queue_key)
+    // must never be disarmed as a background wake.
+    core.steering.clear();
+    core.steering.push_back(QueuedItem {
+        message: "custom user steer".to_string(),
+        priority: QueuePriority::Background,
+        preview: None,
+        images: Vec::new(),
+        policy: TurnPolicy::Queued,
+        agent_message: None,
+        custom_message: Some(json!({
+            "customType": "user_extension_steer",
+            "content": "switch approach",
+            "display": true,
+        })),
+        admission_id: None,
+        queue_key: None,
+        done: None,
+        queue_visible: true,
+        forced_batch: false,
+    });
+    queue::disarm_background_wake_rows(&mut core);
+    assert!(
+        core.steering.iter().any(row_wakes_a_cell),
+        "custom user steer rows must stay armed for cell wakes"
+    );
+
+    // A disarmed inbox reminder must stay disarmed across partial-read refreshes.
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = std::sync::Arc::new(SessionInbox::open(dir.path().join("inbox.jsonl")).unwrap());
+    let first = inbox
+        .enqueue("bash-done", "bash", Some("k1"), "first done")
+        .unwrap();
+    let _second = inbox
+        .enqueue("bash-done", "bash", Some("k2"), "second done")
+        .unwrap();
+    let arrivals = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    core.steering.clear();
+    core.follow_up.clear();
+    core.busy = true;
+    queue::admit_inbox_reminder(&mut core, &inbox, 2);
+    assert!(core.steering.iter().any(row_wakes_a_cell));
+    queue::disarm_background_wake_rows(&mut core);
+    assert!(!core.steering.iter().any(row_wakes_a_cell));
+    let _ = inbox.read(None, None, None, None, Some("k1"));
+    assert_eq!(first.class, "bash-done");
+    queue::refresh_inbox_wake_rows_locked(&mut core, &arrivals, &inbox);
+    assert!(
+        !core.steering.iter().any(row_wakes_a_cell),
+        "refreshing a disarmed reminder after a partial read must not re-arm it"
+    );
 }

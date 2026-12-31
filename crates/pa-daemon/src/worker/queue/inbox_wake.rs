@@ -118,9 +118,10 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
             .chain(follow_up.iter_mut())
             .filter(|item| item.queue_key.as_deref() == Some(INBOX_REMINDER_QUEUE_KEY))
         {
-            // A reminder stays wakeable input and is nobody's pending
-            // cell delivery.
-            if rerender_inbox_notice(item, &reminder, count, true, false, false, false) {
+            // Preserve an already-disarmed reminder so partial inbox reads
+            // do not re-arm it to interrupt subsequent cells.
+            let reminder_wakes = row_wakes_a_cell(item);
+            if rerender_inbox_notice(item, &reminder, count, reminder_wakes, false, false, false) {
                 changed = true;
             }
         }
