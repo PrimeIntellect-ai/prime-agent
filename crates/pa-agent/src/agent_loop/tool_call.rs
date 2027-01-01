@@ -199,10 +199,8 @@ pub(crate) async fn execute_prepared_tool_call(
                     is_error: true,
                 };
             }
-            ExecutedToolCallOutcome {
-                result,
-                is_error: false,
-            }
+            let is_error = result.is_error;
+            ExecutedToolCallOutcome { result, is_error }
         }
         Err(error) => {
             // TS drains the pending update emissions on the error path,
@@ -370,6 +368,7 @@ pub(crate) async fn finalize_executed_tool_call(
                 }
                 if let Some(error) = overrides.is_error {
                     is_error = error;
+                    merged.is_error = error;
                 }
                 result = merged;
             }
@@ -606,5 +605,137 @@ mod tests {
             cb(AgentToolResult::text("late chunk"));
         }
         assert_eq!(*updates.lock().unwrap(), vec!["live chunk".to_string()]);
+    }
+
+    struct FailingOkTool;
+
+    impl AgentTool for FailingOkTool {
+        fn name(&self) -> &'static str {
+            "python_repl"
+        }
+
+        fn label(&self) -> &'static str {
+            "Python"
+        }
+
+        fn description(&self) -> &'static str {
+            "test python repl"
+        }
+
+        fn parameters(&self) -> &serde_json::Value {
+            static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| serde_json::json!({ "type": "object" }))
+        }
+
+        fn execute(
+            self: std::sync::Arc<Self>,
+            _tool_call_id: String,
+            _params: serde_json::Value,
+            _signal: AbortSignal,
+            _on_update: crate::types::AgentToolUpdateCallback,
+        ) -> crate::BoxFut<'static, anyhow::Result<AgentToolResult>> {
+            Box::pin(async {
+                let mut result = AgentToolResult::text("ZeroDivisionError: division by zero");
+                result.details = serde_json::json!({ "status": "error" });
+                result.is_error = true;
+                Ok(result)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ok_tool_result_with_is_error_propagates_to_outcome_event_and_message() {
+        let tool: std::sync::Arc<dyn AgentTool> = std::sync::Arc::new(FailingOkTool);
+        let prepared = PreparedToolCall {
+            tool_call: ToolCall {
+                id: "call-py-err".to_string(),
+                name: "python_repl".to_string(),
+                arguments: serde_json::json!({ "code": "1 / 0" }),
+                thought_signature: None,
+            },
+            tool,
+            args: serde_json::json!({ "code": "1 / 0" }),
+        };
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_events = std::sync::Arc::clone(&events);
+        let sink: AgentEventSink = std::sync::Arc::new(move |event| {
+            sink_events.lock().unwrap().push(event);
+            Box::pin(async { Ok(()) })
+        });
+        let executed =
+            execute_prepared_tool_call(&prepared, ToolProgressCadence::default(), None, &sink)
+                .await;
+        assert!(
+            executed.is_error,
+            "Ok result with is_error=true must stay error"
+        );
+        assert_eq!(executed.result.details["status"], "error");
+
+        let assistant = AssistantMessage {
+            content: Vec::new(),
+            api: "test".to_string(),
+            provider: "test".to_string(),
+            model: "test-1".to_string(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: crate::types::Usage::zero(),
+            stop_reason: crate::types::StopReason::ToolUse,
+            error_message: None,
+            stop_reason_raw: None,
+            timestamp: 0,
+        };
+        let model: crate::types::Model = serde_json::from_value(serde_json::json!({
+            "id": "test-1",
+            "name": "Test",
+            "api": "openai-completions",
+            "provider": "test",
+            "baseUrl": "http://127.0.0.1:1/v1",
+            "reasoning": false,
+            "input": ["text"],
+            "contextWindow": 8192,
+            "maxTokens": 1024,
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }))
+        .expect("model");
+        let config = AgentLoopConfig::new(
+            model,
+            std::sync::Arc::new(|_| Box::pin(async { Ok(Vec::new()) })),
+        );
+        let finalized = finalize_executed_tool_call(
+            &AgentContext::default(),
+            &assistant,
+            &prepared,
+            executed,
+            &config,
+            None,
+        )
+        .await
+        .expect("finalize");
+        assert!(finalized.is_error);
+
+        emit_tool_execution_end(&finalized, &sink)
+            .await
+            .expect("emit end");
+        let emitted = events.lock().unwrap();
+        let end_event = emitted.last().expect("ToolExecutionEnd emitted");
+        match end_event {
+            AgentEvent::ToolExecutionEnd {
+                is_error, result, ..
+            } => {
+                assert!(*is_error, "ToolExecutionEnd must carry is_error=true");
+                assert!(result.is_error);
+                assert_eq!(
+                    result.content,
+                    vec![crate::types::ToolResultContent::text(
+                        "ZeroDivisionError: division by zero"
+                    )]
+                );
+            }
+            other => panic!("expected ToolExecutionEnd, got {other:?}"),
+        }
+
+        let msg = create_tool_result_message(&finalized);
+        assert!(msg.is_error, "ToolResultMessage must carry is_error=true");
     }
 }
