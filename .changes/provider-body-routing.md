@@ -1,0 +1,1 @@
+- Added the `compat.providerBody` model setting to forward a verbatim top-level `provider` object on OpenAI-compatible requests, so a `models.json` model can route by price (for example Zenmux `{"routing":{"type":"priority","primary_factor":"price"}}`).
