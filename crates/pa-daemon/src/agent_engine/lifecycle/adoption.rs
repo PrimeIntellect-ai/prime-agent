@@ -65,6 +65,14 @@ impl AgentSessionEngine {
         {
             built.session.set_compaction_summary_sink(sink);
         }
+        if let Some(sink) = self
+            .compaction_summary_reset_sink
+            .lock()
+            .expect("compaction summary reset sink lock")
+            .clone()
+        {
+            built.session.set_compaction_summary_reset_sink(sink);
+        }
         // The in-run autonomous continuation hook (the goal seam keeps its own boundary mint).
         self.install_autonomous_continuation_hook_on(built.session.agent());
         if let Some(children) = &self.children {

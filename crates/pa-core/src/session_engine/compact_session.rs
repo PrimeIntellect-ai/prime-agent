@@ -7,9 +7,11 @@ use pa_types::session::{AgentMessage, FileEntry};
 use super::compaction::{estimate_context_tokens, find_cut_point, CutPointResult};
 use super::compaction_exec;
 use super::compaction_exec::{
-    add_assistant_usage, build_summarization_request, build_turn_prefix_request,
-    compaction_entry_for, complete_summary_call, details_for, file_ops_block, split_summary,
-    summed_usage, CompactionDetails, CompactionResult, SummaryDeltaSink, SummarySlice,
+    add_assistant_usage, build_cached_summarization_request, build_summarization_request,
+    build_turn_prefix_request, cached_summary_reasoning, compaction_entry_for,
+    complete_summary_call, complete_summary_call_with_usage, details_for, file_ops_block,
+    model_clears_thinking_on_user_turn, split_summary, summed_usage, CompactionDetails,
+    CompactionResult, LiveCompactionContext, SummaryDeltaSink, SummaryResetSink, SummarySlice,
     NO_PRIOR_HISTORY,
 };
 use super::compaction_utils;
@@ -54,11 +56,13 @@ pub struct CompactOptions<'a> {
     /// The history summarizer call streams its text deltas through it live,
     /// and the run flushes the parts the live stream cannot carry in order.
     pub summary_delta: Option<SummaryDeltaSink>,
+    pub summary_reset: Option<SummaryResetSink>,
     /// The session's semantic-edge recorder (TS `semanticCompaction` in
     /// `_performCompaction`): each summary wire call carries its own
     /// request id, and the compaction's terminal event lands before the
     /// compaction entry persists. `None` records nothing.
     pub semantic_edges: Option<std::sync::Arc<super::semantic_edges::SemanticEdgeRecorder>>,
+    pub live_context: Option<LiveCompactionContext>,
 }
 
 /// The model-visible message produced by a session entry (summarizer input).
@@ -134,6 +138,7 @@ pub(crate) struct CompactionAttempt {
     previous_summary: Option<String>,
     recent_state_anchor: Option<String>,
     pub(crate) history: Vec<AgentMessage>,
+    pub(crate) cached_prefix: Vec<AgentMessage>,
     pub(crate) turn_prefix_messages: Vec<AgentMessage>,
     tokens_before: u64,
     details: CompactionDetails,
@@ -210,6 +215,8 @@ pub(crate) fn prepare_attempt(
         .iter()
         .filter_map(message_from_entry)
         .collect();
+    let cached_prefix: Vec<AgentMessage> =
+        crate::session::build_session_context_prefix(&entries, prefix_leaf.as_deref(), history_end);
     let turn_prefix_messages: Vec<AgentMessage> = entries[history_end..cut.first_kept_entry_index]
         .iter()
         .filter_map(message_from_entry)
@@ -245,6 +252,7 @@ pub(crate) fn prepare_attempt(
         previous_summary,
         recent_state_anchor,
         history,
+        cached_prefix,
         turn_prefix_messages,
         tokens_before,
         details,
@@ -268,6 +276,121 @@ pub(crate) fn prepare_attempt(
 ///
 /// Returns an error when either wire call fails; `complete_summary_call`
 /// labels the unusable replies.
+#[allow(clippy::too_many_arguments)]
+async fn cached_summary_call_with_retry(
+    bill: &SummaryBill,
+    compaction: Option<&super::semantic_edges::SemanticCompaction>,
+    summary_headers: Option<std::collections::BTreeMap<String, String>>,
+    model: &pa_types::ai::Model,
+    session_id: &str,
+    api_key: Option<String>,
+    max_tokens: u64,
+    mut context: pa_types::ai::Context,
+    on_delta: Option<SummaryDeltaSink>,
+    failure: &'static str,
+) -> Result<SummarySlice, (Option<pa_types::ai::Usage>, anyhow::Error)> {
+    let reasoning = cached_summary_reasoning(model);
+    let failed_slot = std::sync::Mutex::new(None);
+    let first = match super::semantic_edges::summary_slice_call(
+        compaction,
+        summary_headers.clone(),
+        |headers| {
+            complete_summary_call_with_usage(
+                model,
+                session_id,
+                api_key.clone(),
+                headers,
+                max_tokens,
+                context.clone(),
+                reasoning,
+                on_delta.clone(),
+                Some(&failed_slot),
+                failure,
+            )
+        },
+    )
+    .await
+    {
+        Ok(slice) => slice,
+        Err(error) => {
+            let spent = failed_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            bill.add(model, spent.as_ref());
+            return Err((spent, error));
+        }
+    };
+    bill.add(model, first.usage.as_ref());
+    if !first.truncated {
+        return Ok(first);
+    }
+    super::compaction_trace::trace("compact.summarizer_retry", &serde_json::Value::Null);
+    if let Some(pa_types::ai::Message::User(user)) = context.messages.last_mut() {
+        if let UserContent::Blocks(blocks) = &mut user.content {
+            blocks.push(UserContentBlock::Text(TextContent {
+                text: super::compaction::SHORTER_SUMMARY_INSTRUCTION.to_string(),
+                text_signature: None,
+                rest: serde_json::Map::default(),
+            }));
+        }
+    }
+    let retry_failed_slot = std::sync::Mutex::new(None);
+    let retry =
+        match super::semantic_edges::summary_slice_call(compaction, summary_headers, |headers| {
+            complete_summary_call_with_usage(
+                model,
+                session_id,
+                api_key,
+                headers,
+                max_tokens,
+                context,
+                reasoning,
+                None,
+                Some(&retry_failed_slot),
+                failure,
+            )
+        })
+        .await
+        {
+            Ok(slice) => slice,
+            Err(error) => {
+                let retry_spent = retry_failed_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                bill.add(model, retry_spent.as_ref());
+                let mut total = first.usage;
+                if let Some(retry_usage) = retry_spent {
+                    match total.as_mut() {
+                        Some(existing) => add_assistant_usage(existing, &retry_usage),
+                        None => total = Some(retry_usage),
+                    }
+                }
+                return Err((total, error));
+            }
+        };
+    bill.add(model, retry.usage.as_ref());
+    let mut usage = first.usage.unwrap_or_default();
+    if let Some(retry_usage) = &retry.usage {
+        add_assistant_usage(&mut usage, retry_usage);
+    }
+    let summary = if retry.truncated {
+        format!(
+            "{}\n\n{}",
+            super::compaction::SUMMARY_TRUNCATED_MARKER,
+            retry.summary
+        )
+    } else {
+        retry.summary
+    };
+    Ok(SummarySlice {
+        summary,
+        usage: Some(usage),
+        truncated: retry.truncated,
+    })
+}
+
 #[allow(clippy::too_many_arguments)] // the call mirrors complete_summary_call's shape
 async fn summary_call_with_retry(
     bill: &SummaryBill,
@@ -418,11 +541,129 @@ pub(crate) async fn summarize_attempt(
                 "compact.summarizer_no_history",
                 &serde_json::Value::Null,
             );
-            return Ok(SummarySlice {
-                summary: NO_PRIOR_HISTORY.to_string(),
-                usage: None,
-                truncated: false,
-            });
+            return Ok((
+                SummarySlice {
+                    summary: NO_PRIOR_HISTORY.to_string(),
+                    usage: None,
+                    truncated: false,
+                },
+                false,
+            ));
+        }
+        let same_session_model =
+            model.provider == options.model.provider && model.id == options.model.id;
+        if same_session_model && model_clears_thinking_on_user_turn(&model) {
+            super::compaction_trace::trace(
+                "compact.kv_prefix_skipped_clear_thinking",
+                &serde_json::json!({ "model": model.id }),
+            );
+        } else if same_session_model {
+            if let Some(live_ctx) = options.live_context.as_ref() {
+                if let Some(cached_messages) = build_cached_summarization_request(
+                    &attempt.cached_prefix,
+                    options.custom_instructions,
+                    attempt.previous_summary.as_deref(),
+                    attempt.recent_state_anchor.as_deref(),
+                    live_ctx.block_images,
+                ) {
+                    super::compaction_trace::trace(
+                        "compact.kv_prefix_attempt",
+                        &serde_json::json!({
+                            "prefixMessages": cached_messages.len().saturating_sub(1),
+                            "tools": live_ctx.tools.len(),
+                        }),
+                    );
+                    let cached_context = pa_types::ai::Context {
+                        system_prompt: Some(live_ctx.system_prompt.clone()),
+                        messages: cached_messages,
+                        tools: Some(live_ctx.tools.clone()),
+                    };
+                    let cached_emitted =
+                        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let cached_sink = options.summary_delta.as_ref().map(|sink| {
+                        let sink = std::sync::Arc::clone(sink);
+                        let emitted = std::sync::Arc::clone(&cached_emitted);
+                        std::sync::Arc::new(move |delta: &str| {
+                            if !delta.is_empty() {
+                                emitted.store(true, std::sync::atomic::Ordering::Relaxed);
+                                sink(delta);
+                            }
+                        }) as SummaryDeltaSink
+                    });
+                    match cached_summary_call_with_retry(
+                        bill,
+                        attempt.semantic_compaction.as_ref(),
+                        summary_headers.clone(),
+                        &model,
+                        &attempt.session_id,
+                        api_key.clone(),
+                        history_max_tokens,
+                        cached_context,
+                        cached_sink,
+                        "Summarization failed",
+                    )
+                    .await
+                    {
+                        Ok(slice) => return Ok((slice, false)),
+                        Err((_, error)) if pa_agent::abort::is_abort_error(&error) => {
+                            return Err(error);
+                        }
+                        Err((cached_spent, error)) => {
+                            let prior_emitted =
+                                cached_emitted.load(std::sync::atomic::Ordering::Relaxed);
+                            super::compaction_trace::trace(
+                                "compact.kv_prefix_fallback",
+                                &serde_json::json!({
+                                    "error": format!("{error:#}"),
+                                    "priorDeltasEmitted": prior_emitted,
+                                }),
+                            );
+                            let suppress_remainder = if prior_emitted {
+                                if let Some(reset) = options.summary_reset.as_ref() {
+                                    reset();
+                                    false
+                                } else {
+                                    true
+                                }
+                            } else {
+                                false
+                            };
+                            let fallback_sink = if suppress_remainder {
+                                None
+                            } else {
+                                options.summary_delta.clone()
+                            };
+                            let request = build_summarization_request(
+                                &attempt.history,
+                                options.custom_instructions,
+                                attempt.previous_summary.as_deref(),
+                                attempt.recent_state_anchor.as_deref(),
+                                options.settings.reserve_tokens,
+                            );
+                            let mut slice = summary_call_with_retry(
+                                bill,
+                                attempt.semantic_compaction.as_ref(),
+                                summary_headers.clone(),
+                                &model,
+                                &attempt.session_id,
+                                api_key.clone(),
+                                history_max_tokens,
+                                request,
+                                fallback_sink,
+                                "Summarization failed",
+                            )
+                            .await?;
+                            if let Some(spent) = cached_spent {
+                                match slice.usage.as_mut() {
+                                    Some(existing) => add_assistant_usage(existing, &spent),
+                                    None => slice.usage = Some(spent),
+                                }
+                            }
+                            return Ok((slice, suppress_remainder));
+                        }
+                    }
+                }
+            }
         }
         let request = build_summarization_request(
             &attempt.history,
@@ -431,7 +672,7 @@ pub(crate) async fn summarize_attempt(
             attempt.recent_state_anchor.as_deref(),
             options.settings.reserve_tokens,
         );
-        summary_call_with_retry(
+        let slice = summary_call_with_retry(
             bill,
             attempt.semantic_compaction.as_ref(),
             summary_headers.clone(),
@@ -443,7 +684,8 @@ pub(crate) async fn summarize_attempt(
             options.summary_delta.clone(),
             "Summarization failed",
         )
-        .await
+        .await?;
+        Ok((slice, false))
     };
     let turn_prefix_call = async {
         if !attempt.cut.is_split_turn || attempt.turn_prefix_messages.is_empty() {
@@ -472,7 +714,7 @@ pub(crate) async fn summarize_attempt(
         Ok(Some(slice))
     };
     let (history_slice, turn_prefix_slice) = tokio::join!(history_call, turn_prefix_call);
-    let history_slice = history_slice?;
+    let (history_slice, suppress_remainder_sink) = history_slice?;
     let turn_prefix_slice = turn_prefix_slice?;
     super::compaction_trace::trace(
         "compact.summarizer_resolved",
@@ -495,21 +737,23 @@ pub(crate) async fn summarize_attempt(
 
     // The live block converges to the exact committed summary: the split marker
     // with the completed turn-prefix summary and the file-operations suffix flush here.
-    if let Some(sink) = options.summary_delta.as_ref() {
-        let mut remainder = match &turn_prefix_slice {
-            Some(prefix) => split_summary("", &prefix.summary),
-            None => String::new(),
-        };
-        remainder.push_str(&file_ops_block(
-            &attempt.details.read_files,
-            &attempt.details.modified_files,
-        ));
-        if !remainder.is_empty() {
-            sink(&remainder);
+    if !suppress_remainder_sink {
+        if let Some(sink) = options.summary_delta.as_ref() {
+            let mut remainder = match &turn_prefix_slice {
+                Some(prefix) => split_summary("", &prefix.summary),
+                None => String::new(),
+            };
+            remainder.push_str(&file_ops_block(
+                &attempt.details.read_files,
+                &attempt.details.modified_files,
+            ));
+            if !remainder.is_empty() {
+                sink(&remainder);
+            }
         }
+        // The split join carries the turn-prefix summary behind the history
+        // summary; the file-operation block rides the summary on both paths.
     }
-    // The split join carries the turn-prefix summary behind the history
-    // summary; the file-operation block rides the summary on both paths.
     let mut summary = match &turn_prefix_slice {
         Some(prefix) => split_summary(&history_slice.summary, &prefix.summary),
         None => history_slice.summary.clone(),

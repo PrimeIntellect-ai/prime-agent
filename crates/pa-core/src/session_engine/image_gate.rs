@@ -99,6 +99,71 @@ pub(crate) fn without_images(messages: Vec<Message>) -> Vec<Message> {
         .collect()
 }
 
+fn ai_placeholder() -> pa_types::ai::TextContent {
+    pa_types::ai::TextContent {
+        text: IMAGE_PLACEHOLDER.to_string(),
+        text_signature: None,
+        rest: serde_json::Map::default(),
+    }
+}
+
+fn replace_ai_image_blocks(
+    blocks: Vec<pa_types::ai::UserContentBlock>,
+) -> Vec<pa_types::ai::UserContentBlock> {
+    let mut kept: Vec<pa_types::ai::UserContentBlock> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let block = match block {
+            pa_types::ai::UserContentBlock::Image(_) => {
+                pa_types::ai::UserContentBlock::Text(ai_placeholder())
+            }
+            other => other,
+        };
+        let repeated = matches!(
+            (&block, kept.last()),
+            (
+                pa_types::ai::UserContentBlock::Text(text),
+                Some(pa_types::ai::UserContentBlock::Text(previous)),
+            ) if text.text == IMAGE_PLACEHOLDER && previous.text == IMAGE_PLACEHOLDER
+        );
+        if !repeated {
+            kept.push(block);
+        }
+    }
+    kept
+}
+
+pub(crate) fn without_ai_images(
+    messages: Vec<pa_types::ai::Message>,
+) -> Vec<pa_types::ai::Message> {
+    messages
+        .into_iter()
+        .map(|message| match message {
+            pa_types::ai::Message::User(mut user) => {
+                if let pa_types::ai::UserContent::Blocks(blocks) = &mut user.content {
+                    if blocks
+                        .iter()
+                        .any(|block| matches!(block, pa_types::ai::UserContentBlock::Image(_)))
+                    {
+                        *blocks = replace_ai_image_blocks(std::mem::take(blocks));
+                    }
+                }
+                pa_types::ai::Message::User(user)
+            }
+            pa_types::ai::Message::ToolResult(mut result) => {
+                if result
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, pa_types::ai::UserContentBlock::Image(_)))
+                {
+                    result.content = replace_ai_image_blocks(std::mem::take(&mut result.content));
+                }
+                pa_types::ai::Message::ToolResult(result)
+            }
+            other @ pa_types::ai::Message::Assistant(_) => other,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
