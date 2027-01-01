@@ -7,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import errno
+import stat
+from unittest import mock
 from pathlib import Path
 
 from rlm import file_guard
@@ -375,6 +378,201 @@ class EditReadGuardReplIntegrationTest(unittest.TestCase):
             finally:
                 repl.close()
 
+
+
+class AtomicWriteEditSkillTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._dir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._dir.name)
+        self.edit_mod = _load_edit_module()
+        file_guard.reset()
+
+    def tearDown(self) -> None:
+        file_guard.reset()
+        self._dir.cleanup()
+
+    def _run_edit(self, path: Path, old: str, new: str) -> str:
+        return asyncio.run(self.edit_mod.run(str(path), old, new))
+
+    def test_edit_preserves_mode_bits(self) -> None:
+        script = self.tmp / "run.sh"
+        script.write_text("#!/bin/sh\necho before\n", encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(script, 0o755)
+            self.assertEqual(stat.S_IMODE(os.stat(script).st_mode), 0o755)
+
+        self._run_edit(script, "before", "after")
+        self.assertEqual(script.read_text(encoding="utf-8"), "#!/bin/sh\necho after\n")
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(os.stat(script).st_mode), 0o755)
+
+    def test_edit_preserves_symlinks_and_updates_target(self) -> None:
+        if os.name == "nt":
+            self.skipTest("symlink creation requires elevated privileges on Windows")
+        real_dir = self.tmp / "real"
+        link_dir = self.tmp / "links"
+        real_dir.mkdir()
+        link_dir.mkdir()
+        target = real_dir / "config.txt"
+        target.write_text("value=one\n", encoding="utf-8")
+        os.chmod(target, 0o740)
+        link = link_dir / "config.txt"
+        os.symlink(target, link)
+
+        self._run_edit(link, "one", "two")
+        self.assertTrue(link.is_symlink(), "edit must not replace symlink with regular file")
+        self.assertEqual(link.resolve(), target.resolve())
+        self.assertEqual(target.read_text(encoding="utf-8"), "value=two\n")
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o740)
+
+    def test_replace_failure_preserves_original_and_cleans_up_temp_files(self) -> None:
+        target = self.tmp / "important.txt"
+        original = "original intact content\n"
+        target.write_text(original, encoding="utf-8")
+
+        def fail_replace(*args: object, **kwargs: object) -> None:
+            raise OSError("simulated replace failure")
+
+        with mock.patch.object(self.edit_mod, "_replace_file", side_effect=fail_replace):
+            with self.assertRaises(OSError):
+                self._run_edit(target, "intact", "corrupted")
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["important.txt"])
+
+    def test_write_failure_mid_stream_preserves_original_and_cleans_up_temp_files(self) -> None:
+        target = self.tmp / "midwrite.txt"
+        original = "keep me safe\n"
+        target.write_text(original, encoding="utf-8")
+
+        class FailingStream:
+            def __init__(self, fd: int) -> None:
+                self._fd = fd
+
+            def __enter__(self) -> "FailingStream":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                os.close(self._fd)
+
+            def write(self, data: str) -> int:
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch("os.fdopen", side_effect=lambda fd, *a, **kw: FailingStream(fd)):
+            with self.assertRaises(OSError):
+                self._run_edit(target, "safe", "lost")
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["midwrite.txt"])
+
+    def test_fsync_failure_preserves_original_and_cleans_up_temp_files(self) -> None:
+        target = self.tmp / "fsync-fail.txt"
+        original = "durable original\n"
+        target.write_text(original, encoding="utf-8")
+
+        with mock.patch("os.fsync", side_effect=OSError(errno.EIO, "I/O error")):
+            with self.assertRaises(OSError):
+                self._run_edit(target, "original", "lost")
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["fsync-fail.txt"])
+
+    def test_read_only_target_file_raises_permission_error(self) -> None:
+        target = self.tmp / "readonly.txt"
+        original = "do not overwrite\n"
+        target.write_text(original, encoding="utf-8")
+        if os.name != "nt" and getattr(os, "geteuid", lambda: 1)() != 0:
+            os.chmod(target, 0o444)
+            try:
+                with self.assertRaises(PermissionError):
+                    self._run_edit(target, "overwrite", "touch")
+            finally:
+                os.chmod(target, 0o644)
+        else:
+            with mock.patch("os.access", return_value=False):
+                with self.assertRaises(PermissionError):
+                    self._run_edit(target, "overwrite", "touch")
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["readonly.txt"])
+
+    def test_hard_linked_file_preserves_inode_and_updates_both_links(self) -> None:
+        first = self.tmp / "first.txt"
+        second = self.tmp / "second.txt"
+        first.write_text("shared=before\n", encoding="utf-8")
+        os.link(first, second)
+        before_ino = os.stat(first).st_ino
+
+        self._run_edit(first, "before", "after")
+        self.assertEqual(os.stat(first).st_ino, before_ino)
+        self.assertEqual(os.stat(second).st_ino, before_ino)
+        self.assertEqual(second.read_text(encoding="utf-8"), "shared=after\n")
+
+    def test_extended_acl_file_preserves_inode(self) -> None:
+        target = self.tmp / "acl.txt"
+        target.write_text("acl=old\n", encoding="utf-8")
+        before_ino = os.stat(target).st_ino
+        if hasattr(os, "listxattr"):
+            with mock.patch("os.listxattr", return_value=["system.posix_acl_access"]):
+                self._run_edit(target, "old", "new")
+            self.assertEqual(os.stat(target).st_ino, before_ino)
+            self.assertEqual(target.read_text(encoding="utf-8"), "acl=new\n")
+
+    def test_writable_file_in_readonly_dir_falls_back_to_in_place_write(self) -> None:
+        sub = self.tmp / "ro-dir"
+        sub.mkdir()
+        target = sub / "editable.txt"
+        target.write_text("mode=before\n", encoding="utf-8")
+        before_ino = os.stat(target).st_ino
+        orig_access = os.access
+
+        def deny_dir_write(path: object, mode: int) -> bool:
+            if os.fspath(path) == str(sub) and mode == os.W_OK:
+                return False
+            return orig_access(path, mode)
+
+        with (
+            mock.patch("os.access", side_effect=deny_dir_write),
+            mock.patch("tempfile.mkstemp", side_effect=AssertionError("must write in place")),
+        ):
+            self._run_edit(target, "before", "after")
+        self.assertEqual(os.stat(target).st_ino, before_ino)
+        self.assertEqual(target.read_text(encoding="utf-8"), "mode=after\n")
+
+    def test_non_acl_xattr_and_foreign_owner_preserve_inode(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX xattr and uid/gid checks apply on POSIX")
+        target = self.tmp / "meta.txt"
+        target.write_text("meta=one\n", encoding="utf-8")
+        before_ino = os.stat(target).st_ino
+        current = "one"
+        if hasattr(os, "listxattr"):
+            with (
+                mock.patch("os.listxattr", return_value=["user.mime_type"]),
+                mock.patch("tempfile.mkstemp", side_effect=AssertionError("must write in place")),
+            ):
+                self._run_edit(target, current, "two")
+            current = "two"
+            self.assertEqual(os.stat(target).st_ino, before_ino)
+            self.assertEqual(target.read_text(encoding="utf-8"), "meta=two\n")
+
+            # A parent directory default ACL must also trigger in-place write.
+            def parent_default_acl(path: object) -> list[str]:
+                if os.fspath(path) == str(self.tmp):
+                    return ["system.posix_acl_default"]
+                return []
+
+            with (
+                mock.patch("os.listxattr", side_effect=parent_default_acl),
+                mock.patch("tempfile.mkstemp", side_effect=AssertionError("must write in place")),
+            ):
+                self._run_edit(target, current, "two_b")
+            current = "two_b"
+            self.assertEqual(os.stat(target).st_ino, before_ino)
+
+        with (
+            mock.patch("os.geteuid", return_value=os.stat(target).st_uid + 1),
+            mock.patch("tempfile.mkstemp", side_effect=AssertionError("must write in place")),
+        ):
+            self._run_edit(target, current, "three")
+        self.assertEqual(os.stat(target).st_ino, before_ino)
+        self.assertEqual(target.read_text(encoding="utf-8"), "meta=three\n")
 
 if __name__ == "__main__":
     unittest.main()
