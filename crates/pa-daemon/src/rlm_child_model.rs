@@ -61,6 +61,33 @@ pub fn resolve_child_model(
     Ok(model)
 }
 
+fn subagent_default_model(cwd: &Path, agent_dir: &Path) -> Option<String> {
+    pa_core::settings::SettingsManager::create(cwd, agent_dir).get_subagent_default_model()
+}
+
+/// Resolve a subagent model before allowlist enforcement, applying `subagentDefaultModel`
+/// when `use_subagent_default` is true and no explicit `reference` is given.
+///
+/// # Errors
+/// Returns an error when the resolved reference cannot be matched against the catalog.
+pub fn resolve_subagent_model_unchecked(
+    cwd: &Path,
+    agent_dir: &Path,
+    reference: Option<&str>,
+    parent_model: Option<&str>,
+    use_subagent_default: bool,
+) -> Result<String> {
+    let default_model = (use_subagent_default && reference.is_none())
+        .then(|| subagent_default_model(cwd, agent_dir))
+        .flatten();
+    resolve_child_model_unchecked(
+        agent_dir,
+        reference.or(default_model.as_deref()),
+        parent_model,
+        "subagent",
+    )
+}
+
 /// The resolution before the allowlist gate: `None` inherits the parent model; a reference resolves
 /// parent equality first, then an exact catalog selector, then a unique short-form match.
 /// Public for the daemonless print host: print sessions do not enforce
@@ -656,5 +683,133 @@ mod tests {
         );
         let lane = cap_text(&wide_json, ANSWER_TEXT_MAX_CHARS);
         assert_eq!(lane, wide_json, "a wide-but-bounded JSON keeps its tail");
+    }
+
+    #[test]
+    fn subagent_default_model_honors_precedence_and_project_override() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("workspace");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        write_catalog(&agent_dir);
+
+        assert_eq!(
+            resolve_subagent_model_unchecked(
+                &cwd,
+                &agent_dir,
+                None,
+                Some("test-provider/glm-5.3"),
+                true,
+            )
+            .unwrap(),
+            "test-provider/glm-5.3"
+        );
+
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"subagentDefaultModel": "   "}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_subagent_model_unchecked(
+                &cwd,
+                &agent_dir,
+                None,
+                Some("test-provider/glm-5.3"),
+                true,
+            )
+            .unwrap(),
+            "test-provider/glm-5.3"
+        );
+
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"subagentDefaultModel": "test-provider/glm-5.3-turbo"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_subagent_model_unchecked(
+                &cwd,
+                &agent_dir,
+                None,
+                Some("test-provider/glm-5.3"),
+                true,
+            )
+            .unwrap(),
+            "test-provider/glm-5.3-turbo"
+        );
+        assert_eq!(
+            resolve_subagent_model_unchecked(
+                &cwd,
+                &agent_dir,
+                Some("test-provider/glm-5.3"),
+                Some("test-provider/glm-5.3"),
+                true,
+            )
+            .unwrap(),
+            "test-provider/glm-5.3"
+        );
+        assert_eq!(
+            resolve_subagent_model_unchecked(
+                &cwd,
+                &agent_dir,
+                None,
+                Some("test-provider/glm-5.3"),
+                false,
+            )
+            .unwrap(),
+            "test-provider/glm-5.3"
+        );
+
+        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::write(
+            cwd.join(".prime/agent/settings.json"),
+            r#"{"subagentDefaultModel": "glm-5.3"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_subagent_model_unchecked(
+                &cwd,
+                &agent_dir,
+                None,
+                Some("test-provider/glm-5.3-turbo"),
+                true,
+            )
+            .unwrap(),
+            "test-provider/glm-5.3"
+        );
+    }
+
+    #[test]
+    fn subagent_default_model_respects_daemon_allowlist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("workspace");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        write_catalog(&agent_dir);
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"subagentDefaultModel": "test-provider/glm-5.3-turbo", "allowedModels": ["test-provider/glm-5.3"]}"#,
+        )
+        .unwrap();
+        let settings = pa_core::settings::SettingsManager::create(&cwd, &agent_dir);
+        let allowlist = crate::model_allowlist::from_settings(&settings);
+        let default_model = settings.get_subagent_default_model();
+        let error = resolve_child_model(
+            &agent_dir,
+            default_model.as_deref(),
+            Some("test-provider/glm-5.3"),
+            "subagent",
+            &allowlist,
+        )
+        .expect_err("disallowed subagentDefaultModel must be refused");
+        assert!(
+            error
+                .downcast_ref::<pa_core::models::ModelAllowlistRefusal>()
+                .is_some(),
+            "{error}"
+        );
     }
 }

@@ -676,6 +676,52 @@ pub(crate) async fn dispose_inline_subagents(root: &Arc<InlineSessionNode>) {
 /// the same process, driven by the quiescence loop.
 struct InlineHost(Arc<InlineSessionNode>);
 
+async fn resolve_inline_child_model(
+    node: &InlineSessionNode,
+    agent_dir: &std::path::Path,
+    request: &RlmSpawnRequest,
+    thinking: pa_types::ai::ModelThinkingLevel,
+) -> anyhow::Result<(String, ChildLane, pa_types::ai::ModelThinkingLevel)> {
+    let use_subagent_default = request.model.is_none()
+        && request.kind == pa_core::session_engine::rlm_host::RlmSpawnKind::Subagent;
+    let parent_cwd = node.recipe.options.config.cwd.clone();
+    let agent_dir_owned = agent_dir.to_path_buf();
+    let explicit_model = request.model.clone();
+    let parent_model = node.model_selector.lock().unwrap().clone();
+    let selector = tokio::task::spawn_blocking(move || {
+        pa_daemon::rlm_child_model::resolve_subagent_model_unchecked(
+            &parent_cwd,
+            &agent_dir_owned,
+            explicit_model.as_deref(),
+            parent_model.as_deref(),
+            use_subagent_default,
+        )
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("subagent model resolution task failed: {error}"))?
+    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+    pa_daemon::rlm_child_model::assert_thinking_supported(
+        agent_dir,
+        request.thinking.as_deref(),
+        &selector,
+    )
+    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+    let auth = pa_core::auth::AuthStorage::create(agent_dir);
+    let registry = pa_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
+    let all: Vec<Model> = registry.get_all().to_vec();
+    let resolved = crate::print_runtime::resolve_cli_model_warning_to_stderr(
+        /*cli_provider*/ None, &selector, &all,
+    );
+    if let Some(error) = resolved.error {
+        return Err(anyhow::Error::msg(error));
+    }
+    let Some(model) = resolved.model else {
+        return Err(anyhow::Error::msg("No matching model found."));
+    };
+    let thinking = pa_ai::models::clamp_thinking_level(&model, thinking);
+    Ok((selector, ChildLane::Real(Box::new(model)), thinking))
+}
+
 impl RlmSubagentHost for InlineHost {
     /// Admit one inline child (TS `_startRlmChildRun` minus the usage
     /// attribution the daemonless host does not keep): depth gate, name
@@ -779,36 +825,7 @@ impl RlmSubagentHost for InlineHost {
                     thinking,
                 )
             } else {
-                let selector = pa_daemon::rlm_child_model::resolve_child_model_unchecked(
-                    &config.agent_dir,
-                    request.model.as_deref(),
-                    node.model_selector.lock().unwrap().as_deref(),
-                    "subagent",
-                )
-                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
-                pa_daemon::rlm_child_model::assert_thinking_supported(
-                    &config.agent_dir,
-                    request.thinking.as_deref(),
-                    &selector,
-                )
-                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
-                let auth = pa_core::auth::AuthStorage::create(&config.agent_dir);
-                let registry = pa_core::models::ModelRegistry::create(
-                    auth,
-                    config.agent_dir.join("models.json"),
-                );
-                let all: Vec<Model> = registry.get_all().to_vec();
-                let resolved = crate::print_runtime::resolve_cli_model_warning_to_stderr(
-                    /*cli_provider*/ None, &selector, &all,
-                );
-                if let Some(error) = resolved.error {
-                    return Err(anyhow::Error::msg(error));
-                }
-                let Some(model) = resolved.model else {
-                    return Err(anyhow::Error::msg("No matching model found."));
-                };
-                let thinking = pa_ai::models::clamp_thinking_level(&model, thinking);
-                (selector, ChildLane::Real(Box::new(model)), thinking)
+                resolve_inline_child_model(&node, &config.agent_dir, &request, thinking).await?
             };
             // The child's session: its own directory under the parent's
             // artifacts tree; a persisted parent gives the child its own file
@@ -1797,5 +1814,90 @@ mod tests {
             persisted_root.board_path.is_none(),
             "persisted root must use the durable session-artifacts board walk"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_inline_child_model_honors_subagent_default_model_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = run_options(dir.path());
+        std::fs::create_dir_all(&options.config.agent_dir).unwrap();
+        std::fs::write(
+            options.config.agent_dir.join("models.json"),
+            json!({
+                "providers": {
+                    "fake": {
+                        "baseUrl": "http://127.0.0.1:1/v1",
+                        "api": "openai-completions",
+                        "apiKey": "fake-key",
+                        "models": [
+                            { "id": "model-a" },
+                            { "id": "model-b" },
+                        ],
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let manager = pa_core::session::manager::SessionManager::in_memory(dir.path());
+        let node = root_node(&options, &manager, None);
+        *node.model_selector.lock().unwrap() = Some("fake/model-a".to_string());
+
+        let make_req = |model: Option<&str>, kind: RlmSpawnKind| RlmSpawnRequest {
+            prompt: "work".to_string(),
+            name: Some("kid".to_string()),
+            model: model.map(str::to_string),
+            thinking: None,
+            subagent_effort: None,
+            kind,
+            cwd: None,
+            spawned_by_request_id: None,
+            factory: None,
+        };
+
+        let (selector, _, _) = resolve_inline_child_model(
+            &node,
+            &options.config.agent_dir,
+            &make_req(None, RlmSpawnKind::Subagent),
+            pa_types::ai::ModelThinkingLevel::Medium,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selector, "fake/model-a");
+
+        std::fs::write(
+            options.config.agent_dir.join("settings.json"),
+            json!({ "subagentDefaultModel": "fake/model-b" }).to_string(),
+        )
+        .unwrap();
+        let (selector, _, _) = resolve_inline_child_model(
+            &node,
+            &options.config.agent_dir,
+            &make_req(None, RlmSpawnKind::Subagent),
+            pa_types::ai::ModelThinkingLevel::Medium,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selector, "fake/model-b");
+
+        let (selector, _, _) = resolve_inline_child_model(
+            &node,
+            &options.config.agent_dir,
+            &make_req(Some("fake/model-a"), RlmSpawnKind::Subagent),
+            pa_types::ai::ModelThinkingLevel::Medium,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selector, "fake/model-a");
+
+        let (selector, _, _) = resolve_inline_child_model(
+            &node,
+            &options.config.agent_dir,
+            &make_req(None, RlmSpawnKind::Refine),
+            pa_types::ai::ModelThinkingLevel::Medium,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selector, "fake/model-a");
     }
 }

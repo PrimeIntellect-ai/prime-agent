@@ -1625,3 +1625,131 @@ async fn parallel_same_name_subagent_creates_admit_exactly_one() {
         "the freed name admits again: {retry}"
     );
 }
+
+#[tokio::test]
+async fn subagent_default_model_honors_precedence_and_allowlist() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let socket = dir.path().join("daemon.sock");
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    std::fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "fake": {
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "api": "openai-completions",
+                    "apiKey": "fake-key",
+                    "models": [
+                        { "id": "model-a" },
+                        { "id": "model-b" },
+                        { "id": "decision-m", "input": ["text"] },
+                    ],
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write models");
+    std::fs::write(
+        agent_dir.join("auth.json"),
+        json!({ "fake": { "type": "api_key", "key": "fake-key" } }).to_string(),
+    )
+    .expect("write auth");
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "subagentDefaultModel": "fake/model-b",
+            "decisionModel": "fake/decision-m",
+        })
+        .to_string(),
+    )
+    .expect("write settings");
+
+    let _daemon = spawn_daemon(&socket, &agent_dir);
+    let (_client, hello) = Client::connect(&socket);
+    assert_eq!(hello["type"], "daemon_hello");
+    let script = write_script(dir.path(), "settled");
+    let parent = children(&socket, &agent_dir, &script, 0)
+        .create_session(RlmCreateSessionRequest {
+            prompt: "start parent".to_string(),
+            name: Some("default-model-parent".to_string()),
+            model: None,
+            thinking: None,
+            cwd: Some(agent_dir.to_string_lossy().to_string()),
+        })
+        .await
+        .expect("create parent");
+
+    let host = SupervisorChildSessions::new(
+        Arc::new(SupervisorLink::new(socket.clone())),
+        agent_dir.clone(),
+        parent.active_session_id.clone(),
+        std::sync::Arc::new(pa_daemon::model_allowlist::ModelRefusalTelemetry::new(
+            agent_dir.clone(),
+            true,
+        )),
+        String::new(),
+    );
+    host.set_identity(ParentIdentity {
+        rlm_depth: 0,
+        rlm_max_depth: 2,
+        model: Some("fake/model-a".to_string()),
+        cwd: Some(agent_dir.to_string_lossy().to_string()),
+        session_id: Some(parent.session_id.clone()),
+        session_file: Some(parent.session_file.clone()),
+        thinking: None,
+        subagent_effort: None,
+        child_script: Some(script.to_string_lossy().to_string()),
+        refine_child: false,
+    });
+
+    let mut default_req = spawn_request("kid-default", "use default");
+    default_req.model = None;
+    let default_handle = host.spawn(default_req).await.expect("spawn default child");
+    assert_eq!(default_handle.model, "fake/model-b");
+
+    let mut explicit_req = spawn_request("kid-explicit", "use explicit");
+    explicit_req.model = Some("fake/model-a".to_string());
+    let explicit_handle = host
+        .spawn(explicit_req)
+        .await
+        .expect("spawn explicit child");
+    assert_eq!(explicit_handle.model, "fake/model-a");
+
+    let mut refine_req = spawn_request("kid-refine", "refine harness");
+    refine_req.model = None;
+    refine_req.kind = RlmSpawnKind::Refine;
+    let refine_handle = host.spawn(refine_req).await.expect("spawn refine child");
+    assert_eq!(refine_handle.model, "fake/model-a");
+
+    let mut decision_req = spawn_request("kid-decision", "decide");
+    decision_req.model = None;
+    decision_req.kind = RlmSpawnKind::Decision;
+    let decision_handle = host
+        .spawn(decision_req)
+        .await
+        .expect("spawn decision child");
+    assert_eq!(decision_handle.model, "fake/decision-m");
+
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "subagentDefaultModel": "fake/model-b",
+            "allowedModels": ["fake/model-a"],
+        })
+        .to_string(),
+    )
+    .expect("write allowlist settings");
+    let mut blocked_req = spawn_request("kid-blocked", "should be refused");
+    blocked_req.model = None;
+    let err = host
+        .spawn(blocked_req)
+        .await
+        .expect_err("disallowed subagentDefaultModel must be refused");
+    assert!(
+        err.to_string()
+            .contains("blocked by the daemon model allowlist"),
+        "unexpected error: {err:#}"
+    );
+}
