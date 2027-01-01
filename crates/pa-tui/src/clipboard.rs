@@ -226,6 +226,18 @@ const PIPE_POLL: Duration = Duration::from_millis(20);
 /// Run `program` with `text` on its stdin: a helper that does not finish
 /// inside the cap is killed and reported as a failed copy.
 fn pipe_to(program: &str, args: &[&str], text: &str) -> bool {
+    pipe_bytes_to(program, args, text.as_bytes())
+}
+
+/// `clip.exe` decodes redirected stdin through the console input code page, so
+/// a UTF-8 payload becomes mojibake there (CP936 on Chinese Windows, for
+/// example). UTF-16LE without a BOM is the encoding it recognizes as Unicode
+/// regardless of that code page.
+fn windows_clipboard_payload(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+fn pipe_bytes_to(program: &str, args: &[&str], bytes: &[u8]) -> bool {
     let Ok(mut child) = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -240,7 +252,7 @@ fn pipe_to(program: &str, args: &[&str], text: &str) -> bool {
     // cannot hang the input loop.
     let write_result = {
         let stdin = child.stdin.take();
-        let payload = text.as_bytes().to_vec();
+        let payload = bytes.to_vec();
         let (tx, rx) = std::sync::mpsc::channel::<bool>();
         std::thread::spawn(move || {
             let _ = tx.send(stdin.is_some_and(|mut stdin| stdin.write_all(&payload).is_ok()));
@@ -357,7 +369,7 @@ fn copy_with_env(text: &str, sink: &mut OscSink, env: &Env) -> Result<CopyOutcom
     } else {
         match std::env::consts::OS {
             "macos" => pipe_to("pbcopy", &[], text),
-            "windows" => pipe_to("clip", &[], text),
+            "windows" => pipe_bytes_to("clip", &[], &windows_clipboard_payload(text)),
             _ => copy_on_linux(text, env),
         }
     };
@@ -391,6 +403,22 @@ mod tests {
         assert!(tmux_clipboard_setting_blocks(b"set-clipboard external\n"));
         assert!(tmux_clipboard_setting_blocks(b"set-clipboard off\n"));
         assert!(!tmux_clipboard_setting_blocks(b"set-clipboard on\n"));
+    }
+
+    #[test]
+    fn windows_clipboard_payload_is_utf16le_without_a_bom() {
+        let text = "中文测试😀\n";
+        let payload = windows_clipboard_payload(text);
+        let (chunks, remainder) = payload.as_chunks::<2>();
+        assert!(remainder.is_empty(), "the UTF-16LE payload has no odd byte");
+        let units: Vec<u16> = chunks
+            .iter()
+            .map(|&chunk| u16::from_le_bytes(chunk))
+            .collect();
+        assert_eq!(payload.len(), text.encode_utf16().count() * 2);
+        assert_eq!(String::from_utf16(&units).expect("utf-16"), text);
+        assert!(!payload.starts_with(&[0xff, 0xfe]));
+        assert!(!payload.starts_with(&[0xfe, 0xff]));
     }
 
     fn plain_env() -> Env {
