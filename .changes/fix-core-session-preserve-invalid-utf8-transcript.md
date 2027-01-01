@@ -1,0 +1,1 @@
+- Scan session JSONL files line-by-line over raw bytes so interior invalid UTF-8 preserves valid entries and bytes on disk, and refuse to overwrite non-empty unreadable/corrupt existing files in `SessionManager::set_session_file`.
