@@ -804,6 +804,38 @@ fn the_copy_binding_copies_the_mounted_url_into_the_actions_row() {
     );
 }
 
+/// macOS terminals deliver Option+C as the composed character `ç` (U+00E7) — no modifier
+/// bit reaches the application unless the terminal sends Option as a meta escape — so the
+/// panel reads the composed character as the `alt+c` copy binding: with the paste field
+/// focused the URL still copies and the character never lands in the field.
+#[test]
+fn the_macos_option_c_composed_character_copies_the_url_past_the_field() {
+    let url = "https://fixture.example/authorize".to_string();
+    let mut panel = AuthPanel::onboarding("Login to Prime Inference");
+    panel.show_auth_url(url.clone(), None);
+    panel.mount_paste(
+        "Paste the code below:",
+        PastePromptTone::Muted,
+        PasteStyle::Visible,
+        false,
+        oneshot::channel().0,
+    );
+    let mut clipboard = sink();
+    panel.handle_key("ç", &kb(), &mut clipboard);
+    let crate::clipboard::OscSink::Buffer(bytes) = clipboard else {
+        panic!("capture sink")
+    };
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        crate::osc52::sequence(&url).unwrap()
+    );
+    let rows = frame_text(&mut panel);
+    assert!(
+        !rows.iter().any(|row| row.contains('ç')),
+        "the copy key never types into the field: {rows:?}"
+    );
+}
+
 /// Headless login exposes every URL byte even when the terminal cannot carry OSC 8 links.
 #[test]
 fn long_auth_url_wraps_without_losing_bytes_or_controls() {

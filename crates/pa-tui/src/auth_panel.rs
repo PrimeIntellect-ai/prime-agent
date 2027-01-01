@@ -558,9 +558,16 @@ impl AuthPanel {
         }
         // The copy binding copies the shown URL, except a single-character key while the paste
         // field is visible — that one types into the field (only non-text-entry keys copy then).
+        // macOS terminals deliver Option+C as the composed character `ç` (U+00E7) unless they
+        // send Option as a meta escape: no modifier bit reaches the application, so the
+        // `alt+c` binding never fires there and the character lands in the paste field.
+        // The panel's fields hold ASCII auth codes, so the composed character reads as the
+        // copy key on every platform (the US/ABC Option+C mapping; other layouts compose a
+        // different character).
+        let copy_key = if key == "ç" { "alt+c" } else { key };
         if self.auth_url.is_some()
-            && kb.matches(key, "app.clipboard.copyLoginUrl")
-            && !(matches!(self.input, PanelInput::Paste { .. }) && is_printable_key(key))
+            && kb.matches(copy_key, "app.clipboard.copyLoginUrl")
+            && !(matches!(self.input, PanelInput::Paste { .. }) && is_printable_key(copy_key))
         {
             self.copy_auth_url(sink);
             return;
