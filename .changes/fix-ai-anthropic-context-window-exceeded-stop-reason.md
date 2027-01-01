@@ -1,0 +1,1 @@
+- Map Anthropic `model_context_window_exceeded` stop reason to `StopReason::Length` and apply cumulative `message_delta.usage` before returning errors on unknown stop reasons.
