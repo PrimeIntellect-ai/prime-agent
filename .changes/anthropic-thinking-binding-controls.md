@@ -1,0 +1,1 @@
+- Added Anthropic `thinking-binding-controls` support and automatic retry on bound thinking mismatches.

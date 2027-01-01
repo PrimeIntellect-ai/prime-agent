@@ -17,7 +17,9 @@ use crate::providers::anthropic::convert::map_stop_reason;
 use crate::providers::anthropic::params::build_params;
 use crate::providers::anthropic::{
     build_request_headers, from_claude_code_name, get_cache_control,
-    should_use_fine_grained_tool_streaming_beta, AnthropicOptions,
+    is_always_on_adaptive_thinking_model, is_claude_model,
+    should_use_fine_grained_tool_streaming_beta, supports_thinking_block_binding_controls,
+    AnthropicOptions, ThinkingBlockBinding, THINKING_BINDING_CONTROLS_BETA,
 };
 use crate::types::{
     done_reason, error_reason, AssistantContent, AssistantMessage, Context, Model, StopReason,
@@ -204,14 +206,17 @@ async fn run_stream(
         .and_then(|options| options.interleaved_thinking)
         .unwrap_or(true);
     let use_fine_grained = should_use_fine_grained_tool_streaming_beta(model, context);
-    let (headers, is_oauth) = build_request_headers(
-        model,
-        &api_key,
-        interleaved_thinking,
-        use_fine_grained,
-        base_options.headers.as_ref(),
-        base_options.session_id.as_deref(),
-    );
+    let can_send_block_binding = model.reasoning
+        && (options.and_then(|options| options.thinking_enabled) == Some(true)
+            || is_always_on_adaptive_thinking_model(&model.id));
+    let mut block_binding =
+        if can_send_block_binding && supports_thinking_block_binding_controls(model) {
+            ThinkingBlockBinding::DropOnPrefixMismatch
+        } else {
+            ThinkingBlockBinding::Default
+        };
+    let mut strip_thinking_blocks = false;
+    let mut retried = false;
 
     let (_retention, cache_control) = get_cache_control(model, base_options.cache_retention);
     let uses_anthropic_cache_pricing = has_standard_anthropic_cache_pricing(model);
@@ -224,51 +229,121 @@ async fn run_stream(
         _ => None,
     };
 
-    let mut params = build_params(model, context, is_oauth, options, cache_control.as_ref());
-    if let Some(on_payload) = &base_options.on_payload {
-        if let Some(next) = on_payload(params.clone(), model) {
-            params = next;
-        }
-    }
-
     let url = format!("{}/v1/messages", model.base_url.trim_end_matches('/'));
-    let mut response: HttpResponse = send(RequestOptions {
-        method: reqwest::Method::POST,
-        url,
-        headers,
-        body: Some(params.to_string()),
-        signal: base_options.signal.clone(),
-        timeout_ms: base_options.timeout_ms,
-        connection: crate::utils_inner::stream_failure::ConnectionErrorProfile::Sdk,
-        transport: crate::utils_inner::http::Transport::Http1,
-    })
-    .await?;
-
-    if let Some(on_response) = &base_options.on_response {
-        on_response(
-            crate::types::ProviderResponse {
-                status: response.status,
-                // Collected into the ordered map: the hook payload can serialize, and the HTTP
-                // header arrival order is not a stable serialization order.
-                headers: response.headers.clone().into_iter().collect(),
-            },
+    let (mut response, request_id, is_oauth) = loop {
+        let (headers, is_oauth) = build_request_headers(
             model,
+            &api_key,
+            interleaved_thinking,
+            use_fine_grained,
+            block_binding,
+            base_options.headers.as_ref(),
+            base_options.session_id.as_deref(),
         );
-    }
-    let request_id = response
-        .headers
-        .get("request-id")
-        .or_else(|| response.headers.get("x-request-id"))
-        .cloned();
+        let mut params = build_params(
+            model,
+            context,
+            is_oauth,
+            options,
+            cache_control.as_ref(),
+            block_binding,
+        );
+        if strip_thinking_blocks {
+            if let Some(messages) = params.get_mut("messages").and_then(Value::as_array_mut) {
+                messages.retain_mut(|message| {
+                    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+                        return true;
+                    }
+                    let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut)
+                    else {
+                        return true;
+                    };
+                    blocks.retain(|block| {
+                        !matches!(
+                            block.get("type").and_then(Value::as_str),
+                            Some("thinking" | "redacted_thinking")
+                        )
+                    });
+                    !blocks.is_empty()
+                });
+            }
+        }
+        if let Some(on_payload) = &base_options.on_payload {
+            if let Some(next) = on_payload(params.clone(), model) {
+                params = next;
+            }
+        }
 
-    if response.status >= 400 {
+        let mut response: HttpResponse = send(RequestOptions {
+            method: reqwest::Method::POST,
+            url: url.clone(),
+            headers,
+            body: Some(params.to_string()),
+            signal: base_options.signal.clone(),
+            timeout_ms: base_options.timeout_ms,
+            connection: crate::utils_inner::stream_failure::ConnectionErrorProfile::Sdk,
+            transport: crate::utils_inner::http::Transport::Http1,
+        })
+        .await?;
+
+        if let Some(on_response) = &base_options.on_response {
+            on_response(
+                crate::types::ProviderResponse {
+                    status: response.status,
+                    // Collected into the ordered map: the hook payload can serialize, and the HTTP
+                    // header arrival order is not a stable serialization order.
+                    headers: response.headers.clone().into_iter().collect(),
+                },
+                model,
+            );
+        }
+        let request_id = response
+            .headers
+            .get("request-id")
+            .or_else(|| response.headers.get("x-request-id"))
+            .cloned();
+
+        if response.status < 400 {
+            break (response, request_id, is_oauth);
+        }
+
         let body = response.read_all_text().await.unwrap_or_default();
+        if !retried && response.status == 400 && is_claude_model(model) {
+            let lower = body.to_ascii_lowercase();
+            let is_binding_mismatch = lower.contains("bound to a different conversation")
+                || (lower.contains("signature")
+                    && lower.contains("thinking")
+                    && lower.contains(THINKING_BINDING_CONTROLS_BETA));
+            let is_binding_unsupported = !is_binding_mismatch
+                && (lower.contains("block_binding")
+                    || lower.contains(THINKING_BINDING_CONTROLS_BETA));
+
+            if is_binding_mismatch {
+                if block_binding == ThinkingBlockBinding::Default && can_send_block_binding {
+                    block_binding = ThinkingBlockBinding::DropOnPrefixMismatch;
+                    retried = true;
+                    continue;
+                }
+                if !strip_thinking_blocks {
+                    strip_thinking_blocks = true;
+                    retried = true;
+                    continue;
+                }
+            } else if block_binding == ThinkingBlockBinding::DropOnPrefixMismatch
+                && is_binding_unsupported
+            {
+                block_binding = ThinkingBlockBinding::Default;
+                retried = true;
+                continue;
+            }
+        }
+
         return Err(ProviderError::from_http_status_body(
             response.status,
             &body,
             response.headers.clone(),
         ));
-    }
+    };
 
     writer.push(AssistantMessageEvent::Start {
         partial: output.clone(),

@@ -6,6 +6,7 @@ use crate::providers::anthropic::convert::{convert_messages, convert_tools};
 use crate::providers::anthropic::{
     get_anthropic_compat, is_always_on_adaptive_thinking_model, supports_adaptive_thinking,
     thinking_disabled_payload, AnthropicOptions, AnthropicThinkingDisplay, CacheControl,
+    ThinkingBlockBinding,
 };
 use crate::types::{Context, Model};
 use crate::utils_inner::sanitize_unicode::sanitize_surrogates;
@@ -18,6 +19,7 @@ pub(crate) fn build_params(
     is_oauth_token: bool,
     options: Option<&AnthropicOptions>,
     cache_control: Option<&CacheControl>,
+    block_binding: ThinkingBlockBinding,
 ) -> Value {
     let base = options
         .map(|options| options.base.clone())
@@ -109,31 +111,40 @@ pub(crate) fn build_params(
             let display = options
                 .and_then(|options| options.thinking_display)
                 .unwrap_or(AnthropicThinkingDisplay::Summarized);
-            if supports_adaptive_thinking(&model.id) {
-                params.insert(
-                    "thinking".into(),
-                    json!({ "type": "adaptive", "display": display.as_str() }),
-                );
+            let mut thinking = if supports_adaptive_thinking(&model.id) {
                 if let Some(effort) = options.and_then(|options| options.effort) {
                     params.insert("output_config".into(), json!({ "effort": effort.as_str() }));
                 }
+                json!({ "type": "adaptive", "display": display.as_str() })
             } else {
-                params.insert(
-                    "thinking".into(),
-                    json!({
-                        "type": "enabled",
-                        "budget_tokens": options.and_then(|options| options.thinking_budget_tokens).unwrap_or(1024),
-                        "display": display.as_str(),
-                    }),
-                );
+                json!({
+                    "type": "enabled",
+                    "budget_tokens": options.and_then(|options| options.thinking_budget_tokens).unwrap_or(1024),
+                    "display": display.as_str(),
+                })
+            };
+            if block_binding == ThinkingBlockBinding::DropOnPrefixMismatch {
+                thinking["block_binding"] = json!({ "prefix_mismatch_behavior": "drop_block" });
             }
-        } else if options.map(|options| options.thinking_enabled) == Some(Some(false)) {
+            params.insert("thinking".into(), thinking);
+        } else if let Some(disabled) = options
+            .filter(|options| options.thinking_enabled == Some(false))
+            .and_then(|_| thinking_disabled_payload(&model.id))
+        {
             // Each family names "off" differently: Fable/Mythos/Opus 5.5 cannot
             // turn it off at all (no field), Sonnet 5.5 rejects `disabled` and
             // wants `between_tools`, and the rest take `disabled`.
-            if let Some(disabled) = thinking_disabled_payload(&model.id) {
-                params.insert("thinking".into(), disabled);
-            }
+            params.insert("thinking".into(), disabled);
+        } else if block_binding == ThinkingBlockBinding::DropOnPrefixMismatch
+            && is_always_on_adaptive_thinking_model(&model.id)
+        {
+            params.insert(
+                "thinking".into(),
+                json!({
+                    "type": "adaptive",
+                    "block_binding": { "prefix_mismatch_behavior": "drop_block" },
+                }),
+            );
         }
     }
 
@@ -153,7 +164,7 @@ pub(crate) fn build_params(
 #[cfg(test)]
 mod tests {
     use super::build_params;
-    use crate::providers::anthropic::{AnthropicEffort, AnthropicOptions};
+    use crate::providers::anthropic::{AnthropicEffort, AnthropicOptions, ThinkingBlockBinding};
     use crate::types::{
         zero_model_cost, Context, Message, Model, ModelInput, UserMessage, UserMessageContent,
     };
@@ -190,16 +201,24 @@ mod tests {
         (model, context)
     }
 
-    fn thinking_params(model_id: &str) -> (serde_json::Value, serde_json::Value) {
+    fn thinking_params_with(
+        model_id: &str,
+        thinking_enabled: Option<bool>,
+        block_binding: ThinkingBlockBinding,
+    ) -> (serde_json::Value, serde_json::Value) {
         let (model, context) = thinking_fixture(model_id);
         let options = AnthropicOptions {
-            thinking_enabled: Some(true),
+            thinking_enabled,
             thinking_budget_tokens: Some(2048),
             effort: Some(AnthropicEffort::Medium),
             ..Default::default()
         };
-        let params = build_params(&model, &context, false, Some(&options), None);
+        let params = build_params(&model, &context, false, Some(&options), None, block_binding);
         (params["thinking"].clone(), params["output_config"].clone())
+    }
+
+    fn thinking_params(model_id: &str) -> (serde_json::Value, serde_json::Value) {
+        thinking_params_with(model_id, Some(true), ThinkingBlockBinding::Default)
     }
 
     /// The same model fixture with thinking explicitly OFF: what each family
@@ -212,7 +231,14 @@ mod tests {
             ..Default::default()
         };
         let (model, context) = thinking_fixture(model_id);
-        let params = build_params(&model, &context, false, Some(&options), None);
+        let params = build_params(
+            &model,
+            &context,
+            false,
+            Some(&options),
+            None,
+            ThinkingBlockBinding::Default,
+        );
         params["thinking"].clone()
     }
 
@@ -253,5 +279,39 @@ mod tests {
         ] {
             assert_eq!(&thinking_params(model_id), expected, "{model_id}");
         }
+    }
+
+    #[test]
+    fn drop_on_prefix_mismatch_attaches_block_binding_even_when_thinking_disabled_on_always_on_model(
+    ) {
+        assert_eq!(
+            thinking_params_with(
+                "fable-5.2",
+                Some(true),
+                ThinkingBlockBinding::DropOnPrefixMismatch,
+            ),
+            (
+                json!({
+                    "type": "adaptive",
+                    "display": "summarized",
+                    "block_binding": { "prefix_mismatch_behavior": "drop_block" },
+                }),
+                json!({ "effort": "medium" }),
+            )
+        );
+        assert_eq!(
+            thinking_params_with(
+                "fable-5.2",
+                Some(false),
+                ThinkingBlockBinding::DropOnPrefixMismatch,
+            ),
+            (
+                json!({
+                    "type": "adaptive",
+                    "block_binding": { "prefix_mismatch_behavior": "drop_block" },
+                }),
+                serde_json::Value::Null,
+            )
+        );
     }
 }
