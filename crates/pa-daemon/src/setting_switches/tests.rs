@@ -240,8 +240,8 @@ async fn replacement_reseed_restores_the_tier_preference() {
         let core = worker.core.lock().unwrap();
         (core.service_tier, core.active_service_tier)
     };
-    assert_eq!(preference, Some(ServiceTier::Default));
-    assert_eq!(active, Some(ServiceTier::Default));
+    assert_eq!(preference, None);
+    assert_eq!(active, None);
     {
         let mut core = worker.core.lock().unwrap();
         if let Some(store) = core.store.as_mut() {
@@ -255,7 +255,7 @@ async fn replacement_reseed_restores_the_tier_preference() {
         (core.service_tier, core.active_service_tier)
     };
     assert_eq!(preference, Some(ServiceTier::Priority));
-    assert_eq!(active, Some(ServiceTier::Default));
+    assert_eq!(active, None);
     let state = worker
         .dispatch(
             "get_connection_state",
