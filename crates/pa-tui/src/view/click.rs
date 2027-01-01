@@ -827,6 +827,7 @@ mod tests {
             result: Some(crate::tool_card::ToolResultView {
                 content: vec![serde_json::json!({ "type": "text", "text": "Edited a.rs" })],
                 details: serde_json::json!({
+                    "stdout": "edit output\n",
                     "diffs": [{
                         "path": "a.rs",
                         "diff": "-old\n+new",
@@ -860,12 +861,25 @@ mod tests {
             .find(|&screen_row| row_text(screen_row).contains("╰─ a.rs"))
             .expect("edit summary row rendered");
         let spacer_row = summary_row - 1;
+        let output_row = (section.from..section.to)
+            .map(|window_row| view.click.window_screen_start + window_row)
+            .find(|&screen_row| row_text(screen_row).contains("edit output"))
+            .expect("tool output row rendered");
+        assert!(
+            output_row < spacer_row && spacer_row < summary_row,
+            "tool output must precede the edit spacer and summary"
+        );
         assert!(
             row_text(spacer_row).trim().is_empty(),
             "expected blank spacer row immediately above edit summary, got {:?}",
             row_text(spacer_row)
         );
 
+        assert_eq!(
+            view.click_target_at(output_row, 4),
+            Some(ClickAction::ToggleCardExpansion(0)),
+            "output must not toggle edit diffs"
+        );
         assert_eq!(
             view.click_target_at(spacer_row, 2),
             Some(ClickAction::ToggleCardExpansion(0)),

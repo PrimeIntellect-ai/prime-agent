@@ -1,0 +1,1 @@
+- Fixed expanded Python tool cards showing file edit previews before output and tracebacks.

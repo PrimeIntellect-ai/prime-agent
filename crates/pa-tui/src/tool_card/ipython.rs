@@ -132,9 +132,9 @@ fn is_hidden_end_turn(card: &ToolCallCard, code: &str, details: &IpythonDetails<
         )
 }
 
-/// Render the ipython cell card: the fixed summary line, the edit
-/// summaries, then the expanded code and output rows when the card's
-/// `detail` is `all`. Edit diff rows show when `edit_diffs` is set (the
+/// Render the fixed summary line, then expanded code and output before edit
+/// summaries. Collapsed cards show edit summaries without code or output.
+/// Edit diff rows show when `edit_diffs` is set (the
 /// conversation level's, or a click on the card's diff summary). A bare
 /// `rlm.end_turn()` cell renders no rows.
 #[must_use]
@@ -263,18 +263,22 @@ fn layout(
             code,
         )
     });
+    let body_start = lines.len();
     // Edit summaries and transcript reads show even when the cell is
     // collapsed; code and output open up only when expanded. Sent agent
     // messages render no receipt rows: messaging stays out of the terminal.
     let expanded = detail.tool_output_expanded();
     let has_code = expanded && render_code(lines, code, theme, width);
-    let diff_rows = render_diffs(lines, details.diffs, has_code, edit_diffs, theme, width);
+    if expanded {
+        render_output(card, &details, lines, has_code, show_images, theme, width);
+    }
+    let has_body = lines.len() > body_start;
+    let diff_rows = render_diffs(lines, details.diffs, has_body, edit_diffs, theme, width);
     render_inbox_messages(lines, &details, level, theme, width);
     render_transcript_reads(lines, &details, expanded, theme, width);
     if !expanded {
         return diff_rows;
     }
-    render_output(card, &details, lines, has_code, show_images, theme, width);
     // Image blocks render below the card when shown (TS adds these rows
     // for every tool shell).
     lines.images(card.result.as_ref(), show_images, theme);
