@@ -29,7 +29,7 @@ fn file_list_chars(read_files: &[String], modified_files: &[String]) -> usize {
         .sum()
 }
 /// Maximum characters for a serialized tool result.
-const TOOL_RESULT_MAX_CHARS: usize = 2_000;
+pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 2_000;
 /// Characters kept from the end of a truncated tool result.
 const TOOL_RESULT_TAIL_CHARS: usize = 500;
 

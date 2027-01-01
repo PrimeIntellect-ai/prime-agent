@@ -1,0 +1,1 @@
+- Include `AgentMessage::ToolResult` entries in `compact_session::message_from_entry` and `branch_summarization::get_message_from_entry` so tool outputs (with error labels and 2,000-char head/tail truncation) and `details.diffs` modified-file tracking reach compaction and branch summarizers.
