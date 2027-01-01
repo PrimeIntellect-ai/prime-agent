@@ -13,5 +13,6 @@ pub mod sanitize_unicode;
 pub mod sse;
 pub mod stream_failure;
 pub mod tls;
+pub mod ws_proxy;
 
 pub use stream_failure::ProviderError;

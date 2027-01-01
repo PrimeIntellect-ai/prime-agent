@@ -203,12 +203,7 @@ async fn spawn_connection_worker(
         return Err(CodexStreamError::Aborted);
     }
 
-    let connect = tokio_tungstenite::connect_async_tls_with_config(
-        request,
-        None,
-        false,
-        Some(crate::utils_inner::tls::websocket_connector()),
-    );
+    let connect = crate::utils_inner::ws_proxy::connect_websocket(request);
     let (stream, _response) = match signal.as_ref() {
         Some(signal) => {
             tokio::select! {
@@ -218,7 +213,16 @@ async fn spawn_connection_worker(
         }
         None => connect.await,
     }
-    .map_err(|error| CodexStreamError::Transport(bun_connect_failure(url, &error)))?;
+    .map_err(|error| match error {
+        crate::utils_inner::ws_proxy::WsConnectError::WebSocket(ws_error) => {
+            CodexStreamError::Transport(bun_connect_failure(url, &ws_error))
+        }
+        crate::utils_inner::ws_proxy::WsConnectError::Proxy(message) => {
+            CodexStreamError::Transport(WebSocketTransportError::runtime(format!(
+                "WebSocket connection to '{url}' failed: {message}"
+            )))
+        }
+    })?;
 
     let connection_id = next_connection_id();
     let (command_tx, command_rx) = mpsc::channel::<WorkerCommand>(4);
