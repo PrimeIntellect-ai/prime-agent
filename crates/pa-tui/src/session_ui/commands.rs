@@ -536,7 +536,7 @@ impl SessionUi {
                     self.error_row("Usage: /update", view);
                     return Ok(());
                 }
-                if self.update_in_flight {
+                if !view.update_progress.can_start() {
                     self.note_as(
                         "An update is already running; its outcome lands here when it finishes.",
                         StatusKind::Warning,

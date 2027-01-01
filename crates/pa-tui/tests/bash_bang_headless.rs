@@ -853,8 +853,12 @@ fn an_update_restart_settles_the_held_bang_card_on_reattach() {
     });
     let all = run.frames.join("\n");
     assert!(
-        all.contains("Reconnected to Prime Agent"),
-        "the reattach banner landed:\n{all}"
+        all.contains("Updating Prime Agent"),
+        "update recovery used its transient status:\n{all}"
+    );
+    assert!(
+        !all.contains("Reconnected to Prime Agent"),
+        "update recovery does not add a transcript banner:\n{all}"
     );
     let settled = run
         .frames
@@ -866,6 +870,10 @@ fn an_update_restart_settles_the_held_bang_card_on_reattach() {
     assert!(
         !settled.contains("Running..."),
         "the held card settled on reattach:\n{settled}"
+    );
+    assert!(
+        !settled.contains("Updating Prime Agent"),
+        "the external-update spinner cleared after reattach:\n{settled}"
     );
     assert!(
         !settled.contains("(cancelled)") && !settled.contains("(exit "),

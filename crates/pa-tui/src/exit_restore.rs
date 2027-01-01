@@ -58,6 +58,7 @@ pub(crate) static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 /// inline flush. Idempotent — every mode release is gated on its own
 /// process-global flag. A no-op off a terminal.
 pub(crate) fn restore_terminal() {
+    let _ = crate::stderr_isolation::release();
     #[cfg(test)]
     RESTORE_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // The output-stop lift runs FIRST: a tty still holding a Ctrl+S stop
@@ -102,6 +103,7 @@ pub(crate) fn restore_terminal() {
 /// these writes block behind the flush draining the pty, and the exit
 /// guard's watchdog must read that as movement, not a stalled shutdown.
 pub(crate) fn terminal_release_tail(out: &mut Stdout) {
+    let _ = crate::stderr_isolation::release();
     pa_types::platform::terminal::restart_output();
     // The stale-level drain: bare kitty pops AFTER the alt-screen leave
     // (this tail runs past `flush_to_main_screen`'s `?1049l`), where a

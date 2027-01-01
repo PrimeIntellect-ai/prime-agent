@@ -188,29 +188,6 @@ async fn settled_sequence(
         .ok_or_else(|| anyhow::anyhow!("get_rlm_children carried no eventSequence"))
 }
 
-/// The steps after folding a batch of daemon frames.
-async fn after_client_events(session: &mut SessionUi, view: &mut AgentView, was_active: bool) {
-    // A settled turn or compaction refreshes the tray's context usage.
-    let compaction_settled = std::mem::take(&mut session.compaction_settled);
-    if compaction_settled || (was_active && !session.run_busy()) {
-        session.refresh_stats().await;
-        session.rebuild_tray(view);
-    }
-    // A `session_binding` supersede notice: the session lives under a new active id, so re-attach
-    // to it — the transcript rebuilds from the snapshot (silent, no banner). A failed re-attach
-    // changes nothing (the old one detaches only after a new attach succeeds); the next supersede
-    // notice or submit-path retry re-attaches once a worker can serve the session.
-    if let Some(current) = session.pending_rebind.take() {
-        match session
-            .attach_session(&current, crate::session_ui::DockFold::FirstFrame)
-            .await
-        {
-            Ok(()) => session.rebuild_view(view, &crate::session_ui::RebuildKind::Rebind),
-            Err(error) => session.note(&format!("session rebind failed: {error:#}"), view),
-        }
-    }
-}
-
 async fn run_interactive_surface(
     options: InteractiveOptions,
     ui: UiMode,
@@ -1182,9 +1159,7 @@ async fn run_interactive_surface(
                                 Err(error) => {
                                     session.track_suspend_used("failed");
                                     session.error_row(&format!("{error:#}"), &mut view);
-                                    // Try to take the terminal back so the run stays usable; if
-                                    // that also fails, the draw below surfaces the broken frame.
-                                    let _ = renderer.resume_session();
+                                    renderer.resume_session()?;
                                     view.last_painted_placements.clear();
                                 }
                             }
@@ -1242,9 +1217,7 @@ async fn run_interactive_surface(
                                     view: &mut view,
                                 }
                                 .resume();
-                                if let Err(error) = resumed {
-                                    session.error_row(&format!("{error:#}"), &mut view);
-                                }
+                                resumed?;
                                 crate::surface::spawn_reader::<UiInput>(ui_tx, exit_guard);
                                 session.apply_external_editor_outcome(outcome, &mut view);
                             }
@@ -1514,7 +1487,7 @@ async fn run_interactive_surface(
                     while let Some(Ok(event)) = events.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
                         session.apply_client_event(event, &mut view);
                     }
-                    after_client_events(&mut session, &mut view, was_active).await;
+                    session.after_client_events(&mut view, was_active).await;
                 } else {
                     // The closed stream parks its arm; a recovery already in flight owns the run,
                     // otherwise the loss is a daemon hiccup.
@@ -1622,7 +1595,9 @@ async fn run_interactive_surface(
             }
             maybe_update = update_rx.recv() => {
                 if let Some(outcome) = maybe_update {
-                    session.apply_update_note(outcome, &mut view);
+                    session
+                        .apply_queued_update_outcome(&mut events, &mut view, was_active, outcome)
+                        .await?;
                 }
             }
             maybe_reload = reload_rx.recv() => {
@@ -1683,7 +1658,7 @@ async fn run_interactive_surface(
                     while let Some(Ok(event)) = events.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
                         session.apply_client_event(event, &mut view);
                     }
-                    after_client_events(&mut session, &mut view, was_active).await;
+                    session.after_client_events(&mut view, was_active).await;
                     // Protocol corruption stays fatal exactly like the inline submit's ladder.
                     session.apply_prompt_outcome(note, &mut view).await?;
                 }
@@ -1911,6 +1886,7 @@ async fn run_interactive_surface(
         // Spinner animation: the wall clock drives the phase, not the render rate — the frame gate
         // below caps renders, and only a phase change dirties the frame.
         let animating = session.run_busy()
+            || view.update_progress.message().is_some()
             || view.retry.is_some()
             || view.compaction.is_some()
             || matches!(view.overlay, Some(crate::view::Overlay::ShareLoader(_)));

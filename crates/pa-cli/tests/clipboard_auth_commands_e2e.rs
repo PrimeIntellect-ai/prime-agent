@@ -1752,7 +1752,7 @@ async fn tui_update_runs_out_of_band_during_a_turn() {
             pa_tui::interactive::HeadlessStep::WaitMs(400),
             enter(),
             pa_tui::interactive::HeadlessStep::WaitRender {
-                needle: "updated to".to_string(),
+                needle: "Updated to".to_string(),
                 timeout_ms: 10_000,
             },
         ],
@@ -1774,7 +1774,7 @@ async fn tui_update_runs_out_of_band_during_a_turn() {
     );
     assert!(
         rendered.contains(
-            "updated to 9.9.9-continuous.0123456789abcdef — restart prime-agent to run it"
+            "Updated to 9.9.9-continuous.0123456789abcdef — restart prime-agent to run it"
         ),
         "the outcome note renders:\n{rendered}"
     );

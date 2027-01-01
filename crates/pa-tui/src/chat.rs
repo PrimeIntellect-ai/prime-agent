@@ -572,17 +572,25 @@ pub fn render_loader(
     theme: &Theme,
     width: usize,
 ) -> Vec<Line> {
+    render_text_loader(&working.label(), frame, theme, width)
+}
+
+pub(crate) fn render_text_loader(
+    message: &str,
+    frame: usize,
+    theme: &Theme,
+    width: usize,
+) -> Vec<Line> {
     let accent = theme.fg_style(ThemeColor::Accent);
     let muted = theme.fg_style(ThemeColor::Muted);
     let spinner = LOADER_FRAMES[frame % LOADER_FRAMES.len()];
-    let message = working.label();
     let mut row: Line = vec![Span::styled(" ".to_string(), Style::default())];
     row.push(Span::styled(spinner.to_string(), accent));
     if !message.is_empty() {
         // The gap between the spinner and the label is unstyled: the plain space sits
         // between the two colored runs, so the row resets to default fg there.
         row.push(Span::raw(" ".to_string()));
-        row.push(Span::styled(message, muted));
+        row.push(Span::styled(message.to_string(), muted));
     }
     vec![spacer(), pad_to(row, width, Style::default())]
 }

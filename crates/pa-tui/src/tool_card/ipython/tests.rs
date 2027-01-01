@@ -860,3 +860,145 @@ fn edit_diff_rows_excludes_blank_spacer_below_code() {
         text_of(&lines[diff_rows.start - 1])
     );
 }
+
+#[test]
+fn expanded_edit_previews_follow_output_and_tracebacks() {
+    let card = cell_card(
+        "print('before error')",
+        json!({
+            "status": "error",
+            "durationMs": 5,
+            "stdout": "output marker\n",
+            "error": {
+                "ename": "ValueError",
+                "evalue": "boom",
+                "traceback": ["Traceback (most recent call last):", "ValueError: boom"],
+            },
+            "diffs": [{ "path": "src/app.py", "diff": "-10 x = 1\n+10 x = 2\n 11 y = 3\n    ..." }],
+        }),
+        true,
+        false,
+    );
+
+    for edit_diffs in [false, true] {
+        let lines = render(
+            &card,
+            0,
+            Detail::All,
+            Detail::Overview,
+            edit_diffs,
+            &theme(),
+            60,
+            true,
+        );
+        let flat: Vec<String> = lines.iter().map(text_of).collect();
+        let code_row = flat[1..]
+            .iter()
+            .position(|row| row.contains("print('before error')"))
+            .map(|index| index + 1)
+            .expect("code row rendered");
+        let output_row = flat[1..]
+            .iter()
+            .position(|row| row.contains("output marker"))
+            .map(|index| index + 1)
+            .expect("stdout row rendered");
+        let traceback_row = flat[1..]
+            .iter()
+            .position(|row| row.contains("ValueError: boom"))
+            .map(|index| index + 1)
+            .expect("traceback row rendered");
+        let summary_row = flat[1..]
+            .iter()
+            .position(|row| row.contains("╰─ src/app.py"))
+            .map(|index| index + 1)
+            .expect("edit summary rendered");
+        assert!(
+            code_row < output_row && output_row < traceback_row && traceback_row < summary_row,
+            "code, output, traceback, and edit summary order: {flat:?}"
+        );
+
+        let diff_rows = edit_diff_rows(
+            &card,
+            0,
+            Detail::All,
+            Detail::Overview,
+            edit_diffs,
+            &theme(),
+            60,
+            true,
+        );
+        assert_eq!(
+            diff_rows.start, summary_row,
+            "summary starts the click range"
+        );
+        assert_eq!(
+            diff_rows.end,
+            summary_row + if edit_diffs { 5 } else { 1 },
+            "the click range contains only the summary and rendered diff rows"
+        );
+        assert!(
+            text_of(&lines[diff_rows.start - 1]).trim().is_empty(),
+            "the spacer sits before the click range: {flat:?}"
+        );
+        assert_eq!(
+            count(
+                &card,
+                0,
+                Detail::All,
+                Detail::Overview,
+                edit_diffs,
+                &theme(),
+                60,
+                true,
+            ),
+            lines.len(),
+            "count matches rendered rows"
+        );
+    }
+
+    let empty_code = cell_card(
+        "",
+        json!({
+            "status": "ok",
+            "durationMs": 1,
+            "stdout": "output without source\n",
+            "diffs": [{ "path": "src/app.py", "diff": "-old\n+new" }],
+        }),
+        false,
+        false,
+    );
+    let lines = render(
+        &empty_code,
+        0,
+        Detail::All,
+        Detail::Overview,
+        false,
+        &theme(),
+        60,
+        true,
+    );
+    let flat: Vec<String> = lines.iter().map(text_of).collect();
+    let waiting_row = flat
+        .iter()
+        .position(|row| row.contains("waiting for code"))
+        .expect("waiting-for-code row rendered");
+    let output_row = flat
+        .iter()
+        .position(|row| row.contains("output without source"))
+        .expect("stdout row rendered");
+    let diff_rows = edit_diff_rows(
+        &empty_code,
+        0,
+        Detail::All,
+        Detail::Overview,
+        false,
+        &theme(),
+        60,
+        true,
+    );
+    assert!(waiting_row < output_row && output_row < diff_rows.start);
+    assert!(
+        text_of(&lines[diff_rows.start - 1]).trim().is_empty(),
+        "output before a diff gets a spacer even when code is empty: {flat:?}"
+    );
+}
