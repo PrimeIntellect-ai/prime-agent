@@ -1,0 +1,1 @@
+- Add a shipped per-model system prompt layer (`intellect-4-discipline.md`) matched to `intellect-4*` selectors (`PrimeIntellect/INTELLECT-4` and `PrimeIntellect/INTELLECT-4-free`) for batched `python_repl` inspection, targeted testing without `git stash`, root-cause fixes, and single-pass final verification.

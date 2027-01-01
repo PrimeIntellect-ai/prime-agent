@@ -11,3 +11,7 @@ files = ["bash-over-subprocess.md"]
 [[rule]]
 match = ["gemini-4-neon*"]
 files = ["neon-async-v2.md"]
+
+[[rule]]
+match = ["intellect-4*"]
+files = ["intellect-4-discipline.md"]
