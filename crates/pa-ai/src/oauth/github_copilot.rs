@@ -316,11 +316,12 @@ async fn start_device_flow(http: &dyn ProviderHttp, domain: &str) -> Result<Devi
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "Invalid device code response fields".to_string())?
         .to_string();
-    let verification_uri = field("verification_uri")?
+    let verification_uri_field = field("verification_uri")?;
+    let raw_verification_uri = verification_uri_field
         .as_str()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| "Invalid device code response fields".to_string())?
-        .to_string();
+        .ok_or_else(|| "Invalid device code response fields".to_string())?;
+    let verification_uri = validate_verification_uri(raw_verification_uri)?;
     let interval = field("interval")?
         .as_f64()
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
@@ -341,6 +342,21 @@ async fn start_device_flow(http: &dyn ProviderHttp, domain: &str) -> Result<Devi
         interval: interval_seconds,
         expires_in: expires_in_seconds,
     })
+}
+
+fn validate_verification_uri(raw: &str) -> Result<String, String> {
+    let url = url::Url::parse(raw)
+        .map_err(|_| "Untrusted verification URI in GitHub Copilot OAuth response".to_string())?;
+    let untrusted = url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || raw
+            .chars()
+            .any(|c| c <= '\u{20}' || ('\u{7f}'..='\u{9f}').contains(&c));
+    if untrusted {
+        return Err("Untrusted verification URI in GitHub Copilot OAuth response".to_string());
+    }
+    Ok(url.to_string())
 }
 
 // Long by design: mirrors the provider's stream shape.
@@ -933,5 +949,27 @@ mod tests {
             ),
             "https://api.enterprise.githubcopilot.com"
         );
+    }
+
+    #[test]
+    fn validate_verification_uri_requires_clean_https_without_credentials() {
+        assert_eq!(
+            validate_verification_uri("https://github.com/login/device").unwrap(),
+            "https://github.com/login/device"
+        );
+        for bad in [
+            "http://github.com/login/device",
+            "javascript:alert(1)",
+            "https://user:pass@github.com/login/device",
+            "https://user@github.com/login/device",
+            "https://github.com/login/device\n",
+            "https://github.com/login/device\x1b",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_verification_uri(bad).is_err(),
+                "expected validate_verification_uri to reject {bad:?}"
+            );
+        }
     }
 }

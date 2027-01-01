@@ -1,0 +1,1 @@
+- Restrict `file://` hyperlinks in `pa-tui` (`openable_href`) to local/localhost hosts (blocking remote SMB/UNC hosts while preserving local `file:///` paths), validate GitHub Copilot OAuth `verification_uri` as clean `https://` without embedded credentials, and validate `open_in_browser` URLs in `pa-core` as clean `http`/`https` without leading `-` or control characters.
