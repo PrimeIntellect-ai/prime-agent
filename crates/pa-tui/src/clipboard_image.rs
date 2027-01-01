@@ -1,7 +1,9 @@
 //! Reading an image from the system clipboard for editor paste: prefer a supported
 //! image type (PNG, JPEG, GIF, WebP) and hand back the payload plus its mime type.
 //! Every reader is best-effort: a missing tool, an empty clipboard, or an unsupported
-//! type returns `None` (dropped, never sent).
+//! type returns `None` (dropped, never sent). Native Windows and WSL use the
+//! Windows clipboard through Windows PowerShell; the other platforms use local
+//! clipboard helpers.
 
 use std::time::Duration;
 
@@ -14,8 +16,61 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_POWERSHELL_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_BUFFER_BYTES: usize = 50 * 1024 * 1024;
 
+/// The Windows clipboard-to-PNG reader. `.NET` exposes the clipboard's `PNG`
+/// stream, a copied image file, and the bitmap a screenshot places there; each
+/// is written to the shell-quoted `$path` so Rust can sniff the bytes and detect
+/// the actual type. The path is substituted by
+/// [`powershell_clipboard_image_script`].
+const POWERSHELL_CLIPBOARD_IMAGE_SCRIPT: &str = r"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$path = '__PRIME_AGENT_CLIPBOARD_PATH__'
+$data = [System.Windows.Forms.Clipboard]::GetDataObject()
+if ($null -ne $data -and $data.GetDataPresent('PNG')) {
+    $png = $data.GetData('PNG')
+    if ($png -is [System.IO.MemoryStream]) {
+        [System.IO.File]::WriteAllBytes($path, $png.ToArray())
+        Write-Output 'ok'
+        exit 0
+    }
+    if ($png -is [byte[]]) {
+        [System.IO.File]::WriteAllBytes($path, $png)
+        Write-Output 'ok'
+        exit 0
+    }
+}
+if ($null -ne $data -and $data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
+    $files = $data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
+    foreach ($file in $files) {
+        if (($file -match '\.(png|jpe?g|gif|webp)$') -and (Test-Path -LiteralPath $file -PathType Leaf)) {
+            try {
+                [System.IO.File]::Copy($file, $path, $true)
+                Write-Output 'ok'
+                exit 0
+            } catch {
+            }
+        }
+    }
+}
+$image = [System.Windows.Forms.Clipboard]::GetImage()
+if ($null -ne $image) {
+    $image.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    Write-Output 'ok'
+    exit 0
+}
+Write-Output 'empty'
+";
+
 /// One clipboard image: the base64 payload plus its sniffed mime type.
 pub type ClipboardImage = LoadedImage;
+
+/// The clipboard-to-PNG PowerShell script for one Windows temp path.
+fn powershell_clipboard_image_script(windows_path: &str) -> String {
+    let escaped = windows_path.replace('\'', "''");
+    POWERSHELL_CLIPBOARD_IMAGE_SCRIPT.replace("__PRIME_AGENT_CLIPBOARD_PATH__", &escaped)
+}
 
 /// Strip parameters from a mime type (`image/png; charset=...`).
 fn base_mime_type(mime_type: &str) -> String {
@@ -155,12 +210,42 @@ fn clipboard_image_from_bytes(bytes: Vec<u8>) -> Option<ClipboardImage> {
     })
 }
 
-/// WSL: PowerShell reads the Windows clipboard and saves it as a PNG at a
-/// temp path, which WSL reads back and removes.
-async fn read_via_powershell() -> Option<ClipboardImage> {
+/// Reserve a fresh temp file for a clipboard image. The reader creates and
+/// removes the file; WSL's Windows process writes it through the translated path.
+fn clipboard_image_temp_path() -> Option<std::path::PathBuf> {
     let temp_dir = std::env::temp_dir();
     std::fs::create_dir_all(&temp_dir).ok()?;
-    let temp_path = temp_dir.join(format!("prime-agent-clip-{}.png", unique_suffix()));
+    Some(temp_dir.join(format!("prime-agent-clip-{}.png", unique_suffix())))
+}
+
+/// Read the Windows clipboard image with PowerShell into `temp_path`, then
+/// remove the temp file. `windows_path` is the path as the Windows process sees
+/// it: the direct temp path on Windows, a `wslpath -w` translation under WSL.
+async fn read_via_powershell_to(
+    temp_path: &std::path::Path,
+    windows_path: &str,
+) -> Option<ClipboardImage> {
+    let script = powershell_clipboard_image_script(windows_path);
+    let output = run_command(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-STA", "-Command", &script],
+        DEFAULT_POWERSHELL_TIMEOUT,
+    )
+    .await;
+    let image = output
+        .filter(|output| String::from_utf8_lossy(output).trim() == "ok")
+        .and_then(|_| {
+            crate::image_load::load_image_from_path(temp_path)
+                .ok()
+                .flatten()
+        });
+    let _ = std::fs::remove_file(temp_path);
+    image
+}
+
+/// WSL: the Linux process reads the Windows clipboard through `powershell.exe`.
+async fn read_via_powershell() -> Option<ClipboardImage> {
+    let temp_path = clipboard_image_temp_path()?;
     let windows_path = String::from_utf8_lossy(
         &run_command(
             "wslpath",
@@ -174,29 +259,15 @@ async fn read_via_powershell() -> Option<ClipboardImage> {
     if windows_path.is_empty() {
         return None;
     }
-    let escaped_path = windows_path.replace('\'', "''");
-    let script = [
-        "Add-Type -AssemblyName System.Windows.Forms",
-        "Add-Type -AssemblyName System.Drawing",
-        format!("$path = '{escaped_path}'").as_str(),
-        "$img = [System.Windows.Forms.Clipboard]::GetImage()",
-        "if ($img) { $img.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' } else { Write-Output 'empty' }",
-    ]
-    .join("; ");
-    let output = run_command(
-        "powershell.exe",
-        &["-NoProfile", "-Command", &script],
-        DEFAULT_POWERSHELL_TIMEOUT,
-    )
-    .await?;
-    if String::from_utf8_lossy(&output).trim() != "ok" {
-        return None;
-    }
-    let image = crate::image_load::load_image_from_path(&temp_path)
-        .ok()
-        .flatten();
-    let _ = std::fs::remove_file(&temp_path);
-    image
+    read_via_powershell_to(&temp_path, &windows_path).await
+}
+
+/// Native Windows: PowerShell reads the local clipboard and writes its image
+/// into the local temp path.
+async fn read_via_windows_powershell() -> Option<ClipboardImage> {
+    let temp_path = clipboard_image_temp_path()?;
+    let windows_path = temp_path.to_str()?.to_string();
+    read_via_powershell_to(&temp_path, &windows_path).await
 }
 
 /// A unique temp-file suffix: the per-process random hasher seeded by the
@@ -252,7 +323,8 @@ if (!types.containsObject($.NSPasteboardTypePNG)) {{
 
 /// Read an image from the system clipboard, if one of the supported types is present.
 /// Wayland tries `wl-paste` then `xclip`; WSL additionally falls through to PowerShell;
-/// X11 uses `xclip`; macOS reads through osascript. Termux exposes no clipboard image path.
+/// X11 uses `xclip`; macOS reads through osascript; native Windows uses PowerShell.
+/// Termux exposes no clipboard image path.
 pub async fn read_clipboard_image() -> Option<ClipboardImage> {
     // Verification seam (never set by the product): a harness without a display server
     // cannot drive the real clipboard readers, so a fixture file stands in for the
@@ -285,6 +357,7 @@ pub async fn read_clipboard_image() -> Option<ClipboardImage> {
             image
         }
         "macos" => read_via_osascript().await,
+        "windows" => read_via_windows_powershell().await,
         _ => None,
     }
 }
@@ -296,6 +369,13 @@ mod tests {
     #[test]
     fn base_mime_strips_parameters() {
         assert_eq!(base_mime_type(" image/PNG; charset=utf8 "), "image/png");
+    }
+
+    #[test]
+    fn powershell_script_quotes_the_windows_path() {
+        let script = powershell_clipboard_image_script(r"C:\Temp\it's shot.png");
+        assert!(script.contains(r"$path = 'C:\Temp\it''s shot.png'"));
+        assert!(!script.contains("__PRIME_AGENT_CLIPBOARD_PATH__"));
     }
 
     #[test]

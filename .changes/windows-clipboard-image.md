@@ -1,0 +1,1 @@
+- Fixed clipboard image paste on native Windows and added F9 (plus Alt+V on Windows) for terminals that reserve Ctrl+V.
