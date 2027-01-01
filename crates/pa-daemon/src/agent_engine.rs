@@ -302,6 +302,7 @@ pub struct AgentSessionEngine {
     pub(crate) create_resources: std::sync::RwLock<CreateSessionResources>,
     pub(crate) autonomous:
         std::sync::Arc<tokio::sync::Mutex<pa_core::autonomous::AutonomousRuntimeState>>,
+    pub(crate) autonomous_enabled: std::sync::atomic::AtomicBool,
     /// The continuation policy the turn loop consults after every settled
     /// turn. Product default: the shell-gate driver in the session cwd;
     /// harnesses replace it via

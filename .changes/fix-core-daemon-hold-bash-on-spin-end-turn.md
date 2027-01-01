@@ -1,0 +1,1 @@
+- Automatically hold active non-persistent kernel `bash()` handles when `SpinAction::EndTurn` force-ends a polling turn (or when autonomous mode is enabled), wake completion waiters on any `background_bash_handles` removal/teardown, and stop held non-persistent handles on `session/cancel`, with zero new flags.

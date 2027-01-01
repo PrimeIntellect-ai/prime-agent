@@ -471,6 +471,10 @@ impl IpythonKernelProvisioner for KernelProvisioner {
     fn has_background_work(&self) -> bool {
         self.background_work_count() > 0
     }
+
+    fn mark_background_bash_handles_held(&self) -> usize {
+        self.mark_background_bash_handles_held()
+    }
 }
 
 /// Adapts the kernel manager to the ipython tool's executor contract.
