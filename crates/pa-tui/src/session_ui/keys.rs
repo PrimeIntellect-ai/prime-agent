@@ -335,6 +335,13 @@ impl SessionUi {
         Ok(())
     }
 
+    pub(crate) fn follow_viewport(&mut self, view: &mut AgentView) {
+        self.collapse_transcript_window(view);
+        view.scroll_to_bottom();
+        self.track_scroll("follow", view.is_following());
+        self.dirty = true;
+    }
+
     pub(crate) async fn handle_key(
         &mut self,
         key: KeyEvent,
@@ -456,10 +463,7 @@ impl SessionUi {
             return Ok(());
         }
         if follow {
-            self.collapse_transcript_window(view);
-            view.scroll_to_bottom();
-            self.track_scroll("follow", view.is_following());
-            self.dirty = true;
+            self.follow_viewport(view);
             return Ok(());
         }
         // The focused (expanded) dock owns these keys; every other key falls through after

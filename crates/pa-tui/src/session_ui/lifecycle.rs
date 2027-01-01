@@ -2199,4 +2199,65 @@ mod backfill_tests {
         .await
         .expect("live context test completes within ten seconds");
     }
+
+    #[tokio::test]
+    async fn clicking_the_follow_hint_resumes_following_output() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("follow-click.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            view.overlay = None;
+            for i in 0..30 {
+                view.push(crate::session::TranscriptItem::UserMessage {
+                    text: format!("message {i}"),
+                });
+                view.push(crate::session::TranscriptItem::Assistant {
+                    blocks: vec![crate::chat::MessageBlock::Text(format!("reply {i}"))],
+                    has_tool_calls: false,
+                });
+            }
+            let _ = view.render_frame(80, 24);
+            view.scroll_by(-(view.page_size() as isize));
+            assert!(!view.is_following());
+            let _ = view.render_frame(80, 24);
+
+            let hint = view
+                .click
+                .follow_hint
+                .clone()
+                .expect("follow hint click region present");
+            let press = crate::mouse::MouseEvent {
+                button: crate::mouse::BUTTON_LEFT,
+                x: u16::try_from(hint.cols.start + 1).expect("col fits u16"),
+                y: u16::try_from(hint.screen_row + 1).expect("row fits u16"),
+                press: true,
+                motion: false,
+                shift: false,
+                alt: false,
+                ctrl: false,
+            };
+            session.record_pressed_click(&view, &press);
+            assert_eq!(
+                session.pressed_click,
+                Some(crate::click_dispatch::PressedClick {
+                    row: hint.screen_row,
+                    action: crate::view::click::ClickAction::FollowViewport,
+                })
+            );
+            assert!(session.dispatch_plain_click(&mut view, hint.screen_row));
+            assert!(
+                view.is_following(),
+                "clicking follow hint must resume following"
+            );
+            assert!(session.dirty);
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("follow-hint click test completes within ten seconds");
+    }
 }

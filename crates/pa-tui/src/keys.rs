@@ -690,4 +690,13 @@ mod tests {
         assert!(kb.matches("shift+home", "tui.editor.selectLineStart"));
         assert!(kb.matches("shift+ctrl+home", "tui.editor.selectDocStart"));
     }
+
+    #[test]
+    fn alt_end_decodes_and_matches_viewport_follow() {
+        let event = KeyEvent::new(KeyCode::End, KeyModifiers::ALT);
+        let id = key_event_to_id(&event).expect("alt+end key id");
+        assert_eq!(id, "alt+end");
+        let kb = crate::keybindings::KeybindingsManager::new();
+        assert!(kb.matches(&id, "tui.viewport.follow"));
+    }
 }

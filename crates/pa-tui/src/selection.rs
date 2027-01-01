@@ -1063,6 +1063,11 @@ impl AgentView {
     /// The URL of the link covering one screen cell of the last composed frame,
     /// or `None` when the position is not over a link.
     pub(crate) fn hyperlink_at(&self, row: usize, col: usize) -> Option<String> {
+        if self.click.follow_hint.as_ref().is_some_and(|hint| {
+            row == hint.screen_row && col >= hint.cols.start && col < hint.cols.end
+        }) {
+            return None;
+        }
         crate::hyperlinks::url_at(&self.frame_links, row, col)
     }
 

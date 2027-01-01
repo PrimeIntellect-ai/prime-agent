@@ -36,6 +36,15 @@ pub(crate) enum ClickAction {
     /// The tray's `← manage` hint: hand the pane to the agents view
     /// (operator directive 2026-09-29).
     OpenAgentsView,
+    /// Resume following output from the scrolled-up follow hint pill.
+    FollowViewport,
+}
+
+/// The bottom-row follow hint pill's clickable region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FollowHintRegion {
+    pub(crate) screen_row: usize,
+    pub(crate) cols: std::ops::Range<usize>,
 }
 
 /// One chat entry's visible span within the last transcript window.
@@ -122,6 +131,7 @@ pub(crate) struct ClickSurface {
     pub(super) picker: Option<PickerClickSurface>,
     /// The tray's hint and the dock's group segments.
     pub(super) dock_regions: Vec<DockClickRegion>,
+    pub(crate) follow_hint: Option<FollowHintRegion>,
 }
 
 impl ClickSurface {
@@ -132,6 +142,10 @@ impl ClickSurface {
 
     pub(super) fn record_dock_region(&mut self, region: DockClickRegion) {
         self.dock_regions.push(region);
+    }
+
+    pub(super) fn record_follow_hint(&mut self, region: FollowHintRegion) {
+        self.follow_hint = Some(region);
     }
 
     /// Mask screen rows `[from, to)` (a click there must not fire the
@@ -196,6 +210,12 @@ impl AgentView {
             .any(|(from, to)| screen_row >= *from && screen_row < *to)
         {
             return None;
+        }
+        if let Some(hint) = &click.follow_hint {
+            if screen_row == hint.screen_row {
+                return (screen_col >= hint.cols.start && screen_col < hint.cols.end)
+                    .then_some(ClickAction::FollowViewport);
+            }
         }
         let window_row = screen_row - click.window_screen_start;
         if window_row < self.window_rows {
@@ -274,6 +294,7 @@ impl AgentView {
                     | ClickAction::ToggleEditDiffs(_)
                     | ClickAction::OpenDockGroup(_)
                     | ClickAction::OpenAgentsView
+                    | ClickAction::FollowViewport
             )
         )
         .then_some((row, col));
@@ -1073,6 +1094,113 @@ mod tests {
         assert!(
             !view.note_hover(screen_row, 2),
             "hovering assistant prose does not paint a card hover highlight or queue redraws"
+        );
+    }
+
+    #[test]
+    fn follow_hint_click_target_and_hover_band() {
+        let mut view = AgentView::new(crate::theme::Theme::builtin(
+            "prime",
+            crate::theme::ColorMode::TrueColor,
+        ));
+        view.overlay = None;
+        for i in 0..30 {
+            view.push(crate::session::TranscriptItem::UserMessage {
+                text: format!("message {i}"),
+            });
+            view.push(crate::session::TranscriptItem::Assistant {
+                blocks: vec![crate::chat::MessageBlock::Text(format!("reply {i}"))],
+                has_tool_calls: false,
+            });
+        }
+        let _ = view.render_frame(80, 24);
+        view.scroll_by(-(view.page_size() as isize));
+        assert!(!view.is_following());
+        let plain = view.render_frame(80, 24);
+
+        let hint = view
+            .click
+            .follow_hint
+            .clone()
+            .expect("scrolled-up frame must record a follow hint region");
+        let row_text: String = plain[hint.screen_row]
+            .iter()
+            .map(|span| span.content.as_str())
+            .collect();
+        assert!(row_text.contains("ctrl+shift+down to follow"), "{row_text}");
+
+        for col in hint.cols.clone() {
+            assert_eq!(
+                view.click_target_at(hint.screen_row, col),
+                Some(ClickAction::FollowViewport),
+                "column {col} inside the follow hint must target FollowViewport"
+            );
+        }
+        if hint.cols.start > 0 {
+            assert_eq!(
+                view.click_target_at(hint.screen_row, hint.cols.start - 1),
+                None,
+                "columns outside the follow hint on its row remain masked"
+            );
+        }
+        if hint.cols.end < 80 {
+            assert_eq!(
+                view.click_target_at(hint.screen_row, hint.cols.end),
+                None,
+                "columns past the follow hint on its row remain masked"
+            );
+        }
+
+        assert!(view.note_hover(hint.screen_row, hint.cols.start));
+        assert_eq!(view.hover_pos, Some((hint.screen_row, hint.cols.start)));
+        let hovered = view.render_frame(80, 24);
+        let light = view.theme.hover_row_style().bg;
+        assert!(
+            hovered[hint.screen_row].iter().any(|span| {
+                span.content.contains("to follow")
+                    && span.style.bg == light
+                    && !span
+                        .style
+                        .add_modifier
+                        .contains(ratatui::style::Modifier::REVERSED)
+            }),
+            "hovered follow hint must carry the visible theme hover band without REVERSED"
+        );
+        view.frame_links.push(crate::hyperlinks::LinkRange {
+            row: hint.screen_row,
+            start_col: 0,
+            end_col: 80,
+            url: "https://example.com".to_string(),
+        });
+        assert_eq!(
+            view.hyperlink_at(hint.screen_row, hint.cols.start),
+            None,
+            "underlying or carried OSC 8 link must not steal follow hint clicks"
+        );
+        let wide_row = vec![crate::Span::raw(format!("a{}", "界".repeat(39)))];
+        let label = " ctrl+shift+down to follow ";
+        let expected_col = (80 - crate::width::str_width(label)) / 2;
+        let composited = crate::view::frame::composite_follow_hint(&wide_row, label, 80);
+        let mut cursor_col = 0usize;
+        let mut pill_start = None;
+        for span in &composited {
+            if span.content == label {
+                pill_start = Some(cursor_col);
+                break;
+            }
+            cursor_col += crate::width::str_width(&span.content);
+        }
+        assert_eq!(
+            pill_start,
+            Some(expected_col),
+            "wide glyphs straddling the left boundary must not shift the follow hint"
+        );
+
+        view.scroll_to_bottom();
+        let _ = view.render_frame(80, 24);
+        assert!(
+            view.click.follow_hint.is_none(),
+            "follow hint click region clears once following resumes"
         );
     }
 }

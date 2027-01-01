@@ -255,7 +255,7 @@ pub const TUI_KEYBINDINGS: &[(&str, KeybindingDefinition)] = &[
     (
         "tui.viewport.follow",
         def!(
-            &["ctrl+shift+down"],
+            &["ctrl+shift+down", "alt+end"],
             "Scroll to bottom and follow output (fullscreen)"
         ),
     ),
