@@ -3,7 +3,7 @@
 //! embedded verbatim; the session data rides inside as a base64 JSON
 //! blob the template renders client-side.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
@@ -14,7 +14,8 @@ use serde_json::Value;
 use crate::session::manager::SessionManager;
 use pa_types::session::FileEntry;
 
-use self::theme::resolve_export_theme;
+use self::theme::resolve_export_theme_for_export;
+pub use self::theme::resolved_theme_paths;
 
 pub mod ansi_to_html;
 mod theme;
@@ -267,7 +268,26 @@ pub fn export_session_to_html(
     session_file: &Path,
     output_path: Option<&str>,
 ) -> Result<String> {
-    let theme = resolve_export_theme(theme_name, agent_dir)?;
+    export_session_to_html_in_cwd(data, theme_name, None, agent_dir, session_file, output_path)
+}
+
+/// Export a session to HTML while resolving project and global configured themes
+/// against `cwd` and `agent_dir`, falling back cleanly to the default theme if a
+/// configured custom theme is missing or unreadable.
+///
+/// # Errors
+///
+/// Returns an error when the default fallback theme cannot be loaded or the export
+/// file cannot be written.
+pub fn export_session_to_html_in_cwd(
+    data: &SessionExportData,
+    theme_name: Option<&str>,
+    cwd: Option<&Path>,
+    agent_dir: &Path,
+    session_file: &Path,
+    output_path: Option<&str>,
+) -> Result<String> {
+    let theme = resolve_export_theme_for_export(theme_name, cwd, agent_dir, &[], true)?;
     let html = generate_html(data, &theme);
     write_export(&html, session_file, output_path)
 }
@@ -278,12 +298,31 @@ pub fn export_session_to_html(
 ///
 /// # Errors
 ///
-/// Returns an error when the input file cannot be loaded or migrated, the theme
-/// cannot be resolved, or the file cannot be written.
+/// Returns an error when the input file cannot be loaded or migrated, the default
+/// fallback theme cannot be loaded, or the file cannot be written.
 pub fn export_from_file(
     input_path: &Path,
     output_path: Option<&str>,
     agent_dir: &Path,
+) -> Result<String> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    export_from_file_with_options(input_path, output_path, &cwd, agent_dir, &[], true)
+}
+
+/// Export an arbitrary session file to HTML with explicit working directory and
+/// theme search options.
+///
+/// # Errors
+///
+/// Returns an error when the input file cannot be loaded or migrated, the default
+/// fallback theme cannot be loaded, or the file cannot be written.
+pub fn export_from_file_with_options(
+    input_path: &Path,
+    output_path: Option<&str>,
+    cwd: &Path,
+    agent_dir: &Path,
+    extra_theme_paths: &[PathBuf],
+    include_configured_themes: bool,
 ) -> Result<String> {
     if !input_path.exists() {
         bail!("File not found: {}", input_path.display());
@@ -292,7 +331,13 @@ pub fn export_from_file(
         output_path.map_or_else(|| default_html_output_path(input_path), str::to_string);
     ensure_distinct_export_output(input_path, Path::new(&resolved_output))?;
     let data = session_data_from_file(input_path)?;
-    let theme = resolve_export_theme(None, agent_dir)?;
+    let theme = resolve_export_theme_for_export(
+        None,
+        Some(cwd),
+        agent_dir,
+        extra_theme_paths,
+        include_configured_themes,
+    )?;
     let html = generate_html(&data, &theme);
     write_export(&html, input_path, output_path)
 }
