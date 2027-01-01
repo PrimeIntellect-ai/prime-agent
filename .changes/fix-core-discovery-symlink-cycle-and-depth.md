@@ -1,0 +1,1 @@
+- Guard skill and package directory discovery against cyclic symlinks and deep recursion with canonical-path cycle tracking and a 32-level depth cap.
