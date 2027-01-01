@@ -24,6 +24,8 @@ pub(super) struct EngineTurnInputs<'a> {
     pub(super) run_open_seen: &'a Arc<AtomicBool>,
     pub(super) herdr_settle_error_seen: &'a Arc<Mutex<Option<String>>>,
     pub(super) herdr_run_end_seen: &'a Arc<AtomicBool>,
+    pub(super) persist_failed_seen: &'a Arc<AtomicBool>,
+    pub(super) persist_failed_probe: &'a Arc<AtomicBool>,
     pub(super) batch_len: usize,
     pub(super) custom_accepted_row: bool,
     pub(super) arrival_row: Option<usize>,
@@ -49,6 +51,8 @@ pub(super) fn drive_engine_events(
         run_open_seen,
         herdr_settle_error_seen,
         herdr_run_end_seen,
+        persist_failed_seen,
+        persist_failed_probe,
         batch_len,
         custom_accepted_row,
         arrival_row,
@@ -120,6 +124,18 @@ pub(super) fn drive_engine_events(
         // it, also when the abort gate below swallows the frame. It
         // needs no core state, so it runs before SessionCore is locked
         // to keep the core lock's scope narrow.
+        if persist_failed_seen.load(std::sync::atomic::Ordering::SeqCst) {
+            match &event {
+                EngineEvent::Done(_) | EngineEvent::DoneAborted => {
+                    engine.on_turn_done();
+                }
+                EngineEvent::ToolExecutionEnd { tool_call_id, .. } => {
+                    core.lock().unwrap().running_tool_calls.remove(tool_call_id);
+                }
+                _ => {}
+            }
+            return false;
+        }
         if matches!(event, EngineEvent::Done(_) | EngineEvent::DoneAborted) {
             engine.on_turn_done();
         }
@@ -188,11 +204,13 @@ pub(super) fn drive_engine_events(
                 herdr_run_end_seen.store(false, std::sync::atomic::Ordering::SeqCst);
             }
             EngineEvent::AgentEnd { messages, .. } => {
-                herdr
-                    .lock()
-                    .unwrap()
-                    .run_ended(crate::herdr::error_hold_message(messages), more_queued);
-                herdr_run_end_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(error_hold) = crate::herdr::error_hold_message(messages) {
+                    herdr
+                        .lock()
+                        .unwrap()
+                        .run_ended(Some(error_hold), more_queued);
+                    herdr_run_end_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
             }
             EngineEvent::AutoRetryStart { .. } => {
                 herdr.lock().unwrap().retry_started();
@@ -238,80 +256,94 @@ pub(super) fn drive_engine_events(
                 );
             }
         }
-        match &event {
-            EngineEvent::ModelChange(change) => {
-                if let Some(Err(error)) = core.store.as_mut().map(|store| {
-                    store.persist_entry(
-                        "model_change",
-                        json!({
-                            "provider": change.provider, "modelId": change.model_id,
-                        }),
-                    )
-                }) {
-                    eprintln!("pa-daemon: model-change persistence failed: {error:#}");
-                    return false;
-                }
-            }
-            // A `message` entry per row (TS's appendMessage path).
+        let persist_err: Option<String> = match &event {
+            EngineEvent::ModelChange(change) => persist_turn_entry(
+                &mut core,
+                "model_change",
+                json!({
+                    "provider": change.provider, "modelId": change.model_id,
+                }),
+            )
+            .err(),
             EngineEvent::UserMessage(message)
             | EngineEvent::AssistantMessage(message)
             | EngineEvent::ToolResultMessage(message) => {
-                if let Some(store) = core.store.as_mut() {
-                    let _ = store.persist_entry("message", json!({ "message": message }));
-                }
+                persist_turn_entry(&mut core, "message", json!({ "message": message })).err()
             }
-            // The in-flight tool-call set, updated under the same core lock
-            // the frames sequence under: the roster feed never reads a
-            // half-applied transition. The session's tool counter bumps
-            // with the same set, so the summary a roster push composes
-            // from this event already carries it.
             EngineEvent::ToolExecutionStart { tool_call_id, .. } => {
                 core.running_tool_calls.insert(tool_call_id.clone());
                 core.tool_use_count += 1;
+                None
             }
             EngineEvent::ToolExecutionEnd { tool_call_id, .. } => {
                 core.running_tool_calls.remove(tool_call_id);
+                None
             }
-            EngineEvent::CustomMessage(message) => {
-                if let Some(store) = core.store.as_mut() {
-                    let _ = store.persist_entry(
-                        "custom_message",
-                        json!({
-                            "customType": message.get("customType").cloned().unwrap_or(Value::Null),
-                            "content": message.get("content").cloned().unwrap_or(Value::Null),
-                            "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
-                            "details": message.get("details").cloned().unwrap_or(Value::Null),
-                        }),
-                    );
-                }
-            }
+            EngineEvent::CustomMessage(message) => persist_turn_entry(
+                &mut core,
+                "custom_message",
+                json!({
+                    "customType": message.get("customType").cloned().unwrap_or(Value::Null),
+                    "content": message.get("content").cloned().unwrap_or(Value::Null),
+                    "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
+                    "details": message.get("details").cloned().unwrap_or(Value::Null),
+                }),
+            )
+            .err(),
             EngineEvent::Compaction { entry, .. } => {
-                // A skipped compaction carries a null entry:
-                // publish the event, never persist it.
-                if let Some(store) = core.store.as_mut().filter(|_| !entry.is_null()) {
+                if entry.is_null() {
+                    None
+                } else {
                     let persist_started = std::time::Instant::now();
-                    let _ = store.persist_entry("compaction", entry.clone());
+                    let result = persist_turn_entry(&mut core, "compaction", entry.clone());
                     pa_core::session_engine::compaction_trace::trace(
                         "emit.compaction_persist",
                         &serde_json::json!({
                             "micros": persist_started.elapsed().as_micros(),
                         }),
                     );
+                    result.err()
                 }
             }
-            // The durable mirror of a goal-state change: each row is the new state.
-            EngineEvent::GoalUpdate { goal } => {
-                if let Some(store) = core.store.as_mut() {
-                    let _ = store.persist_entry(
-                        "custom",
-                        json!({
-                            "customType": pa_core::goals::GOAL_STATE_CUSTOM_TYPE,
-                            "data": goal,
-                        }),
-                    );
-                }
+            EngineEvent::GoalUpdate { goal } => persist_turn_entry(
+                &mut core,
+                "custom",
+                json!({
+                    "customType": pa_core::goals::GOAL_STATE_CUSTOM_TYPE,
+                    "data": goal,
+                }),
+            )
+            .err(),
+            _ => None,
+        };
+        if let Some(error) = persist_err {
+            eprintln!("pa-daemon: {error}");
+            persist_failed_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            core.turn_completed = false;
+            core.last_turn_error = Some(error.clone());
+            herdr_settle_error_seen
+                .lock()
+                .unwrap()
+                .replace(error.clone());
+            herdr_run_end_seen.store(false, std::sync::atomic::Ordering::SeqCst);
+            let mut direct = Vec::new();
+            if let EngineEvent::Compaction {
+                event: compaction_event,
+                ..
+            } = &event
+            {
+                direct.push(encode_session_event(&mut core, compaction_event.clone()));
             }
-            _ => {}
+            direct.push(encode_session_event(
+                &mut core,
+                json!({ "type": "turn_end", "error": error }),
+            ));
+            turn_coalescer.send_direct(&direct, events);
+            drop(core);
+            *turn_outcome_slot.lock().unwrap() = Some(TurnSettle::Failed(error));
+            engine.on_turn_done();
+            engine.abort_in_flight_turn();
+            return false;
         }
         // The `committing`/`running` transitions ride the events that mark the moments.
         let mut action_frame: Option<SessionActionSnapshot> = None;
@@ -637,16 +669,37 @@ pub(super) fn drive_engine_events(
                     );
                 let outcome = crate::session_commands::custom_message_value(&outcome);
                 if outcome.is_object() {
-                    if let Some(store) = core.store.as_mut() {
-                        let _ = store.persist_entry(
-                            "custom_message",
-                            json!({
-                                "customType": outcome.get("customType").cloned().unwrap_or(Value::Null),
-                                "content": outcome.get("content").cloned().unwrap_or(Value::Null),
-                                "display": outcome.get("display").cloned().unwrap_or(Value::Bool(true)),
-                                "details": outcome.get("details").cloned().unwrap_or(Value::Null),
-                            }),
+                    if let Err(persist_error) = persist_turn_entry(
+                        &mut core,
+                        "custom_message",
+                        json!({
+                            "customType": outcome.get("customType").cloned().unwrap_or(Value::Null),
+                            "content": outcome.get("content").cloned().unwrap_or(Value::Null),
+                            "display": outcome.get("display").cloned().unwrap_or(Value::Bool(true)),
+                            "details": outcome.get("details").cloned().unwrap_or(Value::Null),
+                        }),
+                    ) {
+                        eprintln!("pa-daemon: {persist_error}");
+                        persist_failed_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        core.turn_completed = false;
+                        core.last_turn_error = Some(persist_error.clone());
+                        herdr_settle_error_seen
+                            .lock()
+                            .unwrap()
+                            .replace(persist_error.clone());
+                        herdr_run_end_seen.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let retry_end_payload = encode_session_event(&mut core, event.clone());
+                        let turn_end_payload = encode_session_event(
+                            &mut core,
+                            json!({ "type": "turn_end", "error": persist_error }),
                         );
+                        turn_coalescer.send_direct(&[retry_end_payload, turn_end_payload], events);
+                        drop(core);
+                        *turn_outcome_slot.lock().unwrap() =
+                            Some(TurnSettle::Failed(persist_error));
+                        engine.on_turn_done();
+                        engine.abort_in_flight_turn();
+                        return false;
                     }
                 }
                 vec![
@@ -728,7 +781,11 @@ pub(super) fn drive_engine_events(
         let core = Arc::clone(core);
         // `abort_retry` stops an in-flight retry without
         // aborting the turn itself.
-        move || core.lock().unwrap().abort_requested || core.lock().unwrap().retry_abort_requested
+        move || {
+            core.lock().unwrap().abort_requested
+                || core.lock().unwrap().retry_abort_requested
+                || persist_failed_probe.load(std::sync::atomic::Ordering::SeqCst)
+        }
     };
     let parked = {
         let mut core = core.lock().unwrap();
@@ -773,4 +830,36 @@ fn keep_recent_tokens(cwd: &str, agent_dir: &std::path::Path) -> u64 {
         .unwrap_or_default()
         .keep_recent_tokens
         .unwrap_or(pa_core::session_engine::compaction::DEFAULT_KEEP_RECENT_TOKENS)
+}
+
+fn persist_turn_entry(
+    core: &mut SessionCore,
+    entry_type: &str,
+    payload: Value,
+) -> std::result::Result<(), String> {
+    let Some(store) = core.store.as_mut() else {
+        return Ok(());
+    };
+    store
+        .persist_entry(entry_type, payload)
+        .map(|_| ())
+        .map_err(|error| format!("Failed to persist session transcript ({entry_type}): {error:#}"))
+}
+
+fn encode_session_event(core: &mut SessionCore, event: Value) -> Vec<u8> {
+    let sequence = core.last_event_sequence + 1;
+    core.last_event_sequence = sequence;
+    let meta = create_daemon_event_meta(
+        &core.active_session_id,
+        sequence,
+        None,
+        Some(&core.generation),
+    );
+    let outbound = DaemonOutbound::SessionEvent {
+        active_session_id: core.active_session_id.clone(),
+        event,
+        meta: Some(meta),
+        rest: Map::default(),
+    };
+    serde_json::to_vec(&outbound).unwrap_or_default()
 }

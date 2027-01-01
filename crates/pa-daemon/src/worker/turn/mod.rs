@@ -269,6 +269,9 @@ impl TurnRunner {
         // same turn re-opens it, so it is not the wire flag above).
         let herdr_run_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let herdr_run_end_seen = Arc::clone(&herdr_run_end);
+        let persist_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let persist_failed_seen = Arc::clone(&persist_failed);
+        let persist_failed_probe = Arc::clone(&persist_failed);
         let batch_len = items.len();
         // A plain prompt's accepted rows are the core's admitted user rows, so
         // a notice row emitted before admission must not take a slot. An
@@ -304,6 +307,8 @@ impl TurnRunner {
                     run_open_seen: &run_open_seen,
                     herdr_settle_error_seen: &herdr_settle_error_seen,
                     herdr_run_end_seen: &herdr_run_end_seen,
+                    persist_failed_seen: &persist_failed_seen,
+                    persist_failed_probe: &persist_failed_probe,
                     batch_len,
                     custom_accepted_row,
                     arrival_row,
@@ -377,13 +382,6 @@ impl TurnRunner {
             // `core.busy` flipped to false above; queued lanes still
             // holding items keep the settle debounced so the next pickup
             // cancels the idle flip.
-            let error_hold = herdr_settle_error.lock().unwrap().take();
-            if !herdr_run_end.load(std::sync::atomic::Ordering::SeqCst) {
-                self.herdr
-                    .lock()
-                    .unwrap()
-                    .run_ended(error_hold, more_queued);
-            }
         }
         let snapshot = {
             let core = self.core.lock().unwrap();
@@ -401,11 +399,58 @@ impl TurnRunner {
         );
         let session_path = {
             let core = self.core.lock().unwrap();
-            core.store.as_ref().map(|store| store.path.clone())
+            core.store
+                .as_ref()
+                .map(|store| store.path.clone())
+                .filter(|path| !path.as_os_str().is_empty())
         };
-        if let Some(path) = session_path {
-            let _ =
-                tokio::task::spawn_blocking(move || std::fs::File::open(&path)?.sync_all()).await;
+        let existing_outcome = turn_outcome.lock().unwrap().take();
+        let can_surface_sync_error = matches!(existing_outcome, None | Some(TurnSettle::Completed));
+        let mut sync_error: Option<String> = None;
+        if !persist_failed.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(path) = session_path {
+                match tokio::task::spawn_blocking(move || {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)?
+                        .sync_all()
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        let message = format!("Failed to sync session transcript: {error:#}");
+                        eprintln!("pa-daemon: {message}");
+                        if can_surface_sync_error {
+                            sync_error = Some(message);
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("Failed to sync session transcript: {error}");
+                        eprintln!("pa-daemon: {message}");
+                        if can_surface_sync_error {
+                            sync_error = Some(message);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(error) = sync_error.clone() {
+            {
+                let mut core = self.core.lock().unwrap();
+                core.turn_completed = false;
+                core.last_turn_error = Some(error.clone());
+            }
+            self.emit_turn_event(json!({ "type": "turn_end", "error": error }));
+        }
+        let error_hold = sync_error
+            .clone()
+            .or_else(|| herdr_settle_error.lock().unwrap().take());
+        if !herdr_run_end.load(std::sync::atomic::Ordering::SeqCst) {
+            self.herdr
+                .lock()
+                .unwrap()
+                .run_ended(error_hold, more_queued);
         }
         let _ = self.emit_action_update(&snapshot);
         self.idle_notify.notify_waiters();
@@ -414,7 +459,10 @@ impl TurnRunner {
         }
         // The turn is fully unwound: the waiting prompt now resolves, so
         // a client's next request always observes the idle session.
-        let settled_outcome = turn_outcome.lock().unwrap().take();
+        let settled_outcome = match sync_error {
+            Some(error) => Some(TurnSettle::Failed(error)),
+            None => existing_outcome,
+        };
         if let Some(result) = settled_outcome {
             for done in items_done {
                 let _ = done.send(result.clone());

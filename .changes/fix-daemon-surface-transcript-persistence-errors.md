@@ -1,0 +1,1 @@
+- Surface session transcript persistence and sync errors in `pa-daemon` worker turns by logging to stderr, aborting the turn, recording `last_turn_error`, and emitting a `turn_end` error event instead of silently dropping failed message writes.
