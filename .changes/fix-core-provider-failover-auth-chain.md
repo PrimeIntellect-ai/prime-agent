@@ -1,0 +1,1 @@
+- Advance the provider failover chain to the next unfailed backup candidate when a provider exhausts its per-provider auth-refresh retry, instead of ending the turn while healthy backups remain.

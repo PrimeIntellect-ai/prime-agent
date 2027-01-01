@@ -1062,3 +1062,81 @@ async fn auth_401_on_backup_provider_refreshes_once_and_restores_primary_on_end_
     assert_eq!(restores.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(message.error_message.as_deref(), Some("sign in again"));
 }
+
+fn auth_error_from(provider: &str, error: &str) -> AssistantMessage {
+    let mut msg = error_message(Some("auth"), Some(401), error);
+    msg.provider = provider.to_string();
+    msg
+}
+
+#[tokio::test]
+async fn backup_auth_exhaustion_advances_to_next_backup_and_succeeds() {
+    let candidates = vec![model("backup-a"), model("backup-b")];
+    let script = vec![
+        error_message(Some("overloaded"), Some(529), "primary overloaded 1"),
+        error_message(Some("overloaded"), Some(529), "primary overloaded 2"),
+        error_message(Some("overloaded"), Some(529), "primary overloaded 3"),
+        auth_error_from("backup-a", "backup-a 401 first"),
+        auth_error_from("backup-a", "backup-a 401 after refresh"),
+        ok_message("recovered on backup-b"),
+    ];
+    let harness = drive(&fast_failover(), &candidates, script).await;
+    assert_eq!(harness.attempts, 6);
+    assert_eq!(
+        harness.switches,
+        vec!["backup-a/glm-5.3", "backup-b/glm-5.3"]
+    );
+    assert_eq!(harness.restores, vec![Some("primary/glm-5.3".to_string())]);
+    assert!(matches!(
+        harness.events.last(),
+        Some(AutoRetryEvent::End {
+            success: true,
+            restored_model: Some(model),
+            ..
+        }) if model == "primary/glm-5.3"
+    ));
+}
+
+#[tokio::test]
+async fn primary_auth_exhaustion_retries_once_then_surfaces_without_failing_over() {
+    let candidates = vec![model("backup-a")];
+    let script = vec![
+        auth_error_from("primary", "primary 401 first"),
+        auth_error_from("primary", "primary 401 after refresh"),
+    ];
+    let harness = drive(&fast_failover(), &candidates, script).await;
+    assert_eq!(harness.attempts, 2);
+    assert!(harness.switches.is_empty());
+    assert!(matches!(
+        harness.events.last(),
+        Some(AutoRetryEvent::End {
+            success: false,
+            final_error: Some(err),
+            ..
+        }) if err == "primary 401 after refresh"
+    ));
+}
+
+#[tokio::test]
+async fn auth_exhaustion_with_no_remaining_candidates_ends_turn_and_restores_primary() {
+    let candidates = vec![model("backup-a")];
+    let script = vec![
+        error_message(Some("overloaded"), Some(529), "primary overloaded 1"),
+        error_message(Some("overloaded"), Some(529), "primary overloaded 2"),
+        error_message(Some("overloaded"), Some(529), "primary overloaded 3"),
+        auth_error_from("backup-a", "backup-a 401 first"),
+        auth_error_from("backup-a", "backup-a 401 second"),
+    ];
+    let harness = drive(&fast_failover(), &candidates, script).await;
+    assert_eq!(harness.attempts, 5);
+    assert_eq!(harness.switches, vec!["backup-a/glm-5.3"]);
+    assert_eq!(harness.restores, vec![Some("primary/glm-5.3".to_string())]);
+    assert!(matches!(
+        harness.events.last(),
+        Some(AutoRetryEvent::End {
+            success: false,
+            final_error: Some(err),
+            ..
+        }) if err == "backup-a 401 second"
+    ));
+}

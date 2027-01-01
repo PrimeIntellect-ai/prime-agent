@@ -144,7 +144,7 @@ where
         std::collections::HashSet::new();
     loop {
         let total_attempts = total_retries + total_auth_retries;
-        let message = attempt().await?;
+        let mut message = attempt().await?;
         if message.stop_reason != StopReason::Error {
             if switched {
                 let restored_model = restore().await?;
@@ -184,22 +184,26 @@ where
         }
         let failure_kind = provider_stream_failure_kind(&message);
         let is_auth_failure = failure_kind.as_deref() == Some("auth");
+        let backup_auth_exhausted = switched && is_auth_failure && auth_retries_on_provider > 0;
         // Permanent and deterministic failures never walk the chain: a
-        // rejected request fails the same way on every provider.
+        // rejected request fails the same way on every provider. A backup
+        // provider exhausting its auth retry advances to the next candidate
+        // instead of ending the turn while healthy backups remain.
         let non_retryable = is_agent_lifecycle_failure(&message)
             // A context overflow fails identically on every provider (TS
             // `_isRetryableError`): the recovery owns it.
             || is_context_overflow_failure(&message, context_window)
             || is_unsupported_tool_failure(&message)
-            || is_permanent_provider_failure_kind(
-                failure_kind.as_deref(),
-                if is_auth_failure {
-                    auth_retries_on_provider
-                } else {
-                    total_retries
-                },
-                provider_stream_failure_status(&message),
-            );
+            || (!backup_auth_exhausted
+                && is_permanent_provider_failure_kind(
+                    failure_kind.as_deref(),
+                    if is_auth_failure {
+                        auth_retries_on_provider
+                    } else {
+                        total_retries
+                    },
+                    provider_stream_failure_status(&message),
+                ));
         if non_retryable {
             if switched {
                 let _ = restore().await?;
@@ -223,24 +227,31 @@ where
             }
             return Ok(message);
         }
-        if let Some(message) = end_turn_on_auth_rejection(&message, auth_recovery.as_mut()).await {
-            if switched {
-                let _ = restore().await?;
+        let mut advance_after_backup_auth = backup_auth_exhausted;
+        if !advance_after_backup_auth {
+            if let Some(rejected) =
+                end_turn_on_auth_rejection(&message, auth_recovery.as_mut()).await
+            {
+                if switched {
+                    message = rejected;
+                    advance_after_backup_auth = true;
+                } else {
+                    emit(AutoRetryEvent::End {
+                        aborted: false,
+                        success: false,
+                        attempt: total_attempts,
+                        final_error: Some(final_error_of(&rejected)),
+                        restored_model: None,
+                    })
+                    .await?;
+                    return Ok(rejected);
+                }
             }
-            emit(AutoRetryEvent::End {
-                aborted: false,
-                success: false,
-                attempt: total_attempts,
-                final_error: Some(final_error_of(&message)),
-                restored_model: None,
-            })
-            .await?;
-            return Ok(message);
         }
         // Auth recovery retries the current provider once under its own
         // counter so a `failover.max_retries = 0` budget does not skip the
         // refreshed credential and jump straight to a backup candidate.
-        let delay_attempt = if is_auth_failure {
+        let delay_attempt = if is_auth_failure && !advance_after_backup_auth {
             total_auth_retries += 1;
             auth_retries_on_provider += 1;
             auth_retries_on_provider
@@ -264,7 +275,7 @@ where
                 .await?;
                 return Ok(message);
             }
-            if retries_on_provider > failover.max_retries {
+            if advance_after_backup_auth || retries_on_provider > failover.max_retries {
                 let next_total_attempts = total_retries + total_auth_retries;
                 let mut next = None;
                 while let Some(candidate) = candidates.get(candidate_index) {
@@ -285,7 +296,11 @@ where
                     emit(AutoRetryEvent::End {
                         aborted: false,
                         success: false,
-                        attempt: next_total_attempts,
+                        attempt: if advance_after_backup_auth {
+                            total_attempts
+                        } else {
+                            next_total_attempts
+                        },
                         final_error: Some(final_error_of(&message)),
                         restored_model: None,
                     })
