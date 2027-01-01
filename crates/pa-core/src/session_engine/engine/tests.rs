@@ -1748,3 +1748,133 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
         "reopening on a branch before the earlier session_forked row must queue a notice"
     );
 }
+
+#[tokio::test]
+async fn reloading_skills_and_prompt_templates_updates_snapshots_expansion_and_system_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("project");
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(cwd.join(".agents/skills/zz-before")).unwrap();
+    std::fs::create_dir_all(agent_dir.join("prompts")).unwrap();
+    std::fs::write(
+        cwd.join(".agents/skills/zz-before/SKILL.md"),
+        "---\nname: zz-before\ndescription: Initial project skill\n---\n\nBefore skill body.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("prompts/before-tmpl.md"),
+        "---\ndescription: Initial prompt template\n---\n\nBEFORE_PROMPT_BODY\n",
+    )
+    .unwrap();
+
+    let model = pa_agent::types::Model {
+        id: "m".into(),
+        name: "m".into(),
+        api: "test".into(),
+        provider: "test".into(),
+        base_url: "http://localhost".into(),
+        reasoning: false,
+        cost: pa_agent::types::UsageCost::default(),
+        context_window: 1_000,
+        max_tokens: 100,
+        max_tokens_explicit: false,
+    };
+    let provider = Arc::new(ScriptedProvider::new(model.clone()));
+    let engine = create_session(SessionEngineConfig {
+        cwd: cwd.clone(),
+        agent_dir: agent_dir.clone(),
+        model: Some(model),
+        stream_fn: Some(provider.stream_fn()),
+        session_manager: Some(SessionManager::in_memory(&cwd)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    assert!(engine
+        .skills_snapshot()
+        .iter()
+        .any(|s| s.name == "zz-before"));
+    assert!(!engine
+        .skills_snapshot()
+        .iter()
+        .any(|s| s.name == "zz-after"));
+    assert!(engine
+        .prompt_templates_snapshot()
+        .iter()
+        .any(|p| p.name == "before-tmpl"));
+    assert!(!engine
+        .prompt_templates_snapshot()
+        .iter()
+        .any(|p| p.name == "after-tmpl"));
+    assert!(engine
+        .system_prompt()
+        .await
+        .contains("<name>zz-before</name>"));
+    assert!(!engine
+        .system_prompt()
+        .await
+        .contains("<name>zz-after</name>"));
+
+    std::fs::create_dir_all(cwd.join(".agents/skills/zz-after")).unwrap();
+    std::fs::write(
+        cwd.join(".agents/skills/zz-after/SKILL.md"),
+        "---\nname: zz-after\ndescription: Added project skill\n---\n\nAfter skill body.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("prompts/after-tmpl.md"),
+        "---\ndescription: Added prompt template\n---\n\n/compact\n",
+    )
+    .unwrap();
+
+    let reloaded = engine.discover_reloaded_skills_and_prompts().unwrap();
+    engine.apply_reloaded_skills_and_prompts(reloaded).await;
+
+    assert!(engine
+        .skills_snapshot()
+        .iter()
+        .any(|s| s.name == "zz-after"));
+    assert!(engine
+        .prompt_templates_snapshot()
+        .iter()
+        .any(|p| p.name == "after-tmpl"));
+    assert!(engine
+        .expand_skill_submission("/skill:zz-after")
+        .contains("After skill body."));
+    assert!(engine
+        .session
+        .classify_session_command("/after-tmpl")
+        .is_some());
+    assert!(engine
+        .system_prompt()
+        .await
+        .contains("<name>zz-after</name>"));
+
+    std::fs::remove_dir_all(cwd.join(".agents/skills/zz-after")).unwrap();
+    std::fs::remove_file(agent_dir.join("prompts/after-tmpl.md")).unwrap();
+
+    let reloaded2 = engine.discover_reloaded_skills_and_prompts().unwrap();
+    engine.apply_reloaded_skills_and_prompts(reloaded2).await;
+
+    assert!(!engine
+        .skills_snapshot()
+        .iter()
+        .any(|s| s.name == "zz-after"));
+    assert!(!engine
+        .prompt_templates_snapshot()
+        .iter()
+        .any(|p| p.name == "after-tmpl"));
+    assert_eq!(
+        engine.expand_skill_submission("/skill:zz-after"),
+        "/skill:zz-after"
+    );
+    assert!(engine
+        .session
+        .classify_session_command("/after-tmpl")
+        .is_none());
+    assert!(!engine
+        .system_prompt()
+        .await
+        .contains("<name>zz-after</name>"));
+}

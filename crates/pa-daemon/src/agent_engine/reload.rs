@@ -12,12 +12,24 @@ impl AgentSessionEngine {
     /// previous credentials) instead of answering a success the session
     /// did not apply.
     pub(crate) fn reload_live_inputs(&self) -> Result<(), String> {
-        let mut manager = self
-            .mcp
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let auth_reload = manager.reload_auth_storage();
-        manager.refresh();
-        auth_reload
+        let _reload_serialized = self.reload_lock.blocking_lock();
+        {
+            let mut manager = self
+                .mcp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let auth_reload = manager.reload_auth_storage();
+            manager.refresh();
+            auth_reload?;
+        }
+        let core = self.session.blocking_lock().clone();
+        if let Some(core) = core {
+            let reloaded = core
+                .discover_reloaded_skills_and_prompts()
+                .map_err(|error| format!("skill/prompt reload failed: {error:#}"))?;
+            self.runtime
+                .block_on(core.apply_reloaded_skills_and_prompts(reloaded));
+        }
+        Ok(())
     }
 }

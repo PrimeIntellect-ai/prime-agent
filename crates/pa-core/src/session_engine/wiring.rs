@@ -105,7 +105,21 @@ impl AgentSession {
     /// against (TS reads the resource loader at expansion time; the Rust
     /// session snapshots the engine's loaded list here).
     pub fn set_skills(&mut self, skills: Vec<crate::skills::Skill>) {
-        self.skills = skills;
+        self.replace_skills(skills);
+    }
+
+    pub fn replace_skills(&self, skills: Vec<crate::skills::Skill>) {
+        *self
+            .skills
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = skills;
+    }
+
+    pub fn replace_prompt_templates(&self, prompt_templates: Vec<crate::skills::PromptTemplate>) {
+        *self
+            .prompt_templates
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = prompt_templates;
     }
 
     /// Bind the telemetry handle the `skill_use_count` counter counts
