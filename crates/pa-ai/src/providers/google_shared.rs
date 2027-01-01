@@ -508,87 +508,74 @@ fn regex_is_match(model_id: &str, pattern: &str) -> bool {
 /// The Gemini thinking level a catalog `thinkingLevelMap` declares for `level`, when the map
 /// carries a non-null value naming a Gemini level (case-insensitive: catalogs spell it `low` or
 /// `LOW`).
-fn mapped_thinking_level(
+fn try_mapped_thinking_level(
     model: &Model,
     level: crate::types::ModelThinkingLevel,
-) -> Option<GoogleThinkingLevel> {
-    let value = model.thinking_level_map_value(level).flatten()?;
+) -> Result<Option<GoogleThinkingLevel>, String> {
+    let Some(value) = model.thinking_level_map_value(level).flatten() else {
+        return Ok(None);
+    };
     match value.to_ascii_uppercase().as_str() {
-        "MINIMAL" => Some(GoogleThinkingLevel::Minimal),
-        "LOW" => Some(GoogleThinkingLevel::Low),
-        "MEDIUM" => Some(GoogleThinkingLevel::Medium),
-        "HIGH" => Some(GoogleThinkingLevel::High),
-        "XHIGH" => Some(GoogleThinkingLevel::Xhigh),
-        _ => None,
+        "MINIMAL" => Ok(Some(GoogleThinkingLevel::Minimal)),
+        "LOW" => Ok(Some(GoogleThinkingLevel::Low)),
+        "MEDIUM" => Ok(Some(GoogleThinkingLevel::Medium)),
+        "HIGH" => Ok(Some(GoogleThinkingLevel::High)),
+        "XHIGH" => Ok(Some(GoogleThinkingLevel::Xhigh)),
+        _ => Err(format!(
+            "Invalid thinkingLevelMap target '{value}' for model '{}' level '{}' (supported Google thinkingLevel values: MINIMAL, LOW, MEDIUM, HIGH, XHIGH)",
+            model.id,
+            level.wire_name()
+        )),
     }
 }
 
-/// Whether reasoning for `model` rides `thinkingConfig.thinkingLevel` rather than
-/// `thinkingBudget`. Google splits the two by generation: Gemini 2.x and earlier take only
-/// `thinkingBudget` and reject `thinkingLevel`, while Gemini 3+, Gemini 4, Gemma 4 and the
-/// `-latest` aliases take `thinkingLevel` (Gemini 4 and Gemma 4 answer a budget with a 400). The
-/// catalog `thinkingLevelMap` only picks the level, never the route, so a map-less entry (a user
-/// `models.json` Gemini 4 on Vertex) still gets levels and a mapped 2.5 entry still gets budgets.
 pub fn uses_thinking_levels(model: &Model) -> bool {
     !regex_is_match(&model.id, r"gemini-[12](?:\.\d+)?(?:-|$)")
 }
 
-/// Thinking config for disabled reasoning, per model generation.
-pub fn get_disabled_thinking_config(model: &Model) -> Value {
-    // Gemini 2.x supports disabling via thinkingBudget = 0.
+pub fn try_get_disabled_thinking_config(model: &Model) -> Result<Value, String> {
     if !uses_thinking_levels(model) {
-        return json!({ "thinkingBudget": 0 });
+        return Ok(json!({ "thinkingBudget": 0 }));
     }
-    // Level-based Gemini keeps thinking on, so off sends the lowest supported level without
-    // includeThoughts and the hidden thinking stays invisible. A catalog map names that level
-    // when it cannot turn thinking off (`off: null`).
     if let Some(minimum) = pa_types::ai::minimum_reasoning(model) {
-        if let Some(level) = mapped_thinking_level(model, minimum) {
-            return json!({ "thinkingLevel": level.as_str() });
+        if let Some(level) = try_mapped_thinking_level(model, minimum)? {
+            return Ok(json!({ "thinkingLevel": level.as_str() }));
         }
     }
-    // Without a map, Gemma 4 goes down to MINIMAL (it has no LOW); every other level-based Gemini
-    // takes LOW, which they all accept.
     if is_gemma4_model(&model.id) {
-        return json!({ "thinkingLevel": "MINIMAL" });
+        return Ok(json!({ "thinkingLevel": "MINIMAL" }));
     }
-    json!({ "thinkingLevel": "LOW" })
+    Ok(json!({ "thinkingLevel": "LOW" }))
 }
 
-/// Map a Prime Agent thinking level to a Gemini thinking level: the catalog map's value when it
-/// names one, else the per-family default.
-pub fn get_thinking_level(
+pub fn try_get_thinking_level(
     effort: crate::types::ModelThinkingLevel,
     model: &Model,
-) -> GoogleThinkingLevel {
+) -> Result<GoogleThinkingLevel, String> {
     use crate::types::ModelThinkingLevel;
-    if let Some(level) = mapped_thinking_level(model, effort) {
-        return level;
+    if let Some(level) = try_mapped_thinking_level(model, effort)? {
+        return Ok(level);
     }
     let model_id = model.id.as_str();
     if is_gemini3_pro_model(model_id) {
-        return match effort {
+        return Ok(match effort {
             ModelThinkingLevel::Minimal | ModelThinkingLevel::Low => GoogleThinkingLevel::Low,
             _ => GoogleThinkingLevel::High,
-        };
+        });
     }
     if is_gemma4_model(model_id) {
-        return match effort {
+        return Ok(match effort {
             ModelThinkingLevel::Minimal | ModelThinkingLevel::Low => GoogleThinkingLevel::Minimal,
             _ => GoogleThinkingLevel::High,
-        };
+        });
     }
-    match effort {
-        // Only Gemma 4 (above) takes MINIMAL without a map; LOW is accepted by every level-based
-        // Gemini. XHIGH requires an explicit `thinkingLevelMap` entry because Argon and Carbon
-        // only accept LOW/MEDIUM/HIGH.
+    Ok(match effort {
         ModelThinkingLevel::Minimal | ModelThinkingLevel::Low => GoogleThinkingLevel::Low,
         ModelThinkingLevel::Medium => GoogleThinkingLevel::Medium,
         _ => GoogleThinkingLevel::High,
-    }
+    })
 }
 
-/// Effort level for budget-based models ("off" clamps up to "high" in TS).
 pub fn budget_effort(effort: crate::types::ModelThinkingLevel) -> GoogleBudgetThinkingLevel {
     use crate::types::ModelThinkingLevel;
     match effort {
@@ -646,12 +633,13 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(
-                get_disabled_thinking_config(&model),
+                try_get_disabled_thinking_config(&model).expect("valid disabled config"),
                 json!({ "thinkingLevel": "LOW" }),
                 "{id}"
             );
             assert_eq!(
-                get_thinking_level(crate::types::ModelThinkingLevel::Minimal, &model),
+                try_get_thinking_level(crate::types::ModelThinkingLevel::Minimal, &model)
+                    .expect("valid thinking level"),
                 GoogleThinkingLevel::Low,
                 "{id}"
             );
@@ -697,5 +685,61 @@ mod tests {
                 } }] }),
             ]
         );
+    }
+
+    #[test]
+    fn explicit_thinking_level_map_rejects_unrecognized_target_and_honors_aliases() {
+        let model = serde_json::from_value::<Model>(json!({
+            "id": "gemini-helium",
+            "name": "Gemini Helium",
+            "api": "google-generative-ai",
+            "provider": "google",
+            "baseUrl": "http://127.0.0.1:9",
+            "reasoning": true,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1_000_000,
+            "maxTokens": 65536,
+            "thinkingLevelMap": {
+                "off": null,
+                "low": "low",
+                "xhigh": "high",
+                "max": "max"
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            try_get_thinking_level(crate::types::ModelThinkingLevel::Xhigh, &model),
+            Ok(GoogleThinkingLevel::High)
+        );
+        let err = try_get_thinking_level(crate::types::ModelThinkingLevel::Max, &model)
+            .expect_err("unrecognized explicit target must fail");
+        assert!(err.contains("gemini-helium"), "missing model id: {err}");
+        assert!(err.contains("max"), "missing level/value: {err}");
+
+        let bad_min = serde_json::from_value::<Model>(json!({
+            "id": "gemini-helium",
+            "name": "Gemini Helium",
+            "api": "google-generative-ai",
+            "provider": "google",
+            "baseUrl": "http://127.0.0.1:9",
+            "reasoning": true,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1_000_000,
+            "maxTokens": 65536,
+            "thinkingLevelMap": {
+                "off": null,
+                "minimal": null,
+                "low": "loow"
+            }
+        }))
+        .unwrap();
+        let err = try_get_disabled_thinking_config(&bad_min)
+            .expect_err("invalid minimum level target must fail");
+        assert!(err.contains("gemini-helium"), "missing model id: {err}");
+        assert!(err.contains("low"), "missing level key: {err}");
+        assert!(err.contains("loow"), "missing bad value: {err}");
     }
 }

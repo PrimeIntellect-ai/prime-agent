@@ -283,29 +283,34 @@ pub(crate) fn supports_adaptive_thinking(model_id: &str) -> bool {
 fn map_thinking_level_to_effort(
     model: &Model,
     level: Option<ModelThinkingLevel>,
-) -> AnthropicEffort {
+) -> Result<AnthropicEffort, String> {
     let effective = level.map(|level| clamp_thinking_level(model, level));
-    let mapped = effective.and_then(|level| {
-        model
-            .thinking_level_map_value(level)
+    if let Some(effective_level) = effective {
+        if let Some(mapped) = model
+            .thinking_level_map_value(effective_level)
             .and_then(Option::<&String>::cloned)
-    });
-    if let Some(mapped) = mapped {
-        return match mapped.as_str() {
-            "low" => AnthropicEffort::Low,
-            "medium" => AnthropicEffort::Medium,
-            "xhigh" => AnthropicEffort::Xhigh,
-            "max" => AnthropicEffort::Max,
-            _ => AnthropicEffort::High,
-        };
+        {
+            return match mapped.to_ascii_lowercase().as_str() {
+                "low" => Ok(AnthropicEffort::Low),
+                "medium" => Ok(AnthropicEffort::Medium),
+                "high" => Ok(AnthropicEffort::High),
+                "xhigh" => Ok(AnthropicEffort::Xhigh),
+                "max" => Ok(AnthropicEffort::Max),
+                _ => Err(format!(
+                    "Invalid thinkingLevelMap target '{mapped}' for model '{}' level '{}' (supported Anthropic effort values: low, medium, high, xhigh, max)",
+                    model.id,
+                    effective_level.wire_name()
+                )),
+            };
+        }
     }
-    match effective {
+    Ok(match effective {
         Some(ModelThinkingLevel::Minimal | ModelThinkingLevel::Low) => AnthropicEffort::Low,
         Some(ModelThinkingLevel::Medium) => AnthropicEffort::Medium,
         Some(ModelThinkingLevel::Xhigh) => AnthropicEffort::Xhigh,
         Some(ModelThinkingLevel::Max) => AnthropicEffort::Max,
         _ => AnthropicEffort::High,
-    }
+    })
 }
 
 pub(crate) fn is_oauth_token(api_key: &str) -> bool {
@@ -453,6 +458,31 @@ pub(crate) fn build_request_headers(
     (pairs, is_oauth)
 }
 
+fn error_stream(model: &Model, error_message: String) -> AssistantMessageEventStream {
+    let (writer, reader) = create_assistant_message_event_stream();
+    let message = AssistantMessage {
+        content: Vec::new(),
+        api: model.api.clone(),
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: Usage::default(),
+        stop_reason: StopReason::Error,
+        stop_reason_raw: None,
+        error_message: Some(error_message),
+        timestamp: now_ms(),
+        rest: Map::default(),
+    };
+    writer.push(AssistantMessageEvent::Error {
+        reason: crate::types::ErrorStopReason::Error,
+        error: message.clone(),
+    });
+    writer.end(Some(message));
+    reader
+}
+
 pub fn stream_simple_anthropic(
     model: &Model,
     context: &Context,
@@ -460,30 +490,13 @@ pub fn stream_simple_anthropic(
 ) -> AssistantMessageEventStream {
     let api_key = options
         .and_then(|options| options.base.api_key.clone())
+        .filter(|key| !key.is_empty())
         .or_else(|| get_env_api_key(&model.provider));
     let Some(api_key) = api_key else {
-        let (writer, reader) = create_assistant_message_event_stream();
-        let message = AssistantMessage {
-            content: Vec::new(),
-            api: model.api.clone(),
-            provider: model.provider.clone(),
-            model: model.id.clone(),
-            response_model: None,
-            response_id: None,
-            diagnostics: None,
-            usage: Usage::default(),
-            stop_reason: StopReason::Error,
-            stop_reason_raw: None,
-            error_message: Some(format!("No API key for provider: {}", model.provider)),
-            timestamp: now_ms(),
-            rest: Map::default(),
-        };
-        writer.push(AssistantMessageEvent::Error {
-            reason: crate::types::ErrorStopReason::Error,
-            error: message.clone(),
-        });
-        writer.end(Some(message));
-        return reader;
+        return error_stream(
+            model,
+            format!("No API key for provider: {}", model.provider),
+        );
     };
 
     let base = build_base_options(model, options, Some(&api_key));
@@ -496,7 +509,10 @@ pub fn stream_simple_anthropic(
 
     // Adaptive thinking models use effort; older models use budgets.
     if supports_adaptive_thinking(&model.id) {
-        let effort = map_thinking_level_to_effort(model, reasoning);
+        let effort = match map_thinking_level_to_effort(model, reasoning) {
+            Ok(effort) => effort,
+            Err(message) => return error_stream(model, message),
+        };
         let mut anthropic_options = AnthropicOptions::from_base(base);
         anthropic_options.thinking_enabled = Some(true);
         anthropic_options.effort = Some(effort);
@@ -512,30 +528,7 @@ pub fn stream_simple_anthropic(
         budgets,
     ) {
         Ok(adjusted) => adjusted,
-        Err(message) => {
-            let (writer, reader) = create_assistant_message_event_stream();
-            let message = AssistantMessage {
-                content: Vec::new(),
-                api: model.api.clone(),
-                provider: model.provider.clone(),
-                model: model.id.clone(),
-                response_model: None,
-                response_id: None,
-                diagnostics: None,
-                usage: Usage::default(),
-                stop_reason: StopReason::Error,
-                stop_reason_raw: None,
-                error_message: Some(message),
-                timestamp: now_ms(),
-                rest: Map::default(),
-            };
-            writer.push(AssistantMessageEvent::Error {
-                reason: crate::types::ErrorStopReason::Error,
-                error: message.clone(),
-            });
-            writer.end(Some(message));
-            return reader;
-        }
+        Err(message) => return error_stream(model, message),
     };
     let mut anthropic_options = AnthropicOptions::from_base(base);
     anthropic_options.base.max_tokens = Some(adjusted.0);
@@ -716,5 +709,69 @@ mod subscription_identity_tests {
             Some(10_000 - 1_024),
             "thinking budget shrinks to keep valid response room: {payload}"
         );
+    }
+}
+
+#[cfg(test)]
+mod thinking_map_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn thinking_level_map_rejects_unrecognized_target_and_honors_aliases() {
+        let mut model = serde_json::from_value::<Model>(json!({
+            "id": "claude-haiku-5-5",
+            "name": "Claude Haiku 5.5",
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "baseUrl": "http://127.0.0.1:9",
+            "reasoning": true,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 200_000,
+            "maxTokens": 8192
+        }))
+        .unwrap();
+        model.thinking_level_map = Some(std::collections::BTreeMap::from([
+            (ModelThinkingLevel::Low, Some("LOW".to_string())),
+            (ModelThinkingLevel::Minimal, Some("minimal".to_string())),
+            (ModelThinkingLevel::Medium, Some("low".to_string())),
+            (ModelThinkingLevel::High, Some("loow".to_string())),
+            (ModelThinkingLevel::Xhigh, Some("high".to_string())),
+            (ModelThinkingLevel::Max, Some("xhigh".to_string())),
+        ]));
+
+        assert_eq!(
+            map_thinking_level_to_effort(&model, Some(ModelThinkingLevel::Low)),
+            Ok(AnthropicEffort::Low)
+        );
+        assert_eq!(
+            map_thinking_level_to_effort(&model, Some(ModelThinkingLevel::Medium)),
+            Ok(AnthropicEffort::Low)
+        );
+        assert_eq!(
+            map_thinking_level_to_effort(&model, Some(ModelThinkingLevel::Xhigh)),
+            Ok(AnthropicEffort::High)
+        );
+        assert_eq!(
+            map_thinking_level_to_effort(&model, Some(ModelThinkingLevel::Max)),
+            Ok(AnthropicEffort::Xhigh)
+        );
+
+        for (level, bad_value) in [
+            (ModelThinkingLevel::High, "loow"),
+            (ModelThinkingLevel::Minimal, "minimal"),
+        ] {
+            let mut opts = SimpleStreamOptions::default();
+            opts.base.api_key = Some("sk-ant-test".to_string());
+            opts.reasoning = Some(level);
+            let result = stream_simple_anthropic(&model, &Context::default(), Some(&opts))
+                .result()
+                .await;
+            assert_eq!(result.stop_reason, StopReason::Error);
+            let err = result.error_message.expect("error message present");
+            assert!(err.contains("claude-haiku-5-5"), "missing model id: {err}");
+            assert!(err.contains(level.wire_name()), "missing level key: {err}");
+            assert!(err.contains(bad_value), "missing bad value: {err}");
+        }
     }
 }

@@ -11,8 +11,9 @@ use crate::event_stream::{
 };
 use crate::models::clamp_thinking_level;
 use crate::providers::google_shared::{
-    budget_effort, convert_messages, convert_tools, get_disabled_thinking_config,
-    get_google_thinking_budget, get_thinking_level, uses_thinking_levels, API_GOOGLE_GENERATIVE_AI,
+    budget_effort, convert_messages, convert_tools, get_google_thinking_budget,
+    try_get_disabled_thinking_config, try_get_thinking_level, uses_thinking_levels,
+    API_GOOGLE_GENERATIVE_AI,
 };
 use crate::providers::google_stream::GoogleStreamState;
 use crate::providers::simple_options::build_base_options;
@@ -137,7 +138,11 @@ pub fn stream_google(
     reader
 }
 
-fn build_params(model: &Model, context: &Context, options: &GoogleOptions) -> Value {
+fn build_params(
+    model: &Model,
+    context: &Context,
+    options: &GoogleOptions,
+) -> Result<Value, String> {
     let contents = convert_messages(model, context);
 
     let mut generation_config = Map::new();
@@ -159,7 +164,10 @@ fn build_params(model: &Model, context: &Context, options: &GoogleOptions) -> Va
             }
             generation_config.insert("thinkingConfig".into(), Value::Object(thinking_config));
         } else if model.reasoning && !thinking.enabled {
-            generation_config.insert("thinkingConfig".into(), get_disabled_thinking_config(model));
+            generation_config.insert(
+                "thinkingConfig".into(),
+                try_get_disabled_thinking_config(model)?,
+            );
         }
     }
 
@@ -198,7 +206,7 @@ fn build_params(model: &Model, context: &Context, options: &GoogleOptions) -> Va
         }
     }
 
-    Value::Object(body)
+    Ok(Value::Object(body))
 }
 
 // Long by design: mirrors the provider's stream shape.
@@ -227,7 +235,7 @@ async fn run_stream(
         return Err(ProviderError::Aborted);
     }
 
-    let mut params = build_params(model, context, &options);
+    let mut params = build_params(model, context, &options).map_err(ProviderError::Message)?;
     if let Some(on_payload) = &options.base.on_payload {
         if let Some(next) = on_payload(params.clone(), model) {
             params = next;
@@ -382,10 +390,37 @@ pub fn stream_simple_google(
         Some(api_key) => build_base_options(model, options, Some(&api_key)),
         None => build_base_options(model, options, None),
     };
+    let thinking = match resolve_simple_thinking(model, options) {
+        Ok(thinking) => thinking,
+        Err(message) => {
+            let (writer, reader) = create_assistant_message_event_stream();
+            let error = AssistantMessage {
+                content: Vec::new(),
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::Error,
+                stop_reason_raw: None,
+                error_message: Some(message),
+                timestamp: now_ms(),
+                rest: Map::default(),
+            };
+            writer.push(AssistantMessageEvent::Error {
+                reason: error_reason(StopReason::Error),
+                error: error.clone(),
+            });
+            writer.end(Some(error));
+            return reader;
+        }
+    };
     let stream_options = GoogleOptions {
         base,
         tool_choice: None,
-        thinking: Some(resolve_simple_thinking(model, options)),
+        thinking: Some(thinking),
     };
     stream_google(model, context, Some(&stream_options))
 }
@@ -397,34 +432,34 @@ pub fn stream_simple_google(
 pub(crate) fn resolve_simple_thinking(
     model: &Model,
     options: Option<&SimpleStreamOptions>,
-) -> GoogleThinking {
+) -> Result<GoogleThinking, String> {
     let reasoning = options.and_then(|options| options.reasoning);
     if reasoning.is_none() || reasoning == Some(ModelThinkingLevel::Off) {
-        return GoogleThinking {
+        return Ok(GoogleThinking {
             enabled: false,
             budget_tokens: None,
             level: None,
-        };
+        });
     }
 
     let clamped = reasoning.map(|reasoning| clamp_thinking_level(model, reasoning));
     let effort = clamped.unwrap_or(ModelThinkingLevel::High);
 
     if uses_thinking_levels(model) {
-        return GoogleThinking {
+        return Ok(GoogleThinking {
             enabled: true,
             budget_tokens: None,
-            level: Some(get_thinking_level(effort, model)),
-        };
+            level: Some(try_get_thinking_level(effort, model)?),
+        });
     }
 
     let budgets = options.and_then(|options| options.thinking_budgets.as_ref());
     let budget = get_google_thinking_budget(&model.id, budget_effort(effort), budgets);
-    GoogleThinking {
+    Ok(GoogleThinking {
         enabled: true,
         budget_tokens: Some(budget),
         level: None,
-    }
+    })
 }
 
 fn resolve_google_user_project() -> Option<String> {
@@ -540,9 +575,10 @@ mod tests {
         let options = GoogleOptions {
             base: build_base_options(model, Some(&simple), None),
             tool_choice: None,
-            thinking: Some(resolve_simple_thinking(model, Some(&simple))),
+            thinking: Some(resolve_simple_thinking(model, Some(&simple)).expect("valid thinking")),
         };
-        build_params(model, &Context::default(), &options)["generationConfig"]["thinkingConfig"]
+        build_params(model, &Context::default(), &options).expect("valid params")
+            ["generationConfig"]["thinkingConfig"]
             .clone()
     }
 
@@ -585,7 +621,8 @@ mod tests {
             system_prompt: Some("You are terse.".into()),
             ..Context::default()
         };
-        let params = build_params(&model, &context, &GoogleOptions::default());
+        let params =
+            build_params(&model, &context, &GoogleOptions::default()).expect("valid params");
         assert_eq!(
             params["systemInstruction"],
             json!({ "parts": [{ "text": "You are terse." }] })
@@ -677,12 +714,12 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(
-                get_thinking_level(ModelThinkingLevel::Xhigh, &unmapped),
+                try_get_thinking_level(ModelThinkingLevel::Xhigh, &unmapped).expect("valid level"),
                 crate::providers::google_shared::GoogleThinkingLevel::High,
                 "{id} unmapped xhigh must fall back to HIGH"
             );
             assert_eq!(
-                get_thinking_level(ModelThinkingLevel::Max, &unmapped),
+                try_get_thinking_level(ModelThinkingLevel::Max, &unmapped).expect("valid level"),
                 crate::providers::google_shared::GoogleThinkingLevel::High,
                 "{id} unmapped max must fall back to HIGH"
             );
@@ -799,12 +836,12 @@ mod tests {
                 "{id}"
             );
             assert_eq!(
-                get_thinking_level(ModelThinkingLevel::Xhigh, model),
+                try_get_thinking_level(ModelThinkingLevel::Xhigh, model).expect("valid level"),
                 crate::providers::google_shared::GoogleThinkingLevel::High,
                 "{id}"
             );
             assert_eq!(
-                get_thinking_level(ModelThinkingLevel::Max, model),
+                try_get_thinking_level(ModelThinkingLevel::Max, model).expect("valid level"),
                 crate::providers::google_shared::GoogleThinkingLevel::High,
                 "{id}"
             );
@@ -813,5 +850,33 @@ mod tests {
             crate::env_api_keys::get_api_key_env_vars("google"),
             Some(vec!["GEMINI_API_KEY", "GEMINI_ACCESS_TOKEN"])
         );
+    }
+
+    #[tokio::test]
+    async fn stream_simple_google_rejects_unrecognized_thinking_level_map_target_before_send() {
+        let model = serde_json::from_value::<Model>(json!({
+            "id": "gemini-helium",
+            "name": "Gemini Helium",
+            "api": "google-generative-ai",
+            "provider": "google",
+            "baseUrl": "http://127.0.0.1:9",
+            "reasoning": true,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1_000_000,
+            "maxTokens": 65536,
+            "thinkingLevelMap": { "off": null, "xhigh": "xhigh", "max": "max" }
+        }))
+        .unwrap();
+        let mut opts = SimpleStreamOptions::default();
+        opts.base.api_key = Some("test-key".to_string());
+        opts.reasoning = Some(ModelThinkingLevel::Max);
+        let result = stream_simple_google(&model, &Context::default(), Some(&opts))
+            .result()
+            .await;
+        assert_eq!(result.stop_reason, StopReason::Error);
+        let err = result.error_message.expect("error message present");
+        assert!(err.contains("gemini-helium"), "missing model id: {err}");
+        assert!(err.contains("max"), "missing level/value: {err}");
     }
 }

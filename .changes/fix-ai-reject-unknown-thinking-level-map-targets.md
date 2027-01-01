@@ -1,0 +1,1 @@
+- Reject unrecognized explicit `thinkingLevelMap` string targets before sending requests in Anthropic, Google (Gemini/Vertex), Mistral, and Bedrock adapters instead of silently substituting another effort level.
