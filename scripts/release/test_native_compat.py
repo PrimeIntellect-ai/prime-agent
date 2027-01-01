@@ -30,8 +30,9 @@ class NativeCompatibilityTests(unittest.TestCase):
         for name in ("LICENSE", "README.md"):
             (self.root / name).write_text("test fixture\n")
         runtime = self.root / "prime-agent-runtime"
-        (runtime / "src/rlm").mkdir(parents=True)
-        (runtime / "src/rlm/repl.py").write_text("# runtime fixture\n")
+        (runtime / "src/rlm/repl").mkdir(parents=True)
+        (runtime / "src/rlm/repl/__init__.py").write_text("def main(): pass\n")
+        (runtime / "src/rlm/repl/__main__.py").write_text("from . import main\nmain()\n")
         (runtime / "pyproject.toml").write_text('[project]\nname = "fixture"\n')
         for name in BUNDLED_CATALOG_FILES:
             (self.root / name).write_text("{}\n")
@@ -62,6 +63,10 @@ class NativeCompatibilityTests(unittest.TestCase):
         validate_compatibility_archive(archive)
         self.assertEqual(json.loads((staging / "package.json").read_text())["version"], "1.0.0")
         self.assertEqual((staging / "prime-agent").read_bytes(), self.binary.read_bytes())
+        self.assertTrue((staging / "prime-agent-runtime/src/rlm/repl/__init__.py").is_file())
+        self.assertTrue((staging / "prime-agent-runtime/src/rlm/repl/__main__.py").is_file())
+        self.assertTrue((staging / "prime-agent-runtime/src/rlm/repl.py").is_file())
+        self.assertFalse((self.root / "prime-agent-runtime/src/rlm/repl.py").exists())
         repo = Path(__file__).resolve().parents[2]
         self.assertEqual((staging / "install.sh").read_bytes(), (repo / "install-rust.sh").read_bytes())
 
@@ -78,6 +83,13 @@ class NativeCompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "theme/prime.json"):
             validate_compatibility_archive(archive)
 
+    def test_missing_repl_entry_rejects_archive(self):
+        staging, archive, facts = self.assemble()
+        (staging / "prime-agent-runtime/src/rlm/repl/__main__.py").unlink()
+        pack_tarball(staging, archive, facts["payload"])
+        with self.assertRaisesRegex(ValueError, "rlm/repl/__main__.py"):
+            validate_compatibility_archive(archive)
+
     def test_placeholder_wasm_rejects_archive(self):
         staging, archive, facts = self.assemble()
         (staging / "photon_rs_bg.wasm").write_bytes(b"placeholder")
@@ -90,6 +102,7 @@ class NativeCompatibilityTests(unittest.TestCase):
         validate_compatibility_archive(archive)
         self.assertTrue((staging / "prime-agent.exe").is_file())
         self.assertFalse((staging / "photon_rs_bg.wasm").exists())
+        self.assertFalse((staging / "prime-agent-runtime/src/rlm/repl.py").exists())
 
     def test_promotion_validates_native_archives_beside_source_distribution(self):
         _, archive, _ = self.assemble()

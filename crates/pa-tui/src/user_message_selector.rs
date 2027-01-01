@@ -88,10 +88,11 @@ impl UserMessageSelector {
         if self.messages.is_empty() {
             lines.push(no_match_row(theme, width, "No user messages found"));
         } else {
-            let start = self
-                .selected
-                .saturating_sub(MAX_VISIBLE / 2)
-                .min(self.messages.len().saturating_sub(MAX_VISIBLE));
+            let start = crate::view::clamp_scroll(
+                self.messages.len(),
+                MAX_VISIBLE,
+                self.selected.saturating_sub(MAX_VISIBLE / 2),
+            );
             let end = (start + MAX_VISIBLE).min(self.messages.len());
             for position in start..end {
                 let normalized = self.messages[position]

@@ -31,19 +31,7 @@ pub fn traces_base_url() -> String {
     }
 }
 
-/// TS `toLocaleString` (the default en-US grouping): `1,234,567`.
-#[must_use]
-pub fn thousands(value: u64) -> String {
-    let raw = value.to_string();
-    let mut grouped = String::with_capacity(raw.len() + raw.len() / 3);
-    for (index, digit) in raw.char_indices() {
-        if index > 0 && (raw.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
+pub use crate::fmt::grouped_u64 as thousands;
 
 /// One plain span of a status block line.
 fn plain(text: impl Into<String>) -> crate::info_commands::ClientSpan {

@@ -7,6 +7,7 @@ use pa_types::ai::{
     AssistantMessage, TextContent, ToolResultMessage, UserContent, UserContentBlock, UserMessage,
 };
 use pa_types::session::AgentMessage;
+use pa_types::time::now_ms as now_millis;
 use std::fmt::Write as _;
 
 pub const COMPACTION_SUMMARY_PREFIX: &str = "[compaction-summary]\n\nThe conversation history before this point was compacted into the following summary.\nThe retained messages below are authoritative; this summary may lag behind them.\nBackground work may have progressed during compaction; treat resource statuses as last-observed and refresh them before relying on them.\n\n<summary>\n";
@@ -96,12 +97,6 @@ impl CompactionOutcomeKind {
             Self::Failed => "failed",
         }
     }
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
 }
 
 /// The ONE line a recovered episode leaves in the chat, replacing the

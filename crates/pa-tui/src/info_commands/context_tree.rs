@@ -5,7 +5,8 @@ use serde_json::Value;
 
 use super::{dim, grouped, js_to_fixed, raw_span, ClientLine, ClientSpan};
 use crate::theme::ThemeColor;
-use crate::width::{char_width, str_width};
+pub(super) use crate::width::truncate_prefix_with_dots as truncate_plain;
+use crate::width::{pad_end, pad_start, str_width};
 const CONTEXT_BAR_WIDTH: usize = 10;
 const MIN_LABEL_WIDTH: usize = 16;
 /// The collapsed view's agent-row budget (a deliberate TS delta: TS
@@ -433,48 +434,6 @@ fn status_icon(status: &str) -> (&'static str, ThemeColor) {
         "error" | "cancelled" => ("\u{2717}", ThemeColor::Error),
         _ => ("\u{25c7}", ThemeColor::Dim),
     }
-}
-
-/// Plain-space padding to a visible width.
-fn pad_end(text: &str, width: usize) -> String {
-    let used = str_width(text);
-    format!("{text}{}", " ".repeat(width.saturating_sub(used)))
-}
-
-fn pad_start(text: &str, width: usize) -> String {
-    let used = str_width(text);
-    format!("{}{text}", " ".repeat(width.saturating_sub(used)))
-}
-
-/// `truncateToWidth(text, max_width, "...")` for plain text: a clipped
-/// ellipsis when the width cannot hold it, else a prefix that fits
-/// `max_width - 3`.
-pub(super) fn truncate_plain(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if str_width(text) <= max_width {
-        return text.to_string();
-    }
-    let ellipsis = "...";
-    if str_width(ellipsis) >= max_width {
-        let mut out = String::new();
-        for c in ellipsis.chars() {
-            if str_width(&out) + char_width(c) > max_width {
-                break;
-            }
-            out.push(c);
-        }
-        return out;
-    }
-    let mut out = String::new();
-    for c in text.chars() {
-        if str_width(&out) + char_width(c) + str_width(ellipsis) > max_width {
-            break;
-        }
-        out.push(c);
-    }
-    format!("{out}{ellipsis}")
 }
 
 /// The context column for one row.

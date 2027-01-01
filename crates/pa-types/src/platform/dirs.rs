@@ -52,17 +52,31 @@ pub fn agent_dir() -> Option<PathBuf> {
 /// through (`~foo` is not an expansion).
 #[must_use]
 pub fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        return home_dir().map_or_else(|| PathBuf::from(path), |home| home.join(rest));
-    }
     #[cfg(windows)]
     if let Some(rest) = path.strip_prefix("~\\") {
         return home_dir().map_or_else(|| PathBuf::from(path), |home| home.join(rest));
     }
-    if path == "~" {
-        return home_dir().unwrap_or_else(|| PathBuf::from(path));
-    }
-    PathBuf::from(path)
+    expand_tilde_with_home(path, home_dir).unwrap_or_else(|| PathBuf::from(path))
+}
+
+/// Expand only `~` and `~/` with a caller-specific, lazy home resolver.
+/// Ordinary paths pass through without resolving a home directory.
+#[must_use]
+pub fn expand_tilde_with_home(
+    path: &str,
+    resolve_home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let rest = if path == "~" {
+        None
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        Some(rest)
+    } else {
+        return Some(PathBuf::from(path));
+    };
+    resolve_home().map(|home| match rest {
+        Some(rest) => home.join(rest),
+        None => home,
+    })
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ pub const CONFIG_DIR_NAME: &str = ".prime/agent";
 ///
 /// Returns an error when the home directory cannot be resolved.
 pub fn home_dir() -> Result<PathBuf> {
-    pa_types::platform::home_dir()
+    pa_types::platform::dirs::home_dir()
         .ok_or_else(|| anyhow!("home directory not found: set HOME (or USERPROFILE on Windows)"))
 }
 
@@ -29,13 +29,8 @@ pub fn home_dir() -> Result<PathBuf> {
 /// Returns an error when expanding `~`/`~/` needs the home directory and
 /// [`home_dir`] cannot resolve it.
 pub fn expand_tilde(path: &str) -> Result<PathBuf> {
-    if let Some(rest) = path.strip_prefix("~/") {
-        Ok(home_dir()?.join(rest))
-    } else if path == "~" {
-        home_dir()
-    } else {
-        Ok(PathBuf::from(path))
-    }
+    pa_types::platform::dirs::expand_tilde_with_home(path, pa_types::platform::dirs::home_dir)
+        .ok_or_else(|| anyhow!("home directory not found: set HOME (or USERPROFILE on Windows)"))
 }
 
 /// The agent state root: the `PRIME_AGENT_CODING_AGENT_DIR` override when

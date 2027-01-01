@@ -31,15 +31,7 @@ impl HeadlessPrimary {
     pub fn stdout_text(&self) -> Option<String> {
         match self {
             HeadlessPrimary::Assistant(message) => {
-                let text = message
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        pa_types::ai::AssistantContentBlock::Text(text) => Some(text.text.clone()),
-                        _ => None,
-                    })
-                    .collect::<String>();
-                Some(text)
+                Some(pa_types::ai::assistant_message_text(message))
             }
             HeadlessPrimary::SlashCommandResult { content, .. } => Some(content.clone()),
         }

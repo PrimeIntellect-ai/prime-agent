@@ -10,6 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub use pa_types::platform::process::is_process_alive;
+
 pub const SESSION_LEASES_ENABLED_ENV: &str = "PRIME_AGENT_INTERNAL_SESSION_LEASES";
 pub const SESSION_LEASE_OWNER_ID_ENV: &str = "PRIME_AGENT_INTERNAL_SESSION_LEASE_OWNER_ID";
 
@@ -99,15 +101,6 @@ pub fn canonical_session_path(path: &Path) -> PathBuf {
 #[must_use]
 pub fn get_process_start_id(pid: u32) -> Option<String> {
     pa_types::platform::process::process_start_id(pid)
-}
-
-/// True only for a process that is actually running: zombies do not count.
-///
-/// # Errors
-///
-/// Returns an error when the platform cannot answer the liveness check.
-pub fn is_process_alive(pid: u32) -> anyhow::Result<bool> {
-    pa_types::platform::process::is_process_alive(pid)
 }
 
 fn lease_directory(agent_dir: &Path, session_path: &Path) -> PathBuf {

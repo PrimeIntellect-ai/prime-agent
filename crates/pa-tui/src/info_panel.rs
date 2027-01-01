@@ -129,8 +129,8 @@ impl InfoPanel {
     /// Clamp the scroll: the window never rides past the document's end (a re-layout can shrink
     /// it).
     fn clamp_scroll(&mut self) {
-        let max = self.content_rows().saturating_sub(self.visible_rows.max(1));
-        self.scroll = self.scroll.min(max);
+        self.scroll =
+            crate::view::clamp_scroll(self.content_rows(), self.visible_rows.max(1), self.scroll);
     }
 
     /// Scroll by a signed row delta, clamped at the document's bounds (a saturating add keeps an
@@ -225,10 +225,7 @@ impl InfoPanel {
 /// names the one close key that always works: Ctrl+C (hardwired in `handle_key`).
 fn hint_text(kb: &KeybindingsManager) -> String {
     let scroll = crate::menu_panel::key_hint(kb, &["tui.select.up", "tui.select.down"], "scroll");
-    let close = kb.first_key("tui.select.cancel").map_or_else(
-        || "Ctrl+C".to_string(),
-        |key| crate::keybindings::format_key_text(&key),
-    );
+    let close = kb.display_or("tui.select.cancel", "Ctrl+C");
     match scroll {
         Some(scroll) => format!("{scroll} \u{b7} {close} close"),
         None => format!("{close} close"),

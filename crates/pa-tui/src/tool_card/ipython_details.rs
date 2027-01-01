@@ -227,14 +227,7 @@ pub(crate) fn inbox_message_entries(message: &Value) -> Vec<ChatEntry> {
     }))
 }
 
-/// `formatDuration`: whole `ms` below a second, tenths above.
-pub(crate) fn format_duration(duration_ms: f64) -> String {
-    if duration_ms < 1000.0 {
-        format!("{}ms", duration_ms.round())
-    } else {
-        format!("{:.1}s", duration_ms / 1000.0)
-    }
-}
+pub(crate) use crate::fmt::duration_f64_short as format_duration;
 
 /// Strip one layer of repr quotes so an `execute_result` string compares
 /// cleanly (TS `stripReprQuotes`).

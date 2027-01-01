@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use pa_types::ai::{UserContent, UserMessage};
 use pa_types::session::{AgentMessage, CustomMessage, FileEntry};
+pub(crate) use pa_types::time::now_ms as now_millis;
 use serde_json::json;
 
 use super::model_usage::ModelUsage;
@@ -121,13 +122,6 @@ impl RefinementSource {
 pub struct CommittedRefinement {
     pub result: RefinementResult,
     pub rows: Vec<CustomMessage>,
-}
-
-pub(crate) fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
 }
 
 #[must_use]

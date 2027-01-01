@@ -13,10 +13,11 @@ use crate::{Line, Span};
 
 mod data;
 
+pub use crate::fmt::timestamp_iso_short as format_timestamp;
 pub use data::{
-    default_heartbeat_name, dock_heartbeat_items, format_timestamp, next_run_label,
-    parse_heartbeat_job, parse_heartbeats, row_primary, scope_heartbeats, session_label,
-    single_line, sort_heartbeats, source_label, HeartbeatEntry, HeartbeatJob,
+    default_heartbeat_name, dock_heartbeat_items, next_run_label, parse_heartbeat_job,
+    parse_heartbeats, row_primary, scope_heartbeats, session_label, single_line, sort_heartbeats,
+    source_label, HeartbeatEntry, HeartbeatJob,
 };
 
 mod schedule;
@@ -389,9 +390,11 @@ impl HeartbeatsPicker {
             lines.push(columns.header_row(theme, width));
             let selected = self.selected_index();
             let visible = self.visible_items();
-            let start = selected
-                .saturating_sub(visible / 2)
-                .min(self.heartbeats.len().saturating_sub(visible));
+            let start = crate::view::clamp_scroll(
+                self.heartbeats.len(),
+                visible,
+                selected.saturating_sub(visible / 2),
+            );
             let end = (start + visible).min(self.heartbeats.len());
             let now = crate::agents_view_state::now_ms();
             for (index, entry) in self.heartbeats[start..end].iter().enumerate() {
@@ -556,39 +559,35 @@ impl HeartbeatsPicker {
     /// that empties one of the open/close key pairs drops that key — the
     /// hint never advertises a key the handler does not take.
     fn list_hint(kb: &KeybindingsManager) -> String {
-        let key = |binding: &str, fallback: &str| {
-            kb.first_key(binding)
-                .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
-        };
         let bound = |binding: &str| kb.first_key(binding).map(|key| format_key_text(&key));
         let open = match bound("app.modal.open") {
-            Some(detail) => format!("{}/{}", key("tui.select.confirm", "Enter"), detail),
-            None => key("tui.select.confirm", "Enter"),
+            Some(detail) => format!(
+                "{}/{}",
+                kb.display_or("tui.select.confirm", "Enter"),
+                detail
+            ),
+            None => kb.display_or("tui.select.confirm", "Enter"),
         };
         let close = match bound("app.modal.back") {
-            Some(back) => format!("{}/{}", back, key("tui.select.cancel", "Esc")),
-            None => key("tui.select.cancel", "Esc"),
+            Some(back) => format!("{}/{}", back, kb.display_or("tui.select.cancel", "Esc")),
+            None => kb.display_or("tui.select.cancel", "Esc"),
         };
         format!(
             "{}/{} move \u{b7} {open} open \u{b7} {close} close",
-            key("tui.select.up", "\u{2191}"),
-            key("tui.select.down", "\u{2193}"),
+            kb.display_or("tui.select.up", "\u{2191}"),
+            kb.display_or("tui.select.down", "\u{2193}"),
         )
     }
 
     /// The detail pane's bottom hint line.
     fn detail_hint(kb: &KeybindingsManager) -> String {
-        let key = |binding: &str, fallback: &str| {
-            kb.first_key(binding)
-                .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
-        };
         format!(
             "{}/{} move \u{b7} {} run \u{b7} {} back \u{b7} {} close",
-            key("tui.select.up", "\u{2191}"),
-            key("tui.select.down", "\u{2193}"),
-            key("tui.select.confirm", "Enter"),
-            key("app.modal.back", "\u{2190}"),
-            key("tui.select.cancel", "Esc"),
+            kb.display_or("tui.select.up", "\u{2191}"),
+            kb.display_or("tui.select.down", "\u{2193}"),
+            kb.display_or("tui.select.confirm", "Enter"),
+            kb.display_or("app.modal.back", "\u{2190}"),
+            kb.display_or("tui.select.cancel", "Esc"),
         )
     }
 

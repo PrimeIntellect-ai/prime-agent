@@ -891,29 +891,16 @@ fn live_probe_closure_is_stdlib_or_rlm_relative() {
         eprintln!("installed rlm not found; skipping live closure test");
         return;
     };
-    let script = r#"import ast, json, sys
+    let script = r#"import ast, json, os, sys
 
-stdlib = {
-    "inspect", "__future__", "typing", "dataclasses", "enum", "functools",
-    "collections", "contextlib", "copy", "datetime", "itertools", "json",
-    "os", "pathlib", "re", "shutil", "subprocess", "sys", "time", "uuid",
-    "hashlib", "base64", "signal", "threading", "abc", "io", "textwrap",
-    "warnings", "asyncio", "types", "stat", "unicodedata", "atexit",
-    "secrets", "selectors", "socket", "struct", "fcntl", "termios", "ast",
-    "codecs", "contextvars", "ctypes", "linecache", "platform",
-    "tempfile", "traceback",
-}
+stdlib = sys.stdlib_module_names | {"__future__"}
 
 def collect(nodes, found):
     for node in nodes:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                found.append((node.lineno, alias.name))
-        elif isinstance(node, ast.ImportFrom):
-            if not (node.level and node.level > 0):
-                found.append((node.lineno, node.module or ""))
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            found.append((node.lineno, node))
         body = getattr(node, "body", None)
         if body:
             collect(body, found)
@@ -922,8 +909,25 @@ def path_of(module, root):
     if module in ("rlm",):
         return root + "/__init__.py"
     if module.startswith("rlm."):
-        return root + "/" + module.split(".", 1)[1].replace(".", "/") + ".py"
+        relative = module.split(".", 1)[1].replace(".", "/")
+        package = root + "/" + relative + "/__init__.py"
+        if os.path.isfile(package):
+            return package
+        return root + "/" + relative + ".py"
     return None
+
+def add_existing_module(module, root, pending):
+    path = path_of(module, root)
+    if path and os.path.isfile(path):
+        pending.append(module)
+
+def relative_base(module, path, level):
+    parts = module.split(".")
+    package = parts if path.endswith("/__init__.py") else parts[:-1]
+    ascend = level - 1
+    if ascend > len(package):
+        return []
+    return package[:len(package) - ascend]
 
 root = sys.argv[1]
 seed = ["rlm", "rlm.mcp", "rlm.harness", "rlm.bash", "rlm.repl"]
@@ -946,11 +950,33 @@ while pending:
     found = []
     collect(tree.body, found)
     for lineno, target in found:
-        head = target.split(".")[0]
-        if head == "rlm":
-            pending.append(target)
-        elif head not in stdlib:
-            violations.append(module + ":" + str(lineno) + ": " + target)
+        if isinstance(target, ast.Import):
+            imported = [alias.name for alias in target.names]
+        elif target.level:
+            base = relative_base(module, path, target.level)
+            imported = []
+            if target.module:
+                current = ".".join(base + target.module.split("."))
+                imported.append(current)
+                for alias in target.names:
+                    add_existing_module(current + "." + alias.name, root, pending)
+            else:
+                for alias in target.names:
+                    if alias.name != "*":
+                        add_existing_module(".".join(base + [alias.name]), root, pending)
+        else:
+            imported = [target.module] if target.module else []
+            if target.module:
+                for alias in target.names:
+                    add_existing_module(target.module + "." + alias.name, root, pending)
+            else:
+                imported.extend(alias.name for alias in target.names)
+        for imported_module in imported:
+            head = imported_module.split(".")[0]
+            if head == "rlm":
+                pending.append(imported_module)
+            elif head not in stdlib:
+                violations.append(module + ":" + str(lineno) + ": " + imported_module)
 
 print(json.dumps({"closure": sorted(closure), "violations": violations}))
 "#;

@@ -96,7 +96,8 @@ REQUIRED_FILES = (
     "models.bundled.json",
     "mcp-services.bundled.json",
     "prime-agent-runtime/pyproject.toml",
-    "prime-agent-runtime/src/rlm/repl.py",
+    "prime-agent-runtime/src/rlm/repl/__init__.py",
+    "prime-agent-runtime/src/rlm/repl/__main__.py",
 )
 REQUIRED_DIRS = ("prime-agent-runtime/src/rlm", "skills")
 

@@ -23,7 +23,10 @@ COMPAT_ASSETS = (
 )
 REQUIRED_NATIVE_FILES = (
     "prime-agent", "package.json", "install.sh",
-    "prime-agent-runtime/pyproject.toml", "prime-agent-runtime/src/rlm/repl.py",
+    "prime-agent-runtime/pyproject.toml",
+    "prime-agent-runtime/src/rlm/repl.py",
+    "prime-agent-runtime/src/rlm/repl/__init__.py",
+    "prime-agent-runtime/src/rlm/repl/__main__.py",
     *COMPAT_ASSETS,
 )
 
@@ -40,6 +43,9 @@ def stage_native_compat(staging: Path) -> list[str]:
     # This file is validated, not executed, by the already-running TS installer.
     # Ship the maintained Rust installer so manual repair uses current code.
     shutil.copyfile(ASSET_DIR.parents[2] / "install-rust.sh", staging / "install.sh")
+    legacy_repl = staging / "prime-agent-runtime/src/rlm/repl.py"
+    legacy_repl.parent.mkdir(parents=True, exist_ok=True)
+    legacy_repl.write_text('"""Compatibility marker for shipped native updaters."""\n')
     return ["theme", "export-html", "photon_rs_bg.wasm", "PHOTON-LICENSE.md", "install.sh"]
 
 

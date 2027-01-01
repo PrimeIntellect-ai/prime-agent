@@ -10,7 +10,7 @@ pub(crate) use geometry::{assistant_row_count_with_style, user_block_row_count};
 
 use crate::snapshot::RetryStartReason;
 use crate::theme::{Theme, ThemeBg, ThemeColor};
-use crate::width::str_width;
+pub(crate) use crate::width::pad_line_with as pad_to;
 use crate::{Line, Span};
 use ratatui::style::Style;
 
@@ -287,15 +287,6 @@ pub fn working_icon_frame(frame: usize) -> &'static str {
 
 fn spacer() -> Line {
     Vec::new()
-}
-
-pub(crate) fn pad_to(line: Line, width: usize, base: Style) -> Line {
-    let used: usize = line.iter().map(|s| str_width(&s.content)).sum();
-    let mut out = line;
-    if used < width {
-        out.push(Span::styled(" ".repeat(width - used), base));
-    }
-    out
 }
 
 /// Render a status text (TS `Text` with paddingX=1, paddingY=0): wrapped at

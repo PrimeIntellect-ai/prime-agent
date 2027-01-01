@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -129,12 +129,10 @@ pub struct CatalogCache<T> {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        // Epoch millis fit u64 for any real clock; overflow degrades to the
-        // same default as an unreadable clock rather than truncating.
+    // Checked conversion preserves the cache's zero-on-overflow policy.
+    pa_types::time::epoch_millis(SystemTime::now())
         .ok()
-        .and_then(|since| u64::try_from(since.as_millis()).ok())
+        .and_then(|millis| u64::try_from(millis).ok())
         .unwrap_or_default()
 }
 

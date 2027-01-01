@@ -28,8 +28,8 @@ Modular telemetry: the event schema, queueing/batching, sinks, and the pseudonym
 - `rename_onto(from, to)`
 - `parse_bool_override(value)`, `existing_install_id(agent_dir)`
 - Sinks: `AnalyticsSink` (+ `ANALYTICS_ENDPOINT`), `FileSink`, `NoopSink`, `MockSink` (+ `RecordedBatch`)
-- `AnalyticsSink::new(endpoint, builder)` takes the caller's HTTP client builder (its TLS configuration) and applies the product timeout; pa-core composition supplies the shared TLS builder without adding a workspace dependency to this leaf crate.
+- `AnalyticsSink::new(endpoint, builder)` takes the caller's HTTP client builder (its TLS configuration) and applies the product timeout; pa-core composition supplies the shared TLS builder.
 
 ## Placement
 
-Depends on no workspace crate (sits beside pa-types at the bottom of the dependency graph). Consumers: pa-core, pa-daemon, pa-cli.
+Depends on `pa-types` for the shared UTC millisecond conversion. Consumers: pa-core, pa-daemon, pa-cli.

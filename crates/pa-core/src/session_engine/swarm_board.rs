@@ -172,9 +172,7 @@ pub fn parse_board_mentions(message: &str) -> Vec<String> {
 
 /// Epoch milliseconds now (a zero clock degrades to 0, never panics).
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as i64)
+    pa_types::time::now_ms() as i64
 }
 
 // The durable stores

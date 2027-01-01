@@ -82,10 +82,7 @@ impl SessionUi {
     /// while the agent streams with a draft.
     pub(crate) fn tray_override(&self, view: &AgentView) -> Option<String> {
         if self.ctrl_c_hint_visible() {
-            let key = self.keybindings.first_key("app.clear").map_or_else(
-                || "Ctrl+C".to_string(),
-                |key| crate::keybindings::format_key_text(&key),
-            );
+            let key = self.keybindings.display_or("app.clear", "Ctrl+C");
             return Some(format!("Press {key} again to exit"));
         }
         if let Some(status) = self.command_status() {

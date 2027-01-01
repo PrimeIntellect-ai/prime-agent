@@ -276,20 +276,4 @@ pub(super) fn pane_header_lines(
     lines
 }
 
-/// The hint row (TS `keyHint`: dim key text, muted ` description`).
-pub(super) fn hint_line(theme: &Theme, width: usize, hint: &str) -> Line {
-    let line = vec![
-        Span::raw("  "),
-        theme.fg_span(ThemeColor::Dim, hint.to_string()),
-    ];
-    truncate_line(&line, width, "")
-}
-
-/// An error line (TS `Error: <message>` in the error color).
-pub(super) fn error_line(theme: &Theme, width: usize, message: &str) -> Line {
-    let line = vec![
-        Span::raw("  "),
-        theme.fg_span(ThemeColor::Error, format!("Error: {message}")),
-    ];
-    truncate_line(&line, width, "")
-}
+pub(super) use crate::chrome::{error_line, hint_line};

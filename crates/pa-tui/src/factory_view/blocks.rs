@@ -10,6 +10,7 @@
 
 use super::diagram::{FactoryState, FactoryTransition};
 use crate::theme::{Theme, ThemeColor};
+use crate::width::truncate_scalar_count_with_ellipsis as clip;
 use crate::{Line, Span};
 
 /// A box's widest text, so one long label cannot widen the whole layer.
@@ -243,15 +244,6 @@ fn detail(state: &FactoryState) -> String {
         (None, Some(subagent)) => format!("agent · {subagent}"),
         (None, None) => "agent".to_string(),
     }
-}
-
-fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }
 
 /// Lay out and draw the diagram. `selected` (a state index) paints that

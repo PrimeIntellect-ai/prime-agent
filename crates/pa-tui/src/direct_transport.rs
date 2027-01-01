@@ -15,6 +15,7 @@ use pa_types::daemon::{
     framing, DaemonClientCapability, DaemonPeerCommand, DaemonPeerTransportTicket,
 };
 use pa_types::platform::transport::connect_transport;
+use pa_types::time::days_from_civil;
 use serde_json::{json, Map, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -424,16 +425,6 @@ fn iso_to_unix_ms(iso: &str) -> Option<u64> {
             + i64::from(second) * 1_000
             + millis as i64) as u64,
     )
-}
-
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + i64::from(doy);
-    era * 146_097 + doe - 719_468
 }
 
 /// Capability filter used when the direct link stamps attach commands the

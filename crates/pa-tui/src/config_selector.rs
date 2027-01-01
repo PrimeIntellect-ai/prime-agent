@@ -178,10 +178,11 @@ impl ConfigSelector {
         if self.filtered.is_empty() {
             return (0, 0);
         }
-        let start = self
-            .selected
-            .saturating_sub(MAX_VISIBLE / 2)
-            .min(self.filtered.len().saturating_sub(MAX_VISIBLE));
+        let start = crate::view::clamp_scroll(
+            self.filtered.len(),
+            MAX_VISIBLE,
+            self.selected.saturating_sub(MAX_VISIBLE / 2),
+        );
         (start, (start + MAX_VISIBLE).min(self.filtered.len()))
     }
 

@@ -107,8 +107,8 @@ impl Editor {
         } else if cursor_line_index >= self.scroll_offset + max_visible {
             self.scroll_offset = cursor_line_index + 1 - max_visible;
         }
-        let max_scroll = layout_lines.len().saturating_sub(max_visible);
-        self.scroll_offset = self.scroll_offset.min(max_scroll);
+        self.scroll_offset =
+            crate::view::clamp_scroll(layout_lines.len(), max_visible, self.scroll_offset);
         let end = (self.scroll_offset + max_visible).min(layout_lines.len());
         let visible: Vec<LayoutLine> = layout_lines[self.scroll_offset..end].to_vec();
         let below = layout_lines.len().saturating_sub(end);

@@ -5,6 +5,7 @@
 
 mod tabs;
 
+use crate::chrome::hint_line as hint_row;
 use crate::keybindings::{format_key_text, KeybindingsManager};
 use crate::search_input::SearchInput;
 use crate::theme::{Theme, ThemeColor};
@@ -795,10 +796,11 @@ impl SettingsMenu {
             lines.push(hint_row(theme, width, &hint(kb, self.tabs.len())));
             return lines;
         }
-        let start = tab
-            .selected
-            .saturating_sub(self.max_visible / 2)
-            .min(tab.filtered.len().saturating_sub(self.max_visible));
+        let start = crate::view::clamp_scroll(
+            tab.filtered.len(),
+            self.max_visible,
+            tab.selected.saturating_sub(self.max_visible / 2),
+        );
         let end = (start + self.max_visible).min(tab.filtered.len());
         for (position, &row_index) in tab.filtered[start..end].iter().enumerate() {
             let position = start + position;
@@ -908,10 +910,11 @@ impl SettingsMenu {
         }
         lines.push(Vec::new());
         let max_visible = options.len().min(10);
-        let start = sub
-            .selected
-            .saturating_sub(max_visible / 2)
-            .min(options.len().saturating_sub(max_visible));
+        let start = crate::view::clamp_scroll(
+            options.len(),
+            max_visible,
+            sub.selected.saturating_sub(max_visible / 2),
+        );
         let end = (start + max_visible).min(options.len());
         for (position, (value, description)) in options[start..end].iter().enumerate() {
             let position = start + position;
@@ -931,16 +934,6 @@ impl SettingsMenu {
         lines.push(hint_row(theme, width, &submenu_hint(kb)));
         lines
     }
-}
-
-/// The settings page's own key-hint row: this surface's keyboard-shortcuts row carries the
-/// two-space inner column the detail block aligns on (the operator's 2026-09-28 padding pass).
-fn hint_row(theme: &Theme, width: usize, hint: &str) -> crate::Line {
-    let line = vec![
-        crate::Span::raw("  ".to_string()),
-        theme.fg_span(ThemeColor::Dim, hint.to_string()),
-    ];
-    crate::width::truncate_line(&line, width, "")
 }
 
 /// The menu's key hint: Space is a literal key the menu always handles; an

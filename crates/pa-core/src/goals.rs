@@ -1,6 +1,7 @@
 //! Thread goals: state model, validation, host-response serialization, and
 //! the goal-context continuation prompts.
 
+use pa_types::time::now_ms as now_millis;
 use serde::{Deserialize, Serialize};
 
 pub const GOAL_STATE_CUSTOM_TYPE: &str = "thread_goal_state";
@@ -414,13 +415,6 @@ fn escape_xml_text(input: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

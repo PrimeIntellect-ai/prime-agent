@@ -12,6 +12,7 @@ pub use driver::{
 pub use gates::{
     should_autonomously_continue, ChildProcessResult, GateCommandRunner, ShellGateRunner,
 };
+pub use pa_types::time::now_ms as now_millis;
 
 use std::collections::HashMap;
 
@@ -498,14 +499,6 @@ pub fn describe_autonomous_limit(
             format!("timeoutMs reached ({elapsed}/{})", status.limits.timeout_ms)
         }
     }
-}
-
-#[must_use]
-pub fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

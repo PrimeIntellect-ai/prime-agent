@@ -35,8 +35,8 @@ pub use headless::{HeadlessPlan, HeadlessStep, UiMode};
 pub use onboarding::{ModelReadiness, OnboardingSink, OnboardingTask};
 pub(crate) use render::write_flush_rows;
 use render::{
-    apply_startup_chrome, check_tmux_keyboard_setup, spawn_session_reader, Renderer,
-    TerminalHandoff,
+    apply_startup_chrome, check_tmux_keyboard_setup, finish_renderer, render_headless,
+    render_headless_pane, setup as setup_renderer, Renderer, TerminalHandoff,
 };
 
 pub(crate) mod reconnect;
@@ -54,7 +54,6 @@ pub use run::{run_interactive, run_interactive_agents_view_open, run_interactive
 
 use crossterm::event::KeyEvent;
 use crossterm::terminal;
-use ratatui::Terminal;
 use tokio::sync::mpsc;
 
 #[cfg(test)]

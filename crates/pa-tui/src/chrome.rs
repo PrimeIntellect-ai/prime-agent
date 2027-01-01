@@ -1,12 +1,33 @@
 //! Chat chrome: the pinned top bar, brand splash header, prompt context
 //! line, and the tray line under the editor.
 
-use crate::width::str_width;
+pub use crate::fmt::token_count as format_token_count;
+use crate::width::{
+    str_width, truncate_prefix_append_marker as truncate_to_width,
+    truncate_spans_with_ellipsis as truncate_spans_to_width,
+};
 use crate::{Line, Span};
 use ratatui::style::Style;
 use serde_json::Value;
 
 use crate::theme::{Theme, ThemeBg, ThemeColor};
+/// A two-space, dim key-hint row clipped by the styled line policy.
+pub(crate) fn hint_line(theme: &Theme, width: usize, hint: &str) -> Line {
+    let line = vec![
+        Span::raw("  "),
+        theme.fg_span(ThemeColor::Dim, hint.to_string()),
+    ];
+    crate::width::truncate_styled_line(&line, width, "")
+}
+
+/// A two-space, error-colored row clipped by the styled line policy.
+pub(crate) fn error_line(theme: &Theme, width: usize, message: &str) -> Line {
+    let line = vec![
+        Span::raw("  "),
+        theme.fg_span(ThemeColor::Error, format!("Error: {message}")),
+    ];
+    crate::width::truncate_styled_line(&line, width, "")
+}
 
 /// The compact 7-row brand butterfly.
 pub const PRIME_COMPACT_BUTTERFLY_LOGO: &str = concat!(
@@ -18,25 +39,6 @@ pub const PRIME_COMPACT_BUTTERFLY_LOGO: &str = concat!(
     "\u{259f}\u{2588}\u{2588}\u{2588}\u{2584}  \u{2584}\u{2584}\u{259f}\u{2588}\u{2588}\u{2588}\u{2580}\n",
     "\u{259c}\u{2588}\u{259b}\u{2580}\u{2598}  \u{259c}\u{2588}\u{259b}\u{2580}\u{2598}",
 );
-
-/// Truncate a plain string to a visible width (cut on grapheme
-/// boundaries, appending the ellipsis).
-fn truncate_to_width(value: &str, max_width: usize, ellipsis: &str) -> String {
-    if str_width(value) <= max_width {
-        return value.to_string();
-    }
-    if max_width == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    for ch in value.chars() {
-        if str_width(&out) + crate::width::char_width(ch) > max_width {
-            break;
-        }
-        out.push(ch);
-    }
-    format!("{out}{ellipsis}")
-}
 
 /// Where a session runs; drives labels that depend on persistence.
 #[derive(Debug, Clone, Default)]
@@ -289,23 +291,6 @@ impl ContextUsage {
     }
 }
 
-#[must_use]
-pub fn format_token_count(count: u64) -> String {
-    if count < 1_000 {
-        return count.to_string();
-    }
-    if count < 10_000 {
-        return format!("{:.1}k", count as f64 / 1_000.0);
-    }
-    if count < 1_000_000 {
-        return format!("{}k", (count as f64 / 1_000.0).round() as u64);
-    }
-    if count < 10_000_000 {
-        return format!("{:.1}M", count as f64 / 1_000_000.0);
-    }
-    format!("{}M", (count as f64 / 1_000_000.0).round() as u64)
-}
-
 /// The top-bar chat name for an unnamed session: the cwd basename.
 #[must_use]
 pub fn display_name(cwd: &str) -> String {
@@ -387,7 +372,7 @@ pub fn render_top_bar(state: &ChromeState, theme: &Theme, width: usize) -> Line 
     line.push(Span::styled(name, text));
     if let Some(cost) = state.cost_usd.filter(|cost| *cost >= 0.0) {
         line.push(Span::styled("  ".to_string(), Style::default()));
-        line.push(Span::styled(format!("${cost:.2}"), dim));
+        line.push(Span::styled(crate::fmt::cost_usd_two_decimals(cost), dim));
     }
     line
 }
@@ -640,97 +625,6 @@ pub(crate) fn tray_thinking_suffix(state: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .and_then(pa_types::ai::thinking_level_from_str)
         .map(|level| level.wire_name().to_string())
-}
-
-/// Truncate a styled span row to a visible width, replacing the tail with
-/// the ellipsis when it does not fit.
-fn truncate_spans_to_width(spans: &[crate::Span], width: usize) -> Vec<crate::Span> {
-    let mut out: Vec<crate::Span> = Vec::new();
-    let mut remaining = width;
-    for (index, span) in spans.iter().enumerate() {
-        if remaining == 0 {
-            // The frame filled on a span boundary: the later spans still
-            // exist, so the ellipsis must land.
-            if content_follows(spans, index) {
-                land_marker(&mut out, width);
-            }
-            break;
-        }
-        let mut text = String::new();
-        let mut consumed = 0usize;
-        for ch in span.content.chars() {
-            let char_width = crate::width::char_width(ch);
-            if consumed + char_width > remaining {
-                break;
-            }
-            text.push(ch);
-            consumed += char_width;
-        }
-        if text.is_empty() {
-            // This span's first character cannot fit: nothing of it
-            // renders, and the ellipsis must still mark the cut.
-            if content_follows(spans, index) {
-                land_marker(&mut out, width);
-            }
-            break;
-        }
-        if consumed < str_width(&span.content) {
-            // The span could not fit whole: the ellipsis borrows its column from
-            // the span's last kept character, so the row always ends INSIDE the width.
-            let ellipsis = crate::width::char_width('\u{2026}');
-            while consumed + ellipsis > remaining {
-                match text.pop() {
-                    Some(dropped) => consumed -= crate::width::char_width(dropped),
-                    None => break,
-                }
-            }
-            text.push('\u{2026}');
-            let mut piece = span.clone();
-            piece.content = text;
-            out.push(piece);
-            break;
-        }
-        let mut piece = span.clone();
-        piece.content = text;
-        out.push(piece);
-        remaining -= consumed;
-    }
-    out
-}
-
-/// Whether any span from `index` (inclusive) still carries content — a
-/// cut there must leave a marker.
-fn content_follows(spans: &[crate::Span], index: usize) -> bool {
-    spans[index..].iter().any(|span| !span.content.is_empty())
-}
-
-/// Land the truncation marker on a row that filled the frame on a span
-/// boundary: the ellipsis borrows a column from the last kept character.
-fn land_marker(out: &mut Vec<crate::Span>, width: usize) {
-    let ellipsis = crate::width::char_width('\u{2026}');
-    let row_width = |out: &Vec<crate::Span>| {
-        out.iter()
-            .map(|piece| crate::width::str_width(&piece.content))
-            .sum::<usize>()
-    };
-    while row_width(out) + ellipsis > width {
-        match out.last_mut() {
-            Some(piece) => {
-                if piece.content.pop().is_none() {
-                    out.pop();
-                }
-            }
-            None => break,
-        }
-    }
-    match out.last_mut() {
-        Some(piece) => piece.content.push('\u{2026}'),
-        None => {
-            if ellipsis <= width {
-                out.push(crate::Span::raw("\u{2026}"));
-            }
-        }
-    }
 }
 
 /// The framed activity dock: a muted separator rule above the

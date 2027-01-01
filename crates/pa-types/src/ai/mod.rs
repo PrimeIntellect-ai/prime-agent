@@ -579,6 +579,19 @@ pub struct AssistantMessage {
     pub rest: JsonMap,
 }
 
+/// Concatenate an assistant message's text blocks without separators.
+#[must_use]
+pub fn assistant_message_text(message: &AssistantMessage) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContentBlock::Text(text) => Some(text.text.clone()),
+            AssistantContentBlock::Thinking(_) | AssistantContentBlock::ToolCall(_) => None,
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResultMessage {

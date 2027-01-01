@@ -126,16 +126,10 @@ fn goal_detail_suffix(value: &str, prefix_width: usize, columns: usize) -> Strin
     if available_width < 8 {
         return String::new();
     }
-    format!(": {}", truncate_plain(&detail, available_width))
-}
-
-/// `truncateToWidth` over unstyled text with the default `...` ellipsis.
-fn truncate_plain(text: &str, width: usize) -> String {
-    let line: crate::Line = vec![crate::Span::raw(text.to_string())];
-    crate::width::truncate_line(&line, width, "...")
-        .iter()
-        .map(|span| span.content.as_str())
-        .collect::<String>()
+    format!(
+        ": {}",
+        crate::width::truncate_plain_with_styled_rules(&detail, available_width, "...")
+    )
 }
 
 /// The tray label while the goal is running; terminal states
@@ -293,10 +287,7 @@ pub fn render_goal_panel(
             "",
         ));
     }
-    let close = kb.first_key("tui.select.cancel").map_or_else(
-        || "Esc".to_string(),
-        |key| crate::keybindings::format_key_text(&key),
-    );
+    let close = kb.display_or("tui.select.cancel", "Esc");
     lines.push(Vec::new());
     lines.push(crate::menu_panel::hint_row(
         theme,

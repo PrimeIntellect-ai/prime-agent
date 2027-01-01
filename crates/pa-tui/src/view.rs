@@ -10,6 +10,10 @@ use crate::session::TranscriptItem;
 use crate::theme::Theme;
 use crate::Line;
 
+pub(crate) fn clamp_scroll(total: usize, visible: usize, scroll: usize) -> usize {
+    scroll.min(total.saturating_sub(visible))
+}
+
 pub(crate) mod click;
 pub(crate) mod editor_surface;
 mod expansion;
@@ -770,12 +774,7 @@ impl AgentView {
 
     /// The conversation-detail label for the prompt-context row.
     fn detail_label(&self) -> String {
-        let key = self
-            .editor
-            .keybindings()
-            .first_key("app.tools.expand")
-            .map(|key| crate::keybindings::format_key_text(&key))
-            .unwrap_or_default();
+        let key = self.editor.keybindings().display_or("app.tools.expand", "");
         conversation_detail_status(
             self.detail.tool_output_expanded(),
             self.detail.show_thinking(),
@@ -968,5 +967,19 @@ mod chunk_selection_tests {
         );
         let range = chunk_selection(sel, 0, 5, "01234");
         assert_eq!(range, None, "the selection starts after this chunk ends");
+    }
+}
+
+#[cfg(test)]
+mod clamp_scroll_tests {
+    use super::clamp_scroll;
+
+    #[test]
+    fn clamps_unsigned_scroll_without_raising_zero_visible_rows() {
+        assert_eq!(clamp_scroll(100, 10, 90), 90);
+        assert_eq!(clamp_scroll(100, 10, 99), 90);
+        assert_eq!(clamp_scroll(4, 10, 3), 0);
+        assert_eq!(clamp_scroll(100, 0, 120), 100);
+        assert_eq!(clamp_scroll(0, 0, 120), 0);
     }
 }

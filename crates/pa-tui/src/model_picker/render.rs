@@ -7,7 +7,7 @@ use pa_types::ai::{Model, ModelThinkingLevel};
 use std::fmt::Write;
 
 use super::{EffortLayout, ModelPicker};
-use crate::keybindings::{format_key_text, KeybindingsManager};
+use crate::keybindings::KeybindingsManager;
 use crate::menu_panel::{hint_row, menu_row, no_match_row, scroll_row, search_field_lines};
 use crate::theme::{Theme, ThemeColor};
 use crate::width::str_width;
@@ -260,26 +260,18 @@ fn detail_lines(theme: &Theme, width: usize, model: &Model) -> Vec<Line> {
 /// The trailing key hint: the model/effort navigation hint on wide panes, the
 /// select/close core below 70 columns.
 fn hint_line(theme: &Theme, width: usize, kb: &KeybindingsManager) -> Line {
-    let select_key = kb
-        .first_key("tui.select.confirm")
-        .map_or_else(|| "Enter".to_string(), |key| format_key_text(&key));
-    let close_key = kb
-        .first_key("tui.select.cancel")
-        .map_or_else(|| "Esc".to_string(), |key| format_key_text(&key));
+    let select_key = kb.display_or("tui.select.confirm", "Enter");
+    let close_key = kb.display_or("tui.select.cancel", "Esc");
     let hint = if width >= 70 {
         let navigate = format!(
             "{}/{}",
-            kb.first_key("tui.select.up")
-                .map_or_else(|| "\u{2191}".to_string(), |key| format_key_text(&key)),
-            kb.first_key("tui.select.down")
-                .map_or_else(|| "\u{2193}".to_string(), |key| format_key_text(&key))
+            kb.display_or("tui.select.up", "\u{2191}"),
+            kb.display_or("tui.select.down", "\u{2193}")
         );
         let effort = format!(
             "{}/{}",
-            kb.first_key("tui.editor.cursorLeft")
-                .map_or_else(|| "\u{2190}".to_string(), |key| format_key_text(&key)),
-            kb.first_key("tui.editor.cursorRight")
-                .map_or_else(|| "\u{2192}".to_string(), |key| format_key_text(&key))
+            kb.display_or("tui.editor.cursorLeft", "\u{2190}"),
+            kb.display_or("tui.editor.cursorRight", "\u{2192}")
         );
         format!("{navigate} model \u{b7} {effort} effort \u{b7} {select_key} select \u{b7} {close_key} close")
     } else {

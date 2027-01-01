@@ -419,14 +419,7 @@ impl AgentView {
                 width,
             ));
         } else if let Some(compaction) = &self.compaction {
-            let cancel_hint = self
-                .editor
-                .keybindings()
-                .first_key("app.clear")
-                .map_or_else(
-                    || "Ctrl+C".to_string(),
-                    |key| crate::keybindings::format_key_text(&key),
-                );
+            let cancel_hint = self.editor.keybindings().display_or("app.clear", "Ctrl+C");
             tail.extend(crate::compaction_row::render_compaction_loader(
                 compaction,
                 self.pulse_frame,

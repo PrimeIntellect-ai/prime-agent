@@ -61,9 +61,8 @@ pub trait McpLoginUi: Send + Sync {
 
 /// Wall-clock milliseconds since the epoch (the `expires` convention).
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(i64::MAX, |elapsed| elapsed.as_millis() as i64)
+    pa_types::time::epoch_millis(std::time::SystemTime::now())
+        .map_or(i64::MAX, |millis| millis as i64)
 }
 
 /// The audience binding a login persists with the credential (the TS

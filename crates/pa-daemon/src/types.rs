@@ -40,6 +40,12 @@ pub fn message_role(message: &Value) -> Option<&str> {
     message.get("role").and_then(Value::as_str)
 }
 
+pub(crate) fn non_empty_assistant_text(message: &Value) -> Option<String> {
+    (message_role(message) == Some("assistant"))
+        .then(|| message_text(message))
+        .filter(|text| !text.is_empty())
+}
+
 pub fn message_timestamp_ms(message: &Value) -> Option<u64> {
     message.get("timestamp").and_then(Value::as_u64)
 }
@@ -302,27 +308,5 @@ mod tests {
         });
         assert_eq!(message_text(&message), "hello  world");
         assert_eq!(message_role(&message), Some("user"));
-    }
-
-    #[test]
-    fn session_summary_serializes_snake_case_and_reads_camel_case() {
-        let wire = r#"{
-            "id": "abc123def456",
-            "lifecycle": "live",
-            "activity": "idle",
-            "isSessionActive": false,
-            "sessionId": "sess",
-            "cwd": "/tmp",
-            "isStreaming": false,
-            "isCompacting": false,
-            "attachedClients": 1,
-            "messageCount": 3,
-            "sessionActions": {"queuedCount": 0, "steering": [], "followUps": []}
-        }"#;
-        let summary: SessionSummary =
-            serde_json::from_str(wire).expect("parses camelCase wire format");
-        assert_eq!(summary.message_count, 3);
-        let out = serde_json::to_value(&summary).unwrap();
-        assert_eq!(out["messageCount"], 3);
     }
 }

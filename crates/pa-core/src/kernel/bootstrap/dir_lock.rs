@@ -15,10 +15,6 @@ use super::venv::{
 // bootstrap: bound the caller's wait instead, including for legacy locks.
 const BOOTSTRAP_LOCK_WAIT: Duration = Duration::from_secs(120);
 
-fn is_process_alive(pid: u32) -> bool {
-    crate::platform::process::pid_exists(pid)
-}
-
 /// A `link(2)`-published lock file: born with owner content, EEXIST the only
 /// collision signal.
 pub(crate) enum DirLockAttempt {
@@ -75,7 +71,7 @@ fn try_acquire_dir_lock(lock_path: &Path) -> anyhow::Result<DirLockAttempt> {
     };
     let stale = match judge {
         None => lock_missing_pid_is_stale(lock_path),
-        Some(pid) => !is_process_alive(pid),
+        Some(pid) => !pa_types::platform::process::pid_exists(pid),
     };
     let result = if stale {
         let aside_path = lock_path.with_file_name(format!(
@@ -166,8 +162,8 @@ pub(crate) fn sweep_stale_staging(dir: &Path, base: &str, kinds: &[&str], horizo
             .ok()
             .and_then(|meta| meta.modified().ok())
             .and_then(|modified| now.duration_since(modified).ok());
-        let stale =
-            pid.is_some_and(|pid| !is_process_alive(pid)) || age.is_some_and(|age| age >= horizon);
+        let stale = pid.is_some_and(|pid| !pa_types::platform::process::pid_exists(pid))
+            || age.is_some_and(|age| age >= horizon);
         if stale {
             let path = entry.path();
             let _ = if path.is_dir() {

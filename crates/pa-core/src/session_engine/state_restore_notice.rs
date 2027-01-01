@@ -4,17 +4,11 @@
 //! the first turn. The fresh kernel owns nothing, so this notice never prunes.
 
 use pa_types::session::CustomMessage;
+use pa_types::time::now_ms as now_millis;
 
 use crate::kernel::state_snapshot::RestoreResult;
 
 pub const IPYTHON_STATE_RESTORED_CUSTOM_TYPE: &str = "ipython_state_restored";
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
-}
 
 fn pluralized_count(count: usize, singular: &str, plural: &str) -> String {
     let noun = if count == 1 { singular } else { plural };

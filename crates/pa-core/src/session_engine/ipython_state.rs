@@ -10,6 +10,7 @@ use std::sync::Arc;
 use pa_agent::agent::Agent;
 use pa_agent::types::AgentMessage;
 use pa_types::session::CustomMessage;
+use pa_types::time::now_ms as now_millis;
 
 use crate::kernel::provisioner::IpythonKernelProvisioner;
 use crate::session::manager::SessionManager;
@@ -104,13 +105,6 @@ impl CompactionKernelProbe for crate::kernel::provisioner::IpythonKernelProvisio
     ) -> Pin<Box<dyn Future<Output = Option<Vec<String>>> + Send + '_>> {
         Box::pin(async move { IpythonKernelProvisioner::list_namespace_names(self, signal).await })
     }
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
 }
 
 /// The most names one notice list spells out. The notice is a reminder that the namespace

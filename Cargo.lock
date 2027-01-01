@@ -1522,6 +1522,7 @@ name = "pa-agent"
 version = "0.10.10"
 dependencies = [
  "anyhow",
+ "pa-types",
  "serde",
  "serde_json",
  "thiserror",
@@ -1718,6 +1719,7 @@ name = "pa-telemetry"
 version = "0.10.10"
 dependencies = [
  "anyhow",
+ "pa-types",
  "reqwest",
  "rustix 1.1.6",
  "rustls",

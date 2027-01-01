@@ -17,10 +17,6 @@ use super::{
 use crate::settings::Settings;
 use crate::skills::diagnostics::ResourceDiagnostic;
 
-fn home_dir() -> PathBuf {
-    pa_types::platform::home_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
 impl PackageManager {
     /// Add settings-base convention directories (project first), the
     /// `.agents/skills` ancestor scan, and the bundled built-in skills.
@@ -52,7 +48,10 @@ impl PackageManager {
             .map(|resource_type| project_base_dir.join(resource_type_dir_name(resource_type)));
         let user_dirs = RESOURCE_TYPES
             .map(|resource_type| global_base_dir.join(resource_type_dir_name(resource_type)));
-        let user_agents_skills_dir = home_dir().join(".agents").join("skills");
+        let user_agents_skills_dir = pa_types::platform::dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".agents")
+            .join("skills");
         let project_agents_skill_dirs = collect_ancestor_agents_skill_dirs(self.cwd())
             .into_iter()
             .filter(|dir| *dir != user_agents_skills_dir)

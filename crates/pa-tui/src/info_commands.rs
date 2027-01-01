@@ -58,18 +58,7 @@ fn dim(text: impl Into<String>) -> ClientSpan {
     ClientSpan::colored(text, ThemeColor::Dim)
 }
 
-/// Digits grouped with commas (`toLocaleString` for the en-US locale).
-pub(crate) fn grouped(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
-}
+pub(crate) use crate::fmt::grouped_u64 as grouped;
 
 /// JS `Number.prototype.toFixed(digits)` over a non-negative value: the
 /// EXACT decimal expansion of the binary double, rounded half away from
