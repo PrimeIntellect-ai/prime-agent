@@ -7,7 +7,9 @@ use serde_json::{Map, Value};
 
 use crate::event_stream::{AssistantMessageEvent, AssistantMessageEventWriter};
 use crate::models::calculate_cost;
-use crate::providers::google_shared::{is_thinking_part, map_google_stop_reason};
+use crate::providers::google_shared::{
+    is_thinking_part, map_google_stop_reason, GOOGLE_SERVER_TOOL_CALL_ID_KEY,
+};
 use crate::types::{
     AssistantContent, AssistantMessage, Model, StopReason, TextContent, ThinkingContent, ToolCall,
     Usage, UsageCost,
@@ -170,27 +172,38 @@ impl GoogleStreamState {
                         self.close_current_block(output, writer);
                         let function_call =
                             part.get("functionCall").cloned().unwrap_or(Value::Null);
-                        let provided_id = function_call.get("id").and_then(|value| value.as_str());
+                        let provided_id = function_call
+                            .get("id")
+                            .and_then(|value| value.as_str())
+                            .filter(|id| !id.is_empty());
                         let needs_new_id = match provided_id {
                             None => true,
                             Some(id) => output.content.iter().any(|block| {
                                 matches!(block, AssistantContent::ToolCall(tool_call) if tool_call.id == id)
                             }),
                         };
-                        let tool_call_id = if needs_new_id {
+                        let (tool_call_id, server_issued_id) = if needs_new_id {
                             self.tool_call_counter += 1;
-                            format!(
-                                "{}_{}_{}",
-                                function_call
-                                    .get("name")
-                                    .and_then(|value| value.as_str())
-                                    .unwrap_or_default(),
-                                crate::utils_inner::diagnostics::now_ms(),
-                                self.tool_call_counter
+                            (
+                                format!(
+                                    "{}_{}_{}",
+                                    function_call
+                                        .get("name")
+                                        .and_then(|value| value.as_str())
+                                        .unwrap_or_default(),
+                                    crate::utils_inner::diagnostics::now_ms(),
+                                    self.tool_call_counter
+                                ),
+                                false,
                             )
                         } else {
-                            provided_id.unwrap_or_default().to_string()
+                            (provided_id.unwrap_or_default().to_string(), true)
                         };
+
+                        let mut rest = Map::default();
+                        if server_issued_id {
+                            rest.insert(GOOGLE_SERVER_TOOL_CALL_ID_KEY.into(), Value::Bool(true));
+                        }
 
                         let tool_call = ToolCall {
                             id: tool_call_id,
@@ -208,7 +221,7 @@ impl GoogleStreamState {
                                 .get("thoughtSignature")
                                 .and_then(|value| value.as_str())
                                 .map(std::string::ToString::to_string),
-                            rest: Map::default(),
+                            rest,
                         };
 
                         let arguments_json = Value::Object(tool_call.arguments.clone()).to_string();
@@ -412,5 +425,190 @@ mod tests {
             .unwrap();
         assert_eq!(output.usage.input, 119);
         assert_eq!(output.usage.cache_read, 30);
+    }
+
+    fn gemini_test_model(id: &str, provider: &str) -> Model {
+        serde_json::from_value(json!({
+            "id": id,
+            "name": id,
+            "provider": provider,
+            "api": "google-generative-ai",
+            "baseUrl": "https://unused.invalid",
+            "reasoning": true,
+            "input": ["text"],
+            "contextWindow": 1_000_000,
+            "maxTokens": 8192,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        }))
+        .unwrap()
+    }
+
+    fn text_tool_result(id: &str, name: &str, text: &str, is_error: bool) -> Message {
+        use crate::types::{ToolResultMessage, UserOrToolContent};
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: name.into(),
+            content: vec![UserOrToolContent::Text(TextContent {
+                text: text.into(),
+                text_signature: None,
+                rest: Map::default(),
+            })],
+            details: None,
+            is_error,
+            timestamp: 1,
+            rest: Map::default(),
+        })
+    }
+
+    #[test]
+    fn native_gemini_preserves_server_issued_tool_call_ids_across_resume() {
+        let model = gemini_test_model("gemini-4-neon", "google");
+        let mut state = GoogleStreamState::new();
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        state
+            .handle_chunk(
+                &json!({
+                    "candidates": [{
+                        "index": 0,
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "functionCall": {"id": "server_A", "name": "lookup", "args": {"value": 1}},
+                                    "thoughtSignature": "c3ludGhldGljLWZpeHR1cmU="
+                                },
+                                {
+                                    "functionCall": {"id": "server_B", "name": "lookup", "args": {"value": 2}}
+                                }
+                            ]
+                        },
+                        "finishReason": "STOP"
+                    }]
+                }),
+                &model,
+                &mut output,
+                &writer,
+            )
+            .unwrap();
+        state.finish(&output, &writer);
+
+        let messages = vec![
+            Message::Assistant(output),
+            text_tool_result("server_A", "lookup", "tool failed", true),
+            text_tool_result("server_B", "lookup", "ok", false),
+        ];
+        // Simulate JSONL save and --resume.
+        let resumed: Vec<Message> =
+            serde_json::from_str(&serde_json::to_string(&messages).unwrap()).unwrap();
+
+        let replay = convert_messages(
+            &model,
+            &Context {
+                system_prompt: None,
+                messages: resumed.clone(),
+                tools: None,
+            },
+        );
+        let model_parts = replay[0]["parts"].as_array().unwrap();
+        assert_eq!(model_parts[0]["functionCall"]["id"], json!("server_A"));
+        assert_eq!(
+            model_parts[0]["thoughtSignature"],
+            json!("c3ludGhldGljLWZpeHR1cmU=")
+        );
+        assert_eq!(model_parts[1]["functionCall"]["id"], json!("server_B"));
+        assert!(model_parts[1].get("thoughtSignature").is_none());
+
+        let response_parts = replay[1]["parts"].as_array().unwrap();
+        assert_eq!(
+            response_parts[0]["functionResponse"]["id"],
+            json!("server_A")
+        );
+        assert_eq!(
+            response_parts[0]["functionResponse"]["response"],
+            json!({"error": "tool failed"})
+        );
+        assert_eq!(
+            response_parts[1]["functionResponse"]["id"],
+            json!("server_B")
+        );
+        assert_eq!(
+            response_parts[1]["functionResponse"]["response"],
+            json!({"output": "ok"})
+        );
+
+        // Cross-provider isolation: a different provider must not echo the first provider's IDs.
+        let other = gemini_test_model("gemini-4-neon", "google-other");
+        let other_replay = convert_messages(
+            &other,
+            &Context {
+                system_prompt: None,
+                messages: resumed,
+                tools: None,
+            },
+        );
+        for part in other_replay[0]["parts"].as_array().unwrap() {
+            assert!(part["functionCall"].get("id").is_none());
+        }
+        for part in other_replay[1]["parts"].as_array().unwrap() {
+            assert!(part["functionResponse"].get("id").is_none());
+        }
+    }
+
+    #[test]
+    fn native_gemini_omits_locally_generated_tool_call_ids_on_replay() {
+        let model = gemini_test_model("gemini-4-neon", "google");
+        let mut state = GoogleStreamState::new();
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        state
+            .handle_chunk(
+                &json!({
+                    "candidates": [{
+                        "index": 0,
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"functionCall": {"name": "lookup", "args": {"value": 1}}},
+                                {"functionCall": {"name": "lookup", "args": {"value": 2}}}
+                            ]
+                        },
+                        "finishReason": "STOP"
+                    }]
+                }),
+                &model,
+                &mut output,
+                &writer,
+            )
+            .unwrap();
+        state.finish(&output, &writer);
+        let local_ids: Vec<String> = output
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                AssistantContent::ToolCall(tc) => Some(tc.id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(local_ids.len(), 2);
+
+        let replay = convert_messages(
+            &model,
+            &Context {
+                system_prompt: None,
+                messages: vec![
+                    Message::Assistant(output),
+                    text_tool_result(&local_ids[0], "lookup", "r1", false),
+                    text_tool_result(&local_ids[1], "lookup", "r2", false),
+                ],
+                tools: None,
+            },
+        );
+        for part in replay[0]["parts"].as_array().unwrap() {
+            assert!(part["functionCall"].get("id").is_none());
+        }
+        for part in replay[1]["parts"].as_array().unwrap() {
+            assert!(part["functionResponse"].get("id").is_none());
+        }
     }
 }

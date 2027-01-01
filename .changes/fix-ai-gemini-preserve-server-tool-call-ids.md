@@ -1,0 +1,1 @@
+- Record server-issued `functionCall.id` provenance in `google_stream` and preserve those IDs on both `functionCall` and matching `functionResponse` parts on native Gemini replay while keeping locally generated IDs internal.
