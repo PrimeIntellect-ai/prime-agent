@@ -36,7 +36,7 @@ impl Worker {
     /// terminal notice (a queued turn) drains inside the barrier exactly
     /// like TS's "work may start at the child-settlement boundary"
     /// re-check.
-    async fn wait_until_quiescent(&self, payload: &Value) {
+    pub(super) async fn wait_until_quiescent(&self, payload: &Value) {
         let children = if payload.get("waitForRlmQuiescence").and_then(Value::as_bool) == Some(true)
         {
             self.agent_engine
