@@ -215,16 +215,43 @@ pub fn media_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<To
     blocks
 }
 
-/// Turn kernel image attachments into image blocks; non-images are dropped.
+/// Turn kernel image attachments into tool content blocks; non-images are dropped.
+/// When any image carries a non-empty source path, precedes each image with a 1-based
+/// `[Image N: <path>]` (or `[Image N]` for anonymous images) text label so flattened
+/// providers preserve exact image-to-path alignment.
 pub fn image_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
-    attachments
+    let images: Vec<&KernelAttachment> = attachments
         .iter()
         .filter(|a| IMAGE_MIME_TYPES.contains(&a.mime_type.as_str()))
-        .map(|a| ToolContentBlock::Image {
-            data: a.data.clone(),
-            mime_type: a.mime_type.clone(),
-        })
-        .collect()
+        .collect();
+    let label_images = images.iter().any(|attachment| {
+        attachment
+            .path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|path| !path.is_empty())
+    });
+    let mut blocks = Vec::new();
+    for (idx, attachment) in images.into_iter().enumerate() {
+        if label_images {
+            let ordinal = idx + 1;
+            let label = match attachment
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            {
+                Some(path) => format!("[Image {ordinal}: {path}]"),
+                None => format!("[Image {ordinal}]"),
+            };
+            blocks.push(ToolContentBlock::text(label));
+        }
+        blocks.push(ToolContentBlock::Image {
+            data: attachment.data.clone(),
+            mime_type: attachment.mime_type.clone(),
+        });
+    }
+    blocks
 }
 
 /// Turn kernel video attachments into video blocks; non-videos are dropped.
