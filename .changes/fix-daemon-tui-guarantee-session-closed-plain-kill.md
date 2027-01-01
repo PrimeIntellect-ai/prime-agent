@@ -1,0 +1,1 @@
+- Guarantee `session_closed` delivery on plain `kill` by emitting a supervisor-side fallback to both supervisor-attached and direct-linked subscribers in `finish_plain_kill_stop`, and make TUI `SessionClosed` handling idempotent while canceling any racing direct-link reconnect.
