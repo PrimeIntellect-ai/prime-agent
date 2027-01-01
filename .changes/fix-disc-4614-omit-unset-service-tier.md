@@ -1,0 +1,1 @@
+- Omit `service_tier` from outgoing provider requests when `defaultServiceTier` is unset, `null`, or unsupported for the active model/provider instead of injecting `"service_tier": "default"`.

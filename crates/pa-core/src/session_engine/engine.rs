@@ -351,7 +351,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // A handle that outlives the move into the resource loader: the
     // refinement gate and the system prompt read it.
     let refinement_settings = settings.reopen();
-    let service_tier_preference = settings.get_default_service_tier();
+    let service_tier_preference = settings.get_configured_default_service_tier();
     // Captured before `settings` moves into the resource loader: the
     // compaction budget and the auto-refine gates.
     let compaction_settings = settings.settings().compaction.clone().unwrap_or_default();
@@ -810,7 +810,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             session.append_thinking_level_change(&format!("{thinking_level:?}").to_lowercase())?;
         }
         if existing_messages.is_empty() || !has_service_tier_entry {
-            session.append_service_tier_change(Some(service_tier_preference))?;
+            session.append_service_tier_change(service_tier_preference)?;
         }
     }
     // Session entries cross through the shared wire shape (same conversion

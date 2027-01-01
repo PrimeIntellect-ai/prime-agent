@@ -10,8 +10,12 @@ mod resume_settings_tests {
     struct CaptureEngine {
         selected: Mutex<EngineModelSelection>,
         tier: Mutex<Option<pa_types::ai::ServiceTier>>,
+        model_meta: Mutex<Option<serde_json::Value>>,
     }
     impl SessionEngine for CaptureEngine {
+        fn model_metadata(&self) -> Option<serde_json::Value> {
+            self.model_meta.lock().unwrap().clone()
+        }
         fn configure_model(&self, selection: EngineModelSelection) {
             let mut current = self.selected.lock().unwrap();
             if selection.provider.is_some() {
@@ -219,14 +223,98 @@ mod resume_settings_tests {
         {
             let core = worker.core.lock().unwrap();
             assert!(core.store.as_ref().unwrap().window.is_some());
-            assert_eq!(core.service_tier, Some(pa_types::ai::ServiceTier::Default));
+            assert_eq!(core.service_tier, None);
         }
-        assert_eq!(
-            *capture.tier.lock().unwrap(),
-            Some(pa_types::ai::ServiceTier::Default)
-        );
+        assert_eq!(*capture.tier.lock().unwrap(), None);
         let killed = worker.dispatch("kill", &json!({})).await;
         assert!(killed.success, "{killed:?}");
         drop(worker);
+    }
+
+    #[tokio::test]
+    async fn daemon_create_omits_unset_or_unsupported_service_tier_and_preserves_supported_priority(
+    ) {
+        let cases = [
+            (
+                "custom-responses-absent",
+                "{}",
+                json!({"provider": "custom-responses", "api": "openai-responses", "id": "custom-1"}),
+                None,
+            ),
+            (
+                "custom-responses-null",
+                r#"{"defaultServiceTier": null}"#,
+                json!({"provider": "custom-responses", "api": "openai-responses", "id": "custom-1"}),
+                None,
+            ),
+            (
+                "custom-responses-unsupported-priority",
+                r#"{"defaultServiceTier": "priority"}"#,
+                json!({"provider": "custom-responses", "api": "openai-responses", "id": "custom-1"}),
+                None,
+            ),
+            (
+                "native-openai-unset",
+                "{}",
+                json!({"provider": "openai", "api": "openai-responses", "id": "gpt-5.4"}),
+                None,
+            ),
+            (
+                "native-codex-unset",
+                "{}",
+                json!({"provider": "openai-codex", "api": "openai-codex-responses", "id": "gpt-5.4"}),
+                None,
+            ),
+            (
+                "native-openai-priority",
+                r#"{"defaultServiceTier": "priority"}"#,
+                json!({"provider": "openai", "api": "openai-responses", "id": "gpt-5.4"}),
+                Some(pa_types::ai::ServiceTier::Priority),
+            ),
+            (
+                "native-codex-priority",
+                r#"{"defaultServiceTier": "priority"}"#,
+                json!({"provider": "openai-codex", "api": "openai-codex-responses", "id": "gpt-5.4"}),
+                Some(pa_types::ai::ServiceTier::Priority),
+            ),
+        ];
+
+        for (label, settings_json, model, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let agent_dir = dir.path().join("agent");
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(agent_dir.join("settings.json"), settings_json).unwrap();
+            let capture = Arc::new(CaptureEngine {
+                selected: Mutex::default(),
+                tier: Mutex::new(Some(pa_types::ai::ServiceTier::Default)),
+                model_meta: Mutex::new(Some(model)),
+            });
+            let mut worker = Worker::new(
+                WorkerConfig {
+                    socket_path: dir.path().join("worker.sock"),
+                    supervisor_socket_path: PathBuf::new(),
+                    token: "test".into(),
+                    worker_instance_id: String::new(),
+                    active_session_id: format!("tier-{label}"),
+                    agent_dir,
+                    recovery_journal_path: dir.path().join("recovery.jsonl"),
+                    telemetry_disabled: Some(true),
+                    script: Some(json!({"responses":[]})),
+                },
+                None,
+            );
+            worker.engine = capture.clone();
+            let response = worker
+                .dispatch("create", &json!({"cwd": dir.path(), "noSession": true}))
+                .await;
+            assert!(response.success, "{label}: {response:?}");
+            assert_eq!(
+                *capture.tier.lock().unwrap(),
+                expected,
+                "{label}: engine received wrong service_tier"
+            );
+            let killed = worker.dispatch("kill", &json!({})).await;
+            assert!(killed.success, "{label}: {killed:?}");
+        }
     }
 }
