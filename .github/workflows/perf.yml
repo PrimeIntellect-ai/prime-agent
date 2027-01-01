@@ -113,9 +113,11 @@ jobs:
           install -Dm755 bins/pa-perf "$HOME/.local/bin/pa-perf"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install uv (the kernel venv bootstrap below uses it)
-        run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          require-checksums: true
+          enable-cache: false
       # The same prep ci.yml's kernel-e2e shards run: the venv must be ready
       # before the first session prewarm, or the first bench run pays the
       # bootstrap inside its (discarded) warm-up.
