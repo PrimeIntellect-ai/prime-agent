@@ -324,13 +324,13 @@ fn subagent_effort_section(effort: pa_types::ai::SubagentEffort) -> Option<Strin
             "Work directly in this session by default; spawn at most 1-2 focused workers via `rlm.spawn` only for a clearly isolated, context-heavy subtask."
         }
         pa_types::ai::SubagentEffort::Medium => {
-            "1. When a task has 2 or more independent files, modules, or research questions, fan them out in parallel with `handles = await rlm.spawn_many([{\"name\": \"...\", \"prompt\": \"...\"}, ...])`.\n\
-             2. Wait for workers with `await rlm.collect(handles, timeout_ms=120000)` and share intermediate findings via `await rlm.board.post(...)`.\n\
+            "1. When a task has 2 or more independent files, modules, or research questions, fan them out in parallel with `handles = await rlm.spawn_many([{\"name\": \"w1\", \"prompt\": \"...\", \"worktree\": True}, ...])` (include `\"worktree\": True` for parallel code edits inside a git repository; omit it for read-only research or non-git tasks).\n\
+             2. Wait for workers with `await rlm.collect(handles, timeout_ms=120000)` and share intermediate findings via `await rlm.board.post(...)`. When using `worktree=True`, inspect each child's diff in `handle.worktree` (`git -C <worktree> diff`), apply or cherry-pick clean patches back into the main checkout, then call `await rlm.delete_subagent(handle)` to remove the worktree.\n\
              3. Keep single lookups inline in this session."
         }
         pa_types::ai::SubagentEffort::High => {
-            "1. On your first or second turn, decompose any multi-part, multi-file, audit, or research task into 2-4 disjoint subtasks and launch them in parallel with `handles = await rlm.spawn_many([{\"name\": \"w1\", \"prompt\": \"...\"}, ...])` — do not work through multi-part tasks sequentially in the root session.\n\
-             2. Coordinate shared findings and avoid duplicate work via `await rlm.board.post(topic, message)` / `await rlm.board.claim(key)`, and wait for workers with `await rlm.collect(handles, timeout_ms=120000)`.\n\
+            "1. On your first or second turn, decompose any multi-part, multi-file, audit, or research task into 2-4 disjoint subtasks and launch them in parallel with `handles = await rlm.spawn_many([{\"name\": \"w1\", \"prompt\": \"...\", \"worktree\": True}, ...])` (include `\"worktree\": True` for parallel code edits inside a git repository; omit it for read-only research or non-git tasks) — do not work through multi-part tasks sequentially in the root session.\n\
+             2. Coordinate shared findings and avoid duplicate work via `await rlm.board.post(topic, message)` / `await rlm.board.claim(key)`, and wait for workers with `await rlm.collect(handles, timeout_ms=120000)`. When using `worktree=True`, inspect each child's diff in `handle.worktree` (`git -C <worktree> diff`), apply or cherry-pick clean patches back into the main checkout, then call `await rlm.delete_subagent(handle)` to remove the worktree.\n\
              3. Keep the root session focused on task decomposition, synthesis, and final verification; work solo only for trivial single-command or single-line lookups."
         }
     };
@@ -654,6 +654,18 @@ mod tests {
                 breakdown.assembled[breakdown.cached_prefix_len..].contains(marker),
                 "the effort layer stays in the dynamic tail"
             );
+            if matches!(
+                effort,
+                pa_types::ai::SubagentEffort::Medium | pa_types::ai::SubagentEffort::High
+            ) {
+                assert!(
+                    segment.text.contains("\"worktree\": True")
+                        && segment.text.contains("git -C <worktree> diff")
+                        && segment.text.contains("rlm.delete_subagent(handle)"),
+                    "parallel effort tiers must show worktree=True snippet and fan-in merge guidance: {}",
+                    segment.text
+                );
+            }
         }
     }
 
