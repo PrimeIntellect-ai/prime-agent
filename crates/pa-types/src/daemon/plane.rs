@@ -65,6 +65,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "set_model"
         | "cycle_model"
         | "set_thinking_level"
+        | "set_subagent_effort"
         | "set_service_tier"
         | "cycle_thinking_level"
         | "set_transport"

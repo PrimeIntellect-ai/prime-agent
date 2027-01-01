@@ -145,7 +145,7 @@ pub struct SessionEngine {
     pub skill_diagnostics: Vec<crate::skills::ResourceDiagnostic>,
     pub prompt_templates: Vec<PromptTemplate>,
     pub agents_files: Vec<crate::resources::ContextFile>,
-    system_prompt_inputs: SystemPromptInputs,
+    system_prompt_inputs: tokio::sync::Mutex<SystemPromptInputs>,
     /// The same instance the kernel `goal.*` host handlers reach, so `/goal`
     /// and `goal.complete()` observe one state machine.
     pub goal_driver: std::sync::Arc<tokio::sync::Mutex<super::goal_driver::GoalDriver>>,
@@ -1136,7 +1136,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         skill_diagnostics: resources.skill_diagnostics,
         prompt_templates: resources.prompts,
         agents_files: resources.agents_files,
-        system_prompt_inputs,
+        system_prompt_inputs: tokio::sync::Mutex::new(system_prompt_inputs),
         goal_driver,
         queued_goal_context_purge: config.queued_goal_context_purge.clone(),
         mcp_manager,
@@ -1161,13 +1161,26 @@ impl SessionEngine {
             provider: model.provider.clone(),
             input: model.input.clone(),
         };
-        let (system_prompt, _) = self.system_prompt_inputs.build(&model_info);
+        let inputs = self.system_prompt_inputs.lock().await;
+        let (system_prompt, _) = inputs.build(&model_info);
         self.session.agent().set_system_prompt(system_prompt).await;
         super::turn_boundary::TurnBoundaryRequests::rebind_model_facts(
             &self.turn_boundary,
             model_info,
             (model.context_window > 0).then_some(model.context_window),
         );
+    }
+
+    /// Update the live session's subagent effort and rebuild its system prompt
+    /// from `system_prompt_inputs` so segment order (before appended guidance)
+    /// and future model-switch rebuilds stay consistent.
+    pub async fn set_subagent_effort(&self, effort: Option<pa_types::ai::SubagentEffort>) {
+        let mut inputs = self.system_prompt_inputs.lock().await;
+        inputs.subagent_effort = effort;
+        if let Some(model_info) = self.turn_boundary.current_model_info() {
+            let (system_prompt, _) = inputs.build(&model_info);
+            self.session.agent().set_system_prompt(system_prompt).await;
+        }
     }
 
     /// The system prompt the session's next run sends.

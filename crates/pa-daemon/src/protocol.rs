@@ -133,6 +133,7 @@ command_type_names! {
     SetModel => "set_model",
     CycleModel => "cycle_model",
     SetThinkingLevel => "set_thinking_level",
+    SetSubagentEffort => "set_subagent_effort",
     CycleThinkingLevel => "cycle_thinking_level",
     SetServiceTier => "set_service_tier",
     SetTransport => "set_transport",
@@ -809,6 +810,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
             active_session_id, ..
         }
         | DaemonCommand::SetThinkingLevel {
+            active_session_id, ..
+        }
+        | DaemonCommand::SetSubagentEffort {
             active_session_id, ..
         }
         | DaemonCommand::SetServiceTier {
