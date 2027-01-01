@@ -1,0 +1,1 @@
+- Remove duplicate path trimming in `resources::resolution`, `skills::loader`, and `skills::prompt_templates`, match `source_infos` with canonical component-aware paths (indexing explicit CLI `--skill` paths as `Temporary`), and demote Python skills fail-closed whenever provenance is `Project` or missing.

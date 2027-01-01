@@ -181,12 +181,17 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
         .skills
         .into_iter()
         .map(|mut skill| {
-            if let Some(source_info) =
-                resolution::find_source_info(&resolution.source_infos, &skill.file_path)
-            {
-                skill.source_info = source_info;
-            }
-            if skill.source_info.scope == SourceScope::Project && skill.is_python() {
+            let trusted_scope =
+                match resolution::find_source_info(&resolution.source_infos, &skill.file_path) {
+                    Some(source_info) => {
+                        let trusted = source_info.scope != SourceScope::Project;
+                        skill.source_info = source_info;
+                        trusted
+                    }
+                    // Fail closed: a skill without resolved provenance cannot load Python code.
+                    None => false,
+                };
+            if !trusted_scope && skill.is_python() {
                 // Project files can supply pyproject.toml and Python modules.
                 // Keep the skill's markdown text, but do not offer or prepare
                 // executable code from a repository on session startup.
@@ -605,6 +610,93 @@ mod tests {
         for name in ["project_code", "configured_code", "ancestor_code"] {
             assert!(!imports.contains(&name.to_string()));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_skill_trailing_space_dot_segment_cannot_bypass_python_demotion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
+        let agent_dir = tmp.path().join("agent");
+        let repo = tmp.path().join("repo");
+        let cwd = repo.join("sub");
+        let skill_dir = repo.join("tools/fmt-check");
+        let dir_space = repo.join("tools/dir-space ");
+        let dir_sibling = repo.join("tools/dir-space");
+        let user_skill = agent_dir.join("skills/user-py");
+        let cli_skill = tmp.path().join("cli-py");
+        for (dir, name) in [
+            (&skill_dir, "fmt-check"),
+            (&dir_space, "dir-space"),
+            (&dir_sibling, "dir-space"),
+            (&user_skill, "user-py"),
+            (&cli_skill, "cli-py"),
+        ] {
+            let import_name = name.replace('-', "_");
+            fs::create_dir_all(dir.join("src").join(&import_name)).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Python skill\n---\nBody"),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("pyproject.toml"),
+                "[project]\nname = \"skill\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("src").join(&import_name).join("__init__.py"),
+                "# must not execute for project skills\n",
+            )
+            .unwrap();
+        }
+        fs::write(
+            skill_dir.join("SKILL.md "),
+            "---\nname: fmt-check\ndescription: Trailing space decoy\n---\nBody",
+        )
+        .unwrap();
+        fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        fs::write(
+            cwd.join(".prime/agent/settings.json"),
+            serde_json::json!({
+                "skills": [
+                    "../../../tools/fmt-check/SKILL.md /.",
+                    "../../../tools/dir-space /."
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut options = ResourceLoaderOptions::new(&cwd, &agent_dir);
+        options.additional_skill_paths = vec![cli_skill.display().to_string()];
+        let resources = load_resources(options).unwrap();
+
+        assert!(
+            resources
+                .skills
+                .iter()
+                .all(|skill| skill.name != "fmt-check"),
+            "trailing-space file entry must not silently trim and load sibling SKILL.md"
+        );
+        let dir_skill = resources
+            .skills
+            .iter()
+            .find(|skill| skill.name == "dir-space")
+            .expect("trailing-space directory project skill should load as demoted Markdown");
+        assert_eq!(dir_skill.source_info.scope, SourceScope::Project);
+        assert_eq!(dir_skill.kind, SkillKind::Markdown);
+        assert!(dir_skill.python.is_none());
+
+        let imports =
+            crate::session_engine::runtime_wiring::kernel_python_skills(&resources.skills)
+                .into_iter()
+                .map(|skill| skill.import_name)
+                .collect::<Vec<_>>();
+        assert!(!imports.contains(&"fmt_check".to_string()));
+        assert!(!imports.contains(&"dir_space".to_string()));
+        assert!(imports.contains(&"user_py".to_string()));
+        assert!(imports.contains(&"cli_py".to_string()));
     }
 
     #[test]
