@@ -55,11 +55,18 @@ impl SessionUi {
             return;
         };
         let notes = self.update_notes.clone();
-        self.update_in_flight = true;
-        self.note(
-            "Updating — downloading and installing the latest build…",
-            view,
-        );
+        if view
+            .transition_update_progress(crate::update_progress::UpdateProgressEvent::Start)
+            .is_err()
+        {
+            self.note_as(
+                "An update is already running; its outcome lands here when it finishes.",
+                StatusKind::Warning,
+                view,
+            );
+            return;
+        }
+        self.dirty = true;
         tokio::spawn(async move {
             let outcome = update.0.run_update().await;
             let _ = notes.send(outcome);
@@ -68,18 +75,28 @@ impl SessionUi {
 
     /// The landed outcome: the success row names the new build (restart runs
     /// it), else the error row carries the installer's failure.
-    pub(crate) fn apply_update_note(&mut self, outcome: UpdateNote, view: &mut AgentView) {
-        self.update_in_flight = false;
+    pub(crate) fn apply_update_note(
+        &mut self,
+        outcome: UpdateNote,
+        view: &mut AgentView,
+    ) -> Result<()> {
+        let transition = view.transition_update_progress(
+            crate::update_progress::UpdateProgressEvent::Outcome(outcome),
+        )?;
+        self.dirty |= transition.changed;
+        if let Some(outcome) = transition.settled {
+            self.emit_update_note(outcome, view);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn emit_update_note(&mut self, outcome: UpdateNote, view: &mut AgentView) {
         match outcome {
-            Ok(version) => {
-                self.note(
-                    &format!("updated to {version} — restart prime-agent to run it"),
-                    view,
-                );
-            }
-            Err(message) => {
-                self.error_row(&message, view);
-            }
+            Ok(version) => self.note(
+                &format!("Updated to {version} — restart prime-agent to run it"),
+                view,
+            ),
+            Err(message) => self.error_row(&message, view),
         }
     }
 

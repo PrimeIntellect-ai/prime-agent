@@ -124,6 +124,7 @@ pub struct AgentView {
     /// Bumped on every `compaction_start`: a backgrounded abort outcome
     /// addresses the exact loader it was sent for.
     pub compaction_generation: u64,
+    pub(crate) update_progress: crate::update_progress::UpdateProgress,
     /// Animation frame for spinners and the working icon.
     pub pulse_frame: usize,
     /// When the current working loader started (elapsed label).
@@ -246,6 +247,15 @@ fn chunk_selection(
 }
 
 impl AgentView {
+    pub(crate) fn transition_update_progress(
+        &mut self,
+        event: crate::update_progress::UpdateProgressEvent,
+    ) -> anyhow::Result<crate::update_progress::UpdateProgressTransition> {
+        let transition = self.update_progress.clone().transition(event)?;
+        self.update_progress = transition.next.clone();
+        Ok(transition)
+    }
+
     /// Agent messages, tool calls, bash executions, and shell completions
     /// render flush against each other.
     pub(super) fn is_compact_neighbor(entry: &ChatEntry) -> bool {
@@ -408,6 +418,7 @@ impl AgentView {
             working: None,
             compaction: None,
             compaction_generation: 0,
+            update_progress: crate::update_progress::UpdateProgress::Idle,
             pulse_frame: 0,
             working_since: None,
             retry: None,

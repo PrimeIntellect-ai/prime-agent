@@ -6,6 +6,7 @@ use super::{
     RetryState, RunEvent, RunState, SessionUi, StatusKind, ToolResultView, TurnUpdate, Value,
 };
 use crate::interactive::reconnect::{ConnectionEffect, ConnectionEvent};
+use tokio::sync::mpsc;
 
 /// One backgrounded compaction-abort outcome: a failed abort surfaces as
 /// the transcript note and clears the stuck compaction loader locally.
@@ -18,14 +19,79 @@ pub(crate) struct CompactionAbortNote {
 }
 
 impl SessionUi {
+    pub(crate) async fn after_client_events(&mut self, view: &mut AgentView, was_active: bool) {
+        let compaction_settled = std::mem::take(&mut self.compaction_settled);
+        if compaction_settled || (was_active && !self.run_busy()) {
+            self.refresh_stats().await;
+            self.rebuild_tray(view);
+        }
+        if let Some(current) = self.pending_rebind.take() {
+            match self
+                .attach_session(&current, crate::session_ui::DockFold::FirstFrame)
+                .await
+            {
+                Ok(()) => self.rebuild_view(view, &crate::session_ui::RebuildKind::Rebind),
+                Err(error) => self.note(&format!("session rebind failed: {error:#}"), view),
+            }
+        }
+    }
+
+    pub(crate) async fn apply_queued_update_outcome(
+        &mut self,
+        events: &mut Option<mpsc::UnboundedReceiver<DaemonClientEvent>>,
+        view: &mut AgentView,
+        was_active: bool,
+        outcome: super::UpdateNote,
+    ) -> Result<()> {
+        let mut was_active = was_active;
+        loop {
+            while let Some(Ok(event)) = events.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
+                self.apply_client_event(event, view);
+            }
+            if !(self.compaction_settled
+                || (was_active && !self.run_busy())
+                || self.pending_rebind.is_some())
+            {
+                break;
+            }
+            self.after_client_events(view, was_active).await;
+            was_active = self.run_busy();
+        }
+        self.apply_update_note(outcome, view)
+    }
+
     /// Apply one connection event and show its row; the effect tells the run loop what to do next.
     pub(crate) fn connection_event(
         &mut self,
         event: ConnectionEvent,
         view: &mut AgentView,
     ) -> ConnectionEffect {
+        let update_notice = matches!(&event, ConnectionEvent::UpdateNotice);
+        let update_tick = matches!(
+            &event,
+            ConnectionEvent::Tick | ConnectionEvent::AttemptLanded
+        );
+        let update_recovery = self.connection.update_recovering();
         let before = std::mem::discriminant(&self.connection);
         let effect = self.connection.on(event);
+        if update_notice {
+            self.transition_update_progress(
+                view,
+                crate::update_progress::UpdateProgressEvent::DaemonClosing,
+            );
+        } else if update_tick && update_recovery {
+            match &effect {
+                ConnectionEffect::Connect { .. } => self.transition_update_progress(
+                    view,
+                    crate::update_progress::UpdateProgressEvent::Reconnecting,
+                ),
+                ConnectionEffect::Exit { .. } => self.transition_update_progress(
+                    view,
+                    crate::update_progress::UpdateProgressEvent::RecoveryExpired,
+                ),
+                _ => {}
+            }
+        }
         match &effect {
             ConnectionEffect::Note(text) | ConnectionEffect::Exit { note: text, .. } => {
                 self.note(text, view);
@@ -51,6 +117,20 @@ impl SessionUi {
             self.dirty = true;
         }
         effect
+    }
+
+    fn transition_update_progress(
+        &mut self,
+        view: &mut AgentView,
+        event: crate::update_progress::UpdateProgressEvent,
+    ) {
+        let transition = view
+            .transition_update_progress(event)
+            .expect("the update progress event must be legal for its current state");
+        self.dirty |= transition.changed;
+        if let Some(outcome) = transition.settled {
+            self.emit_update_note(outcome, view);
+        }
     }
 
     /// Abort the active turn off the UI loop: with the schema-29 capability the daemon aborts the
@@ -319,31 +399,7 @@ impl SessionUi {
                 }
             }
             DaemonClientEvent::DaemonClosing { reason, update } => {
-                if let Some(update) = update {
-                    // Spec §10: reattach is the default end state. The banner carries the
-                    // resume contract; the interactive run's reconnect loop drives the rest.
-                    let names = update
-                        .sessions
-                        .iter()
-                        .map(|row| {
-                            row.get("name")
-                                .and_then(|value| value.as_str())
-                                .filter(|name| !name.is_empty())
-                                .unwrap_or_else(|| {
-                                    row.get("sessionId")
-                                        .and_then(|value| value.as_str())
-                                        .unwrap_or_default()
-                                })
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    view.push_entry(crate::chat::ChatEntry::Status {
-                        text: format!(
-                            "Prime Agent is updating — restarting the daemon. {} will resume automatically.",
-                            if names.is_empty() { "Your session".to_string() } else { names }
-                        ),
-                        kind: crate::chat::StatusKind::Info,
-                    });
+                if update.is_some() {
                     self.connection_event(ConnectionEvent::UpdateNotice, view);
                 } else {
                     self.note(&format!("the daemon is shutting down ({reason})"), view);

@@ -8,7 +8,97 @@ use std::fs::File;
 #[cfg(unix)]
 use std::io;
 #[cfg(unix)]
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+/// Owns the saved fd 2 while a terminal surface silences writes to it.
+#[cfg(unix)]
+pub struct StderrIsolation {
+    original: Option<OwnedFd>,
+}
+
+#[cfg(unix)]
+impl StderrIsolation {
+    /// Save fd 2 with close-on-exec and redirect it to `/dev/null`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when fd 2 cannot be duplicated or redirected.
+    pub fn acquire() -> io::Result<Self> {
+        let original = duplicate_stderr()?;
+        let null = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open("/dev/null")?;
+        dup2_retry(null.as_raw_fd(), libc::STDERR_FILENO)?;
+        Ok(Self {
+            original: Some(original),
+        })
+    }
+
+    /// Restore fd 2 and close the saved descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when fd 2 cannot be restored; the saved descriptor remains open for retry.
+    pub fn release(&mut self) -> io::Result<()> {
+        let Some(original) = self.original.as_ref() else {
+            return Ok(());
+        };
+        dup2_retry(original.as_raw_fd(), libc::STDERR_FILENO)?;
+        self.original.take();
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StderrIsolation {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+#[cfg(unix)]
+fn duplicate_stderr() -> io::Result<OwnedFd> {
+    loop {
+        let fd = unsafe {
+            // SAFETY: the command duplicates the process stderr descriptor and sets CLOEXEC atomically.
+            libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 3)
+        };
+        if fd >= 0 {
+            return Ok(unsafe {
+                // SAFETY: successful fcntl returned a newly owned descriptor.
+                OwnedFd::from_raw_fd(fd)
+            });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn dup2_retry(
+    old_fd: std::os::unix::io::RawFd,
+    new_fd: std::os::unix::io::RawFd,
+) -> io::Result<()> {
+    loop {
+        let result = unsafe {
+            // SAFETY: both descriptors are valid process descriptors owned by this guard or its local file.
+            libc::dup2(old_fd, new_fd)
+        };
+        if result >= 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 /// The classic control characters `stty sane` restores (Linux defaults); a poisoned tty may carry
 /// zeroes here, and canonical editing depends on them.
@@ -156,6 +246,88 @@ pub fn ensure_cooked_tty() -> TtyCooked {
 #[must_use]
 pub fn ensure_cooked_tty() -> TtyCooked {
     TtyCooked::Unavailable
+}
+
+#[cfg(all(test, unix))]
+mod stderr_isolation_tests {
+    use super::StderrIsolation;
+    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
+    use std::process::{Command, Stdio};
+
+    const CHILD_ENV: &str = "PA_TYPES_STDERR_ISOLATION_CHILD";
+    const TEST_PATH: &str =
+        "platform::terminal::stderr_isolation_tests::stderr_isolation_lifecycle";
+
+    fn write_stderr(text: &[u8]) {
+        std::io::stderr()
+            .lock()
+            .write_all(text)
+            .expect("write isolated stderr probe");
+    }
+
+    #[test]
+    fn stderr_isolation_lifecycle() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            write_stderr(b"before|");
+            let mut isolation = StderrIsolation::acquire().expect("isolate child stderr");
+            let saved = isolation
+                .original
+                .as_ref()
+                .expect("saved stderr")
+                .as_raw_fd();
+            let flags = unsafe {
+                // SAFETY: the saved descriptor is owned by the live isolation guard.
+                libc::fcntl(saved, libc::F_GETFD)
+            };
+            assert!(flags >= 0);
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
+            write_stderr(b"hidden|");
+            isolation.release().expect("release child stderr");
+            isolation.release().expect("release is idempotent");
+            assert_eq!(
+                unsafe {
+                    // SAFETY: release closed the saved descriptor; fcntl only checks its state.
+                    libc::fcntl(saved, libc::F_GETFD)
+                },
+                -1
+            );
+            write_stderr(b"released|");
+            {
+                let _drop_restores = StderrIsolation::acquire().expect("isolate for drop");
+                write_stderr(b"hidden-drop|");
+            }
+            write_stderr(b"after|");
+
+            let saved = unsafe {
+                // SAFETY: this duplicate temporarily preserves stderr while the child tests a closed fd 2.
+                libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 3)
+            };
+            assert!(saved >= 0);
+            assert_eq!(unsafe { libc::close(libc::STDERR_FILENO) }, 0);
+            assert!(StderrIsolation::acquire().is_err());
+            assert_eq!(
+                unsafe { libc::dup2(saved, libc::STDERR_FILENO) },
+                libc::STDERR_FILENO
+            );
+            assert_eq!(unsafe { libc::close(saved) }, 0);
+            write_stderr(b"failed-acquire|");
+            return;
+        }
+
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", TEST_PATH, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run stderr guard in isolated child");
+        assert!(
+            output.status.success(),
+            "isolated child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stderr, b"before|released|after|failed-acquire|");
+    }
 }
 
 #[cfg(all(test, unix))]
