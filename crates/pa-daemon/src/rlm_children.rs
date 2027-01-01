@@ -975,6 +975,70 @@ impl SupervisorChildSessions {
         identities
     }
 
+    /// Release a direct non-refine child's held mid-turn `[task from parent]` kickoff
+    /// prompt and wait until the kickoff is admitted, so `agent_message.send` never
+    /// arrives before the child's task prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the child's kickoff prompt was not admitted before the
+    /// admission deadline or the child stopped before admission.
+    pub async fn ensure_child_kickoff_admitted(&self, target: &str) -> Result<()> {
+        let children = self.inner.children.lock().await.clone();
+        let mut matched: Option<Arc<Mutex<ChildRecord>>> = None;
+        for record in &children {
+            let guard = record.lock().await;
+            if guard.matches(target) {
+                matched = Some(Arc::clone(record));
+                break;
+            }
+        }
+        if matched.is_none() && !children.is_empty() {
+            if let Some(peers) = self.inner.child_roster_rows(&children).await {
+                if let Some(live) = peers
+                    .iter()
+                    .find(|row| row.get("activeSessionId").and_then(Value::as_str) == Some(target))
+                {
+                    let live_child_id = live.get("rlmChildId").and_then(Value::as_str);
+                    let live_session_id = live.get("sessionId").and_then(Value::as_str);
+                    for record in &children {
+                        let guard = record.lock().await;
+                        if live_child_id.is_some_and(|id| guard.rlm_child_id == id)
+                            || live_session_id
+                                .is_some_and(|id| guard.session_id.as_deref() == Some(id))
+                        {
+                            matched = Some(Arc::clone(record));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(record) = matched else {
+            return Ok(());
+        };
+        let needs_wait = {
+            let mut guard = record.lock().await;
+            if guard.refine_child || guard.run.prompt_admitted() {
+                false
+            } else {
+                guard.run.apply(RunEvent::ReleasePrompt);
+                true
+            }
+        };
+        if !needs_wait {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        if !host::wait_for_prompt_state(&record, host::PromptWait::Admission, Some(deadline)).await
+        {
+            anyhow::bail!(
+                "Child kickoff prompt for target \"{target}\" was not admitted before delivering agent_message"
+            );
+        }
+        Ok(())
+    }
+
     /// Release a refine child's held task prompt: its parent calls this once
     /// the child's flight is recorded, so the child's settle always finds it.
     pub async fn release_child_prompt(&self, rlm_child_id: &str) {

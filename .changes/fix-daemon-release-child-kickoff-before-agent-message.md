@@ -1,0 +1,1 @@
+- Release any held mid-turn `[task from parent]` kickoff prompt and wait for its admission (`SupervisorChildSessions::ensure_child_kickoff_admitted`) before delivering an `agent_message.send` to that direct child.
