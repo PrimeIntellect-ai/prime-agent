@@ -306,8 +306,10 @@ pub(crate) fn draw(
     // are overwritten; force a full redraw inside this sync bracket when
     // footprints move or disappear so old pixels are wiped before repaint.
     let clear_result = if view.image_protocol == crate::terminal_image::ImageProtocol::ITerm2
-        && !view.last_painted_placements.is_empty()
-        && view.last_painted_placements != current_placements
+        && view
+            .last_painted_placements
+            .iter()
+            .any(|prev| !current_placements.contains(prev))
     {
         terminal.clear()
     } else {
