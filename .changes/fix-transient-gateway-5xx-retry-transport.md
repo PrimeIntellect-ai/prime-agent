@@ -1,0 +1,1 @@
+- Increase the default provider retry policy `max_retries` from `3` to `5` (spanning ~62s across 2s/4s/8s/16s/32s backoff) and classify transient gateway/edge HTTP 5xx statuses (`502`, `503`, `504`, `520`–`526`, `529`) as `model_transport` (`retryable: true`) at the ACP boundary while keeping `500`, `4xx`, and context-limit errors non-transport.

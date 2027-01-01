@@ -25,7 +25,7 @@ pub const UNBOUNDED_BACKOFF_MS: u64 = u64::MAX;
 /// Default policy (also the settings defaults).
 pub const DEFAULT_PROVIDER_RETRY_POLICY: ProviderRetryPolicy = ProviderRetryPolicy {
     enabled: true,
-    max_retries: 3,
+    max_retries: 5,
     base_delay_ms: 2000,
     max_retry_delay_ms: 60000,
     max_delay_ms: UNBOUNDED_BACKOFF_MS,
