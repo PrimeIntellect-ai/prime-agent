@@ -1240,3 +1240,421 @@ fn mermaid_mode_wire_names_round_trip() {
         MermaidMode::Streaming
     );
 }
+
+// ---- Standalone Markdown image blocks (assistant text only) ----
+
+fn tiny_png_bytes(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    bytes.extend_from_slice(&[0, 0, 0, 13]);
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    bytes
+}
+
+fn write_tiny_png(path: &std::path::Path, width: u32, height: u32) {
+    std::fs::write(path, tiny_png_bytes(width, height)).expect("png");
+}
+
+fn assistant_text(text: &str) -> AssistantMessage {
+    AssistantMessage {
+        blocks: vec![MessageBlock::Text(text.to_string())],
+        has_tool_calls: false,
+        streaming: false,
+        error: None,
+        aborted: false,
+        ..Default::default()
+    }
+}
+
+fn render_with_cwd(
+    message: &AssistantMessage,
+    cwd: &std::path::Path,
+    width: usize,
+    show_images: bool,
+) -> (Vec<Line>, usize) {
+    render_with_protocol(
+        message,
+        cwd,
+        width,
+        show_images,
+        crate::terminal_image::ImageProtocol::None,
+        (10, 20),
+    )
+}
+
+fn render_with_protocol(
+    message: &AssistantMessage,
+    cwd: &std::path::Path,
+    width: usize,
+    show_images: bool,
+    image_protocol: crate::terminal_image::ImageProtocol,
+    image_cell_px: (u16, u16),
+) -> (Vec<Line>, usize) {
+    render_with_protocol_cap(
+        message,
+        cwd,
+        width,
+        show_images,
+        image_protocol,
+        image_cell_px,
+        20,
+    )
+}
+
+fn render_with_protocol_cap(
+    message: &AssistantMessage,
+    cwd: &std::path::Path,
+    width: usize,
+    show_images: bool,
+    image_protocol: crate::terminal_image::ImageProtocol,
+    image_cell_px: (u16, u16),
+    image_max_rows: u16,
+) -> (Vec<Line>, usize) {
+    let mut md = crate::markdown::MarkdownStyle::from_theme(&theme());
+    md.code_block_indent = "  ".to_string();
+    md.link_base_url = url::Url::from_directory_path(cwd).ok();
+    md.show_images = show_images;
+    md.image_protocol = Some(image_protocol);
+    md.image_cell_px = image_cell_px;
+    md.image_max_rows = image_max_rows;
+    md.enable_image_blocks = true;
+    let mut cache = crate::markdown::MarkdownBlockCache::default();
+    let rows = crate::chat::render_assistant_with_style(
+        message,
+        Detail::Details,
+        &theme(),
+        &md,
+        width,
+        false,
+        &mut cache,
+        false,
+        None,
+    );
+    let count = assistant_row_count(
+        message,
+        Detail::Details,
+        &theme(),
+        "  ",
+        width,
+        false,
+        show_images,
+        image_protocol,
+        image_cell_px,
+        image_max_rows,
+        url::Url::from_directory_path(cwd).ok().as_ref(),
+        &cache,
+        false,
+        None,
+    );
+    (rows, count)
+}
+
+#[test]
+fn standalone_markdown_image_renders_metadata_row_and_matches_geometry() {
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loss.png");
+    write_tiny_png(&path, 128, 64);
+    let message = assistant_text(&format!(
+        "See the plot below.\n\n![Loss curve]({})",
+        path.display()
+    ));
+    let (rows, count) = render_with_cwd(&message, dir.path(), 80, true);
+    assert_eq!(rows.len(), count, "paint/count row-parity");
+    let text: Vec<String> = rows
+        .iter()
+        .map(|row| row.iter().map(|s| s.content.as_str()).collect())
+        .collect();
+    assert!(
+        text.iter()
+            .any(|r| r.contains("[image/png \u{b7} 128\u{d7}64]")),
+        "metadata row missing in {text:?}"
+    );
+}
+
+#[test]
+fn relative_path_and_file_url_resolve_against_the_view_cwd() {
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plot.png");
+    write_tiny_png(&path, 32, 24);
+
+    let relative = assistant_text("![plot](plot.png)");
+    let (rows, count) = render_with_cwd(&relative, dir.path(), 80, true);
+    assert_eq!(rows.len(), count);
+    let text: String = rows
+        .iter()
+        .flat_map(|row| row.iter().map(|s| s.content.as_str()))
+        .collect();
+    assert!(
+        text.contains("[image/png \u{b7} 32\u{d7}24]"),
+        "relative: {text}"
+    );
+
+    let file_url = assistant_text(&format!("![plot](file://{})", path.display()));
+    let (rows, count) = render_with_cwd(&file_url, dir.path(), 80, true);
+    assert_eq!(rows.len(), count);
+    let text: String = rows
+        .iter()
+        .flat_map(|row| row.iter().map(|s| s.content.as_str()))
+        .collect();
+    assert!(
+        text.contains("[image/png \u{b7} 32\u{d7}24]"),
+        "file://: {text}"
+    );
+}
+
+#[test]
+fn show_images_off_falls_back_to_image_placeholder() {
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loss.png");
+    write_tiny_png(&path, 128, 64);
+    let message = assistant_text(&format!("![Loss curve]({})", path.display()));
+    let (rows, count) = render_with_cwd(&message, dir.path(), 80, false);
+    assert_eq!(rows.len(), count);
+    let text: String = rows
+        .iter()
+        .flat_map(|row| row.iter().map(|s| s.content.as_str()))
+        .collect();
+    assert!(
+        text.contains("[Image: Loss curve (loss.png)]"),
+        "fallback: {text}"
+    );
+}
+
+#[test]
+fn missing_non_image_and_remote_targets_fall_back_without_metadata_row() {
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let text_path = dir.path().join("notes.png");
+    std::fs::write(&text_path, b"not actually an image").unwrap();
+
+    for case in [
+        format!(
+            "![missing]({})",
+            dir.path().join("does_not_exist.png").display()
+        ),
+        format!("![text]({})", text_path.display()),
+        "![remote](https://example.com/x.png)".to_string(),
+    ] {
+        let msg = assistant_text(&case);
+        let (rows, count) = render_with_cwd(&msg, dir.path(), 80, true);
+        assert_eq!(rows.len(), count, "row-count parity for {case}");
+        let text: String = rows
+            .iter()
+            .flat_map(|row| row.iter().map(|s| s.content.as_str()))
+            .collect();
+        assert!(
+            !text.contains("\u{d7}"),
+            "no WxH metadata in fallback: {case} -> {text}"
+        );
+    }
+}
+
+#[test]
+fn thinking_blocks_and_user_messages_never_render_image_placeholders() {
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loss.png");
+    write_tiny_png(&path, 64, 32);
+
+    let thinking = AssistantMessage {
+        blocks: vec![MessageBlock::Thinking(format!(
+            "![Loss curve]({})",
+            path.display()
+        ))],
+        has_tool_calls: false,
+        streaming: false,
+        error: None,
+        aborted: false,
+        ..Default::default()
+    };
+    let (rows, count) = render_with_cwd(&thinking, dir.path(), 80, true);
+    assert_eq!(rows.len(), count);
+    let text: String = rows
+        .iter()
+        .flat_map(|row| row.iter().map(|s| s.content.as_str()))
+        .collect();
+    assert!(
+        !text.contains("[image/png"),
+        "thinking placeholder leaked: {text}"
+    );
+    assert!(
+        text.contains("Loss curve"),
+        "thinking still shows alt text: {text}"
+    );
+
+    let user_text = format!("![Loss curve]({})", path.display());
+    let mut user_md = crate::markdown::MarkdownStyle::from_theme(&theme());
+    user_md.link_base_url = url::Url::from_directory_path(dir.path()).ok();
+    user_md.show_images = true;
+    // No `enable_image_blocks = true` on user path: the user block
+    // helper never sets it.
+    let user_rows = crate::chat::render_user_block(&user_text, &theme(), "  ", 80);
+    let utext: String = user_rows
+        .iter()
+        .flat_map(|row| row.iter().map(|s| s.content.as_str()))
+        .collect();
+    assert!(
+        !utext.contains("[image/png"),
+        "user placeholder leaked: {utext}"
+    );
+}
+
+#[test]
+fn image_cache_refreshes_when_the_file_is_overwritten_in_place() {
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loss.png");
+    write_tiny_png(&path, 100, 50);
+    let message = assistant_text(&format!("![plot]({})", path.display()));
+    let (rows, _) = render_with_cwd(&message, dir.path(), 80, true);
+    let text: String = rows
+        .iter()
+        .flat_map(|row| row.iter().map(|s| s.content.as_str()))
+        .collect();
+    assert!(text.contains("100\u{d7}50"), "initial dims: {text}");
+
+    write_tiny_png(&path, 300, 200);
+    // Bump mtime into the future so the (len, mtime) cache key strictly
+    // advances on filesystems with second-granular timestamps — no sleep.
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|f| {
+            f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        })
+        .expect("set_modified");
+    let (rows, _) = render_with_cwd(&message, dir.path(), 80, true);
+    let text: String = rows
+        .iter()
+        .flat_map(|row| row.iter().map(|s| s.content.as_str()))
+        .collect();
+    assert!(text.contains("300\u{d7}200"), "refreshed dims: {text}");
+}
+
+#[test]
+fn fullscreen_image_fallback_still_renders_the_same_metadata_row() {
+    // The port is already fallback-only for the image surface, so the
+    // metadata row renders identically whether the guard is active.
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loss.png");
+    write_tiny_png(&path, 48, 24);
+    let message = assistant_text(&format!("![plot]({})", path.display()));
+    let (rows, count) = render_with_cwd(&message, dir.path(), 80, true);
+    assert_eq!(rows.len(), count);
+    let active_rows = crate::image_component::with_fullscreen_image_fallback(|| {
+        render_with_cwd(&message, dir.path(), 80, true).0
+    });
+    assert_eq!(rows, active_rows);
+}
+
+#[test]
+fn pixel_mode_reserves_blank_rows_plus_caption_and_matches_row_count() {
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plot.png");
+    write_tiny_png(&path, 1280, 720);
+    let message = assistant_text(&format!("![Loss curve]({})", path.display()));
+    let (rows, count) = render_with_protocol(
+        &message,
+        dir.path(),
+        80,
+        true,
+        crate::terminal_image::ImageProtocol::Kitty,
+        (10, 20),
+    );
+    assert_eq!(
+        rows.len(),
+        count,
+        "render rows match counted rows in pixel mode"
+    );
+    // Expect at least a few blank image rows + one caption row + the
+    // standard trailing block separator.
+    let has_marker = rows.iter().any(|row| {
+        row.iter().any(|span| {
+            span.content
+                .contains(crate::terminal_image::PLACEMENT_MARKER_PREFIX)
+        })
+    });
+    assert!(has_marker, "pixel mode emits a placement marker");
+    let text: String = rows
+        .iter()
+        .flat_map(|row| row.iter().map(|s| s.content.as_str()))
+        .collect();
+    assert!(
+        text.contains("Loss curve"),
+        "caption carries the alt text: {text}"
+    );
+    assert!(
+        text.contains("1280\u{d7}720"),
+        "caption carries dims: {text}"
+    );
+}
+
+#[test]
+fn pixel_mode_falls_back_when_the_fullscreen_guard_is_active() {
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plot.png");
+    write_tiny_png(&path, 640, 480);
+    let message = assistant_text(&format!("![plot]({})", path.display()));
+    let plain = crate::image_component::with_fullscreen_image_fallback(|| {
+        render_with_protocol(
+            &message,
+            dir.path(),
+            80,
+            true,
+            crate::terminal_image::ImageProtocol::Kitty,
+            (10, 20),
+        )
+    });
+    let (rows, count) = plain;
+    assert_eq!(rows.len(), count);
+    for row in &rows {
+        for span in row {
+            assert!(
+                !span
+                    .content
+                    .contains(crate::terminal_image::PLACEMENT_MARKER_PREFIX),
+                "guarded render never emits a pixel marker"
+            );
+        }
+    }
+}
+
+#[test]
+fn pixel_mode_falls_back_on_unsupported_mime_for_the_active_protocol() {
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("photo.jpg");
+    // A minimal JPEG header the sniffer recognises as `image/jpeg`.
+    let mut bytes = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+    bytes.extend(*b"JFIF\0");
+    bytes.extend(vec![0u8; 64]);
+    std::fs::write(&path, &bytes).unwrap();
+    let message = assistant_text(&format!("![shot]({})", path.display()));
+    let (rows, _) = render_with_protocol(
+        &message,
+        dir.path(),
+        80,
+        true,
+        crate::terminal_image::ImageProtocol::Kitty,
+        (10, 20),
+    );
+    for row in &rows {
+        for span in row {
+            assert!(
+                !span
+                    .content
+                    .contains(crate::terminal_image::PLACEMENT_MARKER_PREFIX),
+                "JPEG on Kitty falls back; no marker emitted"
+            );
+        }
+    }
+}

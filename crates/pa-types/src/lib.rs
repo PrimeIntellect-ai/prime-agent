@@ -18,6 +18,7 @@ pub mod platform;
 pub mod session;
 pub mod skill_blocks;
 pub mod slash_commands;
+pub mod terminal_image;
 pub mod themes;
 pub mod time;
 pub mod usage;

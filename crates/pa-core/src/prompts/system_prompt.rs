@@ -121,6 +121,12 @@ pub struct BuildSystemPromptOptions<'a> {
     /// states how readily this session spawns subagents. `None` and
     /// `Some(SubagentEffort::Off)` add no layer at all.
     pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
+    /// Whether the interactive TUI client reported a terminal that
+    /// supports inline image graphics (Kitty/iTerm2). The daemon side
+    /// reads it from the client-env-forwarded `PA_CLIENT_IMAGE_PROTOCOL`
+    /// value; non-interactive callers (`--print`, RPC, ACP, headless,
+    /// and daemons booted from `launchd`) resolve to `false`.
+    pub terminal_supports_images: bool,
 }
 
 /// Build the system prompt (assembled text only).
@@ -314,6 +320,12 @@ fn environment_section(options: &BuildSystemPromptOptions) -> String {
     } else {
         "Image input: this model cannot see images; `attach_image` errors for it.".to_string()
     });
+    if options.settings.get_show_images() && options.terminal_supports_images {
+        lines.push(
+            "Inline images: write a standalone Markdown image line (`![caption](/path/to/image.png)`) in a reply to render a local PNG inline in chat."
+                .to_string(),
+        );
+    }
     lines.join("\n")
 }
 
@@ -551,6 +563,7 @@ mod tests {
                 cell_wait_budget: false,
                 can_spawn: false,
                 subagent_effort: None,
+                terminal_supports_images: true,
             }
         }
     }
@@ -809,6 +822,27 @@ mod tests {
         let prompt = build_system_prompt(&options);
         assert!(prompt.contains("Image input: images are disabled by settings"));
         assert!(!prompt.contains("this model can see images"));
+    }
+
+    #[test]
+    fn inline_images_line_gates_on_show_images_and_terminal_support() {
+        // Both gates open: the line renders without the "other terminals"
+        // hedge (that only mattered when the line leaked into terminals
+        // that did not support images).
+        let mut fixture = Fixture::new();
+        let default_prompt = build_system_prompt(&fixture.options());
+        assert!(default_prompt.contains("Inline images: write a standalone Markdown image line"));
+        assert!(!default_prompt.contains("(other terminals show a metadata line)"));
+        // show_images=false hides the line even on a supporting terminal.
+        fixture.settings.set_show_images(false).unwrap();
+        let hidden_prompt = build_system_prompt(&fixture.options());
+        assert!(!hidden_prompt.contains("Inline images:"));
+        // Re-enable show_images; an unsupported terminal still hides it.
+        fixture.settings.set_show_images(true).unwrap();
+        let mut options = fixture.options();
+        options.terminal_supports_images = false;
+        let unsupported_prompt = build_system_prompt(&options);
+        assert!(!unsupported_prompt.contains("Inline images:"));
     }
 
     #[test]

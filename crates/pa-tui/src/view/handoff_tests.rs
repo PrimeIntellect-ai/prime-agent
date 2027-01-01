@@ -453,3 +453,65 @@ fn a_clicked_card_re_renders_at_the_level_after_the_round_trip() {
         "the next click expands the card"
     );
 }
+
+#[test]
+fn a_changed_image_invalidates_the_handoff_round_trip() {
+    use crate::chat::{AssistantMessage, MessageBlock};
+    use std::io::Write;
+    let write_png = |path: &std::path::Path, width: u32, height: u32| {
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        bytes.extend_from_slice(&[0, 0, 0, 13]);
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let mut file = std::fs::File::create(path).expect("png");
+        file.write_all(&bytes).expect("write png");
+    };
+    let _guard = HANDOFF_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset();
+    crate::markdown::image_block::clear_cache_for_tests();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("plot.png");
+    write_png(&path, 120, 80);
+    let make_entry = || {
+        ChatEntry::Assistant(Box::new(AssistantMessage {
+            blocks: vec![MessageBlock::Text(format!("![plot]({})", path.display()))],
+            ..Default::default()
+        }))
+    };
+
+    let mut left = view();
+    left.chrome.cwd = dir.path().to_string_lossy().into_owned();
+    left.push_entry(make_entry());
+    let _ = left.visible_transcript_window(80, 12);
+    left.stash_layout_handoff("sess", "gen-1", 7);
+
+    // The on-disk image changes while the agents view is open.
+    write_png(&path, 480, 240);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|f| {
+            f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        })
+        .expect("set_modified");
+
+    // The re-entry adopts the handoff, but its first layout refresh
+    // must re-stat the image, detect the change, and invalidate the
+    // stale packed rows — otherwise the old geometry sticks forever.
+    let mut reentry = view();
+    reentry.chrome.cwd = dir.path().to_string_lossy().into_owned();
+    reentry.push_entry(make_entry());
+    reentry.adopt_layout_handoff("sess", "gen-1", 7);
+    ENTRY_RENDERS.with(|count| count.set(0));
+    let _ = reentry.visible_transcript_window(80, 12);
+    assert!(
+        ENTRY_RENDERS.with(std::cell::Cell::get) > 0,
+        "a changed on-disk image re-renders the handed-off entry"
+    );
+    reset();
+}

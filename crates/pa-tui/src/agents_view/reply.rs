@@ -833,9 +833,18 @@ async fn send_reply(
         // The resumed session runs in THIS pane: the create carries the
         // client's Herdr pane identity like every create (a client
         // outside a Herdr pane sends nothing — the wire keeps its shape).
+        // The interactive TUI also forwards its detected inline image
+        // protocol so the resumed session's dynamic prompt gates the
+        // inline-images line on this terminal, not the daemon's.
         let client_env = {
-            let env =
-                pa_types::daemon::herdr_env::collect_client_env(|key| std::env::var(key).ok());
+            let image_protocol = crate::terminal_image::detect_image_protocol().as_env_value();
+            let env = pa_types::daemon::herdr_env::collect_client_env(|key| {
+                if key == pa_types::daemon::herdr_env::PA_CLIENT_IMAGE_PROTOCOL_KEY {
+                    Some(image_protocol.to_string())
+                } else {
+                    std::env::var(key).ok()
+                }
+            });
             (!env.is_empty()).then_some(env)
         };
         let created = client

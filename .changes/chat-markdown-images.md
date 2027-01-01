@@ -1,0 +1,1 @@
+- Render standalone local Markdown images (`![alt](path)`) inline in chat via Kitty graphics (with upload-once GPU caching and atomic row-by-row scroll cropping) and iTerm2 inline images on supported terminals, gated in the dynamic system prompt on actual client terminal support and falling back to a one-line metadata placeholder elsewhere.

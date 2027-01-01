@@ -37,6 +37,9 @@ pub(super) const THINKING_CACHE_TAG: &str = "dim";
 
 pub(super) fn thinking_style(md: &MarkdownStyle, theme: &Theme) -> MarkdownStyle {
     let mut md = md.clone();
+    // Thinking blocks never render inline Markdown images: they fall
+    // back to the normal inline text just like user messages.
+    md.enable_image_blocks = false;
     let dim = theme.fg_style(ThemeColor::Dim);
     // TS `getThinkingMarkdownTheme` replaces `highlightCode` with uniform
     // dim lines: the thinking code blocks never highlight.
@@ -70,9 +73,11 @@ pub(crate) fn user_block_row_count(
     markdown_row_count(&mask.text, width.saturating_sub(4).max(1), &md).max(1) + 2
 }
 
-// Mirrors `render_assistant`'s layout parameters so row counts stay in parity.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "every input the markdown style assembly needs: theme + indent, width, surrounding tool activity, image settings, and the block cache"
+)]
 pub(crate) fn assistant_row_count(
     message: &AssistantMessage,
     detail: Detail,
@@ -80,12 +85,23 @@ pub(crate) fn assistant_row_count(
     code_block_indent: &str,
     width: usize,
     preceded_by_tool_activity: bool,
+    show_images: bool,
+    image_protocol: crate::terminal_image::ImageProtocol,
+    image_cell_px: (u16, u16),
+    image_max_rows: u16,
+    link_base_url: Option<&url::Url>,
     cache: &MarkdownBlockCache,
     show_metadata: bool,
     context_window: Option<u64>,
 ) -> usize {
     let mut md = MarkdownStyle::from_theme(theme);
     code_block_indent.clone_into(&mut md.code_block_indent);
+    md.show_images = show_images;
+    md.image_protocol = Some(image_protocol);
+    md.image_cell_px = image_cell_px;
+    md.image_max_rows = image_max_rows;
+    md.link_base_url = link_base_url.cloned();
+    md.enable_image_blocks = true;
     assistant_row_count_with_style(
         message,
         detail,
@@ -100,10 +116,12 @@ pub(crate) fn assistant_row_count(
 }
 
 /// Count with the owning view's session-local Markdown context (mirrors
-/// `render_assistant_with_style`): the mermaid-mode / streaming state on
-/// `md` drives the same `` ```mermaid `` branching the paint uses.
-// Mirrors `render_assistant_with_style`'s layout parameters so row counts stay in parity.
-#[allow(clippy::too_many_arguments)]
+/// `render_assistant_with_style`): the mermaid-mode / streaming / image state on
+/// `md` drives the same block branching the paint uses.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors render_assistant_with_style layout parameters so row counts stay in parity"
+)]
 pub(crate) fn assistant_row_count_with_style(
     message: &AssistantMessage,
     detail: Detail,

@@ -5,6 +5,7 @@
 
 mod geometry;
 pub(crate) use geometry::{markdown_row_count, markdown_row_count_tagged};
+pub(crate) mod image_block;
 mod inline;
 mod math;
 #[cfg(test)]
@@ -12,6 +13,7 @@ mod tests;
 
 pub use inline::render_inline;
 
+use crate::terminal_image::ImageProtocol;
 use crate::tool_card::highlight::{highlight_bash, highlight_python, SyntaxPalette};
 use crate::width::str_width;
 use crate::{Line, Span};
@@ -69,6 +71,33 @@ pub struct MarkdownStyle {
     /// — the TS no-valid-language fallback, and the quiet thinking theme.
     pub(crate) syntax: Option<SyntaxPalette>,
     pub(crate) link_base_url: Option<url::Url>,
+    /// Mirrors `view.show_images` / the `terminal.showImages` setting:
+    /// controls whether a standalone `![alt](local)` renders its
+    /// metadata placeholder row or falls back to inline text. The outer
+    /// layout cache invalidates on this flag (see `view/layout.rs`'s
+    /// `LayoutOptions`).
+    pub show_images: bool,
+    /// Whether standalone `![alt](target)` paragraphs render as image
+    /// blocks at all; only assistant text blocks opt in, so thinking
+    /// blocks and user messages fall through to the normal inline
+    /// markdown rendering.
+    pub(crate) enable_image_blocks: bool,
+    /// The host terminal's inline image protocol — `Some(Kitty|ITerm2)`
+    /// enables real pixel rendering of an assistant-block image whose
+    /// mime type the protocol supports; `None` (the default) and
+    /// `Some(None)` keep the one-line metadata placeholder, which is
+    /// what headless frames always see.
+    pub(crate) image_protocol: Option<ImageProtocol>,
+    /// Reported pixel size of one terminal cell, used for the image's
+    /// `(cols, rows)` cell footprint; cached per layout pass so the
+    /// render path never re-queries the terminal mid-paint.
+    pub(crate) image_cell_px: (u16, u16),
+    /// Max row height for a pixel-mode image block, bounded by the
+    /// available chat viewport (minus one row for the caption). The
+    /// chat row builder sets this from the window height so a tall
+    /// image on a short terminal shrinks instead of reserving rows
+    /// that `collect_frame_image_placements` would reject.
+    pub(crate) image_max_rows: u16,
     /// The theme behind the style, carried for the chat mermaid renderer
     /// (the block-diagram renderer paints in theme colors). `None`
     /// disables mermaid rendering — safe because the chat assistant-text
@@ -118,6 +147,11 @@ impl MarkdownStyle {
             code_block_indent: "  ".to_string(),
             syntax: Some(SyntaxPalette::from_theme(theme)),
             link_base_url: None,
+            show_images: true,
+            enable_image_blocks: false,
+            image_protocol: None,
+            image_cell_px: (10, 20),
+            image_max_rows: 20,
             theme: Some(theme.clone()),
             mermaid_mode: MermaidMode::Off,
             message_streaming: false,
@@ -234,8 +268,13 @@ fn block_cache_key(
     if index + 1 == blocks.len() {
         return None;
     }
-    let next = blocks.get(index + 1);
     let block = &blocks[index];
+    // Image blocks consult the filesystem on every render; caching would
+    // serve stale metadata after a file is overwritten in place.
+    if matches!(block.kind, BlockKind::MarkdownImage { .. }) {
+        return None;
+    }
+    let next = blocks.get(index + 1);
     let blank_after = [
         geometry::blank_after(next, false),
         geometry::blank_after(next, true),
@@ -310,6 +349,13 @@ enum BlockKind {
     Table {
         header: Vec<String>,
         rows: Vec<Vec<String>>,
+    },
+    /// A standalone Markdown image paragraph (`![alt](target)`): the
+    /// paragraph contains only this line, so the renderer may replace
+    /// it with the inline metadata placeholder.
+    MarkdownImage {
+        alt: String,
+        target: String,
     },
 }
 
@@ -516,6 +562,19 @@ fn parse_blocks_with_starts(text: &str) -> (Vec<Block>, Vec<usize>) {
         }
         let last = para_lines.last_mut().expect("paragraph has a line");
         last.push_str(&last_raw[last_raw.trim_end().len()..]);
+        // A paragraph that is just `![alt](target)` on its own line
+        // is a standalone Markdown image; inline images embedded in
+        // text fall through as normal paragraphs.
+        if para_lines.len() == 1 {
+            if let Some((alt, target)) = image_block::parse_image_line(para_lines[0].trim()) {
+                blocks.push(Block {
+                    kind: BlockKind::MarkdownImage { alt, target },
+                    sep_blank,
+                    lines: para_lines,
+                });
+                continue;
+            }
+        }
         blocks.push(Block {
             kind: BlockKind::Paragraph,
             sep_blank,
@@ -956,7 +1015,94 @@ fn render_block(
                 out.push(Vec::new());
             }
         }
+        BlockKind::MarkdownImage { alt, target } => {
+            if let Some(rows) = image_block_pixel_rows(alt, target, width, style) {
+                out.extend(rows);
+            } else {
+                let raw = block.lines.first().map(String::as_str);
+                let spans = image_block_spans(alt, target, raw, style);
+                wrap_spans(&spans, width, out);
+            }
+            if blank_after(true) {
+                out.push(Vec::new());
+            }
+        }
     }
+}
+
+/// The spans one standalone `![alt](target)` paragraph renders as.
+/// Assistant text blocks opt in (`enable_image_blocks`) and get the
+/// tool-card metadata row for a resolvable local image, or a one-line
+/// `[Image: ...]` fallback otherwise. Every other context (user
+/// messages, thinking blocks, Markdown previews) falls through to the
+/// inline renderer so the paragraph renders exactly as before.
+pub(super) fn image_block_spans(
+    alt: &str,
+    target: &str,
+    raw: Option<&str>,
+    style: &MarkdownStyle,
+) -> Vec<Span> {
+    if !style.enable_image_blocks {
+        if let Some(raw) = raw {
+            return inline::render_inline_tracked(raw, style).0;
+        }
+        return inline::render_inline_tracked(&format!("![{alt}]({target})"), style).0;
+    }
+    let resolved = image_block::resolve_local_image_path(target, style.link_base_url.as_ref())
+        .and_then(|path| image_block::lookup_image(&path));
+    match (style.show_images, resolved) {
+        (true, Some(info)) => image_block::image_metadata_spans(&info, style),
+        (_, info) => image_block::image_fallback_spans(
+            alt,
+            info.as_ref().map(|info| info.filename.as_str()),
+            style,
+        ),
+    }
+}
+
+/// Resolve the standalone `![alt](target)` paragraph to pixel-mode
+/// rows when every gate aligns (assistant block, `show_images` on,
+/// terminal protocol supports the mime type, no fullscreen fallback
+/// guard, resolvable local image). Returns `None` to let the caller
+/// fall back to the inline metadata placeholder.
+pub(crate) fn image_block_pixel_rows(
+    alt: &str,
+    target: &str,
+    content_width: usize,
+    style: &MarkdownStyle,
+) -> Option<Vec<Line>> {
+    if !style.enable_image_blocks {
+        return None;
+    }
+    let info = image_block::resolve_local_image_path(target, style.link_base_url.as_ref())
+        .and_then(|path| image_block::lookup_image(&path))?;
+    if !image_block::pixel_mode_active(style, info.mime_type) {
+        return None;
+    }
+    let placement = image_block::placement_for(&info, style, content_width)?;
+    Some(image_block::pixel_image_rows(&placement, &info, alt, style))
+}
+
+/// Row count for a pixel-mode image block (see
+/// [`image_block_pixel_rows`]). Mirrors the paint path exactly: a
+/// resolved placement counts `rows + 1`; an unresolved image returns
+/// `None` so the caller counts the inline fallback instead.
+pub(crate) fn image_block_pixel_row_count(
+    _alt: &str,
+    target: &str,
+    content_width: usize,
+    style: &MarkdownStyle,
+) -> Option<usize> {
+    if !style.enable_image_blocks {
+        return None;
+    }
+    let info = image_block::resolve_local_image_path(target, style.link_base_url.as_ref())
+        .and_then(|path| image_block::lookup_image(&path))?;
+    if !image_block::pixel_mode_active(style, info.mime_type) {
+        return None;
+    }
+    let placement = image_block::placement_for(&info, style, content_width)?;
+    Some(image_block::pixel_image_row_count(&placement))
 }
 
 /// One wrap token: a run of spaces, or a word run whose pieces may cross span

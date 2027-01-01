@@ -138,6 +138,20 @@ pub struct AgentView {
     /// The `terminal.showImages` setting (default true): image blocks
     /// render metadata rows when set, `[Image: ...]` placeholders otherwise.
     pub show_images: bool,
+    /// The host terminal's inline image protocol — set once by the
+    /// interactive renderer so assistant-block Markdown images paint
+    /// as real pixels instead of a one-line placeholder. Headless and
+    /// scrollback-flush paths keep the `None` default.
+    pub image_protocol: crate::terminal_image::ImageProtocol,
+    /// Reported pixel size of one terminal cell at the current
+    /// window, refreshed once per interactive mount so the pixel
+    /// layout math never queries the TTY mid-paint.
+    pub image_cell_px: (u16, u16),
+    /// Active chat viewport height seen by `visible_transcript_window` before
+    /// `prepare_layout` runs, so frame 1 of a fresh view computes the same
+    /// `image_max_rows()` as a stashed cross-view handoff without clobbering
+    /// `self.window_rows`'s previous-frame height before `lazy.rs` compares it.
+    pub(crate) image_window_rows: usize,
     /// The `showHardwareCursor` setting (TS default false): frame paints
     /// never drag a visible cursor across the pane.
     pub show_hardware_cursor: bool,
@@ -169,6 +183,20 @@ pub struct AgentView {
     /// since the last frame, so a transcript-scale frame pays full layout once per entry/detail.
     entry_layout: Vec<[Option<EntryLayout>; 3]>,
     entry_heights: Vec<[Option<(bool, usize)>; 3]>,
+    /// One per chat entry: the fingerprint of the on-disk images the
+    /// entry's text references (a stable hash of `(path, len, mtime)`
+    /// for every standalone Markdown image line). Entries without
+    /// `![` carry `0`; the layout pass invalidates an entry when this
+    /// fingerprint changes so an image that appeared, disappeared, or
+    /// was overwritten on disk refreshes its cached layout rows.
+    entry_image_fingerprints: Vec<u64>,
+    /// Per-entry "may reference a local image" cache. `true` means the
+    /// next `refresh_image_fingerprints` call stats that entry's image
+    /// references; `false` means a previous pass proved the entry has
+    /// no local image (no `![` syntax, or only remote URLs). Without
+    /// this cache every redraw pays `text.contains("![")` on every
+    /// entry — microseconds per entry for large transcripts.
+    entry_has_image_syntax: Vec<bool>,
     sparse_window: Option<lazy::SparseWindow>,
     sparse_enabled: bool,
     /// The height of the entry an in-place mutation is about to change:
@@ -204,6 +232,20 @@ pub struct AgentView {
     /// The last composed frame's clickable link ranges: the click
     /// dispatch resolves a screen cell to its URL through these.
     pub(crate) frame_links: Vec<crate::hyperlinks::LinkRange>,
+    /// Pixel image placements emitted by the last `render_frame` pass
+    /// that fit cleanly inside the chat viewport (top bar and dock
+    /// excluded). The interactive renderer reads these right after
+    /// `term.draw` to drive its Kitty / iTerm2 placement emission.
+    pub(crate) frame_image_placements: Vec<crate::terminal_image::ScreenImagePlacement>,
+    /// Placements emitted by the LAST paint cycle — the diff base so
+    /// repeated paints with an unchanged image list skip the Kitty /
+    /// iTerm2 escape bytes (the terminal keeps the image visible as
+    /// long as the cells stay blank).
+    pub(crate) last_painted_placements: Vec<crate::terminal_image::ScreenImagePlacement>,
+    /// Upload-once GPU image registry: `(canonical_path, identity)` ->
+    /// Kitty image id (and an LRU eviction queue so the terminal's
+    /// GPU store cannot grow past `KITTY_IMAGE_CACHE_CAPACITY`).
+    pub(crate) kitty_image_cache: crate::terminal_image::KittyImageCache,
     /// In-app mouse text selection state: anchor/head points, the mode,
     /// and the frame snapshot.
     pub(crate) selection: crate::selection::SelectionState,
@@ -425,6 +467,9 @@ impl AgentView {
             overlay: None,
             side_pane: None,
             show_images: true,
+            image_protocol: crate::terminal_image::ImageProtocol::None,
+            image_cell_px: (10, 20),
+            image_window_rows: 0,
             show_hardware_cursor: false,
             splash_suppressed: false,
             older_history_loading: false,
@@ -440,6 +485,8 @@ impl AgentView {
             toasts: crate::toast::Toasts::default(),
             entry_layout: Vec::new(),
             entry_heights: Vec::new(),
+            entry_image_fingerprints: Vec::new(),
+            entry_has_image_syntax: Vec::new(),
             sparse_window: None,
             sparse_enabled: true,
             sparse_entries: std::collections::BTreeSet::new(),
@@ -452,6 +499,9 @@ impl AgentView {
             flushed_frame: Vec::new(),
             frame_rows: 0,
             frame_links: Vec::new(),
+            frame_image_placements: Vec::new(),
+            last_painted_placements: Vec::new(),
+            kitty_image_cache: crate::terminal_image::KittyImageCache::default(),
             selection: crate::selection::SelectionState::default(),
             selection_restyle: restyle::SelectionRestyle::default(),
             sparse_mutation: None,
@@ -469,12 +519,54 @@ impl AgentView {
         self.terminal_rows = rows;
     }
 
+    /// Configure the host terminal's inline image protocol and pixel
+    /// cell size (the interactive renderer sets these once at mount
+    /// and on a resize). Setting the protocol invalidates the layout
+    /// cache so cached rows do not mix fallback and pixel sizes.
+    pub fn set_image_surface(
+        &mut self,
+        protocol: crate::terminal_image::ImageProtocol,
+        cell_px: (u16, u16),
+    ) {
+        if self.image_protocol == protocol && self.image_cell_px == cell_px {
+            return;
+        }
+        // A protocol change invalidates every uploaded id (the new
+        // protocol owns a different image store); drop the cache so
+        // the first paint on the new protocol re-uploads cleanly.
+        if self.image_protocol != protocol {
+            self.kitty_image_cache.clear();
+            self.last_painted_placements.clear();
+        }
+        self.image_protocol = protocol;
+        self.image_cell_px = cell_px;
+        self.invalidate_image_layout();
+    }
+
+    /// Drop cached layout state so the next `prepare_layout` reseeds
+    /// entry rows with the new image geometry: the layout-options
+    /// mismatch there already covers entry heights, markdown caches,
+    /// and sparse bookkeeping.
+    fn invalidate_image_layout(&mut self) {
+        self.layout_options = None;
+    }
+
+    /// The pixel image placements the last `render_frame` recorded —
+    /// whole-image-fits-in-viewport only (the compose pass skips rows
+    /// that would clip over the top bar or editor dock).
+    #[must_use]
+    pub fn frame_image_placements(&self) -> &[crate::terminal_image::ScreenImagePlacement] {
+        &self.frame_image_placements
+    }
+
     /// Append one chat component (no cached layout yet). A paused window
     /// folds the append into its tail bookkeeping, never a geometry resolve.
     pub fn push_entry(&mut self, entry: ChatEntry) {
         self.pending_handoff = None;
         self.chat.push(entry);
         self.entry_layout.push([None, None, None]);
+        self.entry_image_fingerprints.push(0);
+        self.entry_has_image_syntax.push(true);
         self.sparse_note_append();
     }
 
@@ -499,6 +591,8 @@ impl AgentView {
         self.toggled_assistant_meta.remove(&index);
         self.entry_heights.pop();
         self.entry_layout.pop();
+        self.entry_image_fingerprints.pop();
+        self.entry_has_image_syntax.pop();
         self.chat.pop()
     }
 
@@ -695,6 +789,10 @@ impl AgentView {
             range.clone(),
             std::iter::repeat_n([None, None, None], inserted),
         );
+        self.entry_image_fingerprints
+            .splice(range.clone(), std::iter::repeat_n(0, inserted));
+        self.entry_has_image_syntax
+            .splice(range.clone(), std::iter::repeat_n(true, inserted));
         self.chat.splice(range, entries);
     }
 
@@ -721,6 +819,8 @@ impl AgentView {
         self.chat.clear();
         self.entry_layout.clear();
         self.entry_heights.clear();
+        self.entry_image_fingerprints.clear();
+        self.entry_has_image_syntax.clear();
         self.md_caches.borrow_mut().clear();
         self.pending_bash.clear();
         self.older_history_loading = false;
@@ -759,6 +859,11 @@ impl AgentView {
         }
         if let Some(slot) = self.entry_heights.get_mut(index) {
             *slot = [None, None, None];
+        }
+        // The mutated text may have gained a new image reference; the
+        // next refresh must re-check.
+        if let Some(flag) = self.entry_has_image_syntax.get_mut(index) {
+            *flag = true;
         }
         for (offset, entry) in self.chat.iter().enumerate().skip(index + 1) {
             if entry.is_envelope_row() || matches!(entry, ChatEntry::BashExecution(_)) {
@@ -830,6 +935,28 @@ impl AgentView {
     /// least one.
     pub fn page_size(&self) -> usize {
         self.window_rows.saturating_sub(1).max(1)
+    }
+
+    /// The pixel-mode image row cap for this pane: the chat viewport
+    /// height minus one row for the caption, hard-capped at 20.
+    /// Returns 0 when the viewport has not been sized yet (the layout
+    /// pass runs with the inert default); at that point the placement
+    /// helper falls back to the one-line metadata row.
+    #[must_use]
+    pub fn image_max_rows(&self) -> u16 {
+        // Without an active pixel protocol, image blocks always render as
+        // 1-line metadata rows regardless of viewport height; keeping this
+        // layout option constant prevents dock height changes or frame-1
+        // handoff sizing from invalidating cached entry layouts.
+        if self.image_protocol == crate::terminal_image::ImageProtocol::None {
+            return 0;
+        }
+        let rows = if self.image_window_rows > 0 {
+            self.image_window_rows
+        } else {
+            self.window_rows
+        };
+        u16::try_from(rows.saturating_sub(1).min(20)).unwrap_or(u16::MAX)
     }
 
     pub fn is_following(&self) -> bool {

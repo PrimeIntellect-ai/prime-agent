@@ -113,12 +113,21 @@ pub(super) struct TerminalHandoff<'a> {
 
 impl crate::suspend::SuspendTerminal for TerminalHandoff<'_> {
     fn stop(&mut self) -> Result<()> {
+        if self.renderer.is_terminal() {
+            let _ = crate::terminal_image::clear_image_placements(
+                self.view.image_protocol,
+                &mut self.view.kitty_image_cache,
+            );
+            self.view.last_painted_placements.clear();
+        }
         self.renderer
             .suspend_session(|| flush_to_main_screen(self.view))
     }
 
     fn resume(&mut self) -> Result<()> {
-        self.renderer.resume_session()
+        self.renderer.resume_session()?;
+        self.view.last_painted_placements.clear();
+        Ok(())
     }
 }
 
@@ -254,6 +263,13 @@ pub(super) fn finish_renderer(
     view: &mut AgentView,
     mode: crate::surface::TeardownMode,
 ) -> Vec<String> {
+    if renderer.is_terminal() {
+        let _ = crate::terminal_image::clear_image_placements(
+            view.image_protocol,
+            &mut view.kitty_image_cache,
+        );
+        view.last_painted_placements.clear();
+    }
     renderer.finish_session(mode, || flush_to_main_screen(view))
 }
 

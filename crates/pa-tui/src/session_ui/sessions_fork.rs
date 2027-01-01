@@ -598,9 +598,19 @@ pub(super) async fn create_session(
     // process runs with, e.g. inside a Herdr-managed pane) travels on the
     // create ONLY: the session it creates reports for THIS pane, whatever
     // tab the daemon booted in (attach adopts-if-absent instead — never
-    // rebinds).
+    // rebinds). The interactive TUI additionally forwards the detected
+    // inline image protocol under `PA_CLIENT_IMAGE_PROTOCOL` so a daemon
+    // booted from `launchd` or another terminal never leaks its stale
+    // `TERM_PROGRAM` into the session's dynamic prompt.
     let client_env = {
-        let env = pa_types::daemon::herdr_env::collect_client_env(|key| std::env::var(key).ok());
+        let image_protocol = crate::terminal_image::detect_image_protocol().as_env_value();
+        let env = pa_types::daemon::herdr_env::collect_client_env(|key| {
+            if key == pa_types::daemon::herdr_env::PA_CLIENT_IMAGE_PROTOCOL_KEY {
+                Some(image_protocol.to_string())
+            } else {
+                std::env::var(key).ok()
+            }
+        });
         (!env.is_empty()).then_some(env)
     };
     // TS main.ts `launchEnv` (:1092): the client's own environment

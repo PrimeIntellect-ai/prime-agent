@@ -14,6 +14,9 @@ pub(super) type LayoutOptions = (
     bool,
     bool,
     Option<url::Url>,
+    crate::terminal_image::ImageProtocol,
+    (u16, u16),
+    u16,
     crate::markdown::MermaidMode,
     Option<u64>,
 );
@@ -348,6 +351,9 @@ impl AgentView {
             self.show_images,
             crate::image_component::fullscreen_image_fallback_active(),
             url::Url::from_directory_path(&self.chrome.cwd).ok(),
+            self.image_protocol,
+            self.image_cell_px,
+            self.image_max_rows(),
             self.mermaid_mode,
             self.chrome.context.map(|context| context.context_window),
         );
@@ -380,7 +386,103 @@ impl AgentView {
             .resize_with(self.chat.len(), || [None, None, None]);
         self.entry_heights
             .resize(self.chat.len(), [None, None, None]);
+        self.entry_image_fingerprints.resize(self.chat.len(), 0);
+        self.entry_has_image_syntax.resize(self.chat.len(), true);
+        // Seed the handoff BEFORE refreshing fingerprints so a newly
+        // packed entry whose on-disk image changed while the agents
+        // view was open gets invalidated by this frame's refresh —
+        // otherwise the refresh would record the new fingerprint, the
+        // handoff would restore stale rows after it, and every later
+        // frame would see matching fingerprints and never re-render.
         self.seed_pending_handoff();
+        self.refresh_image_fingerprints();
+    }
+
+    /// Recompute per-entry image fingerprints and invalidate any entry
+    /// whose referenced on-disk images changed since the last layout.
+    ///
+    /// Two guards bound the per-redraw cost on large transcripts:
+    ///
+    /// * `show_images == false` skips the scan outright: the metadata-
+    ///   row renderer does not consult the fingerprint, so there is
+    ///   nothing to invalidate.
+    /// * `entry_has_image_syntax[index] == false` marks entries a
+    ///   previous pass proved to carry no local image reference; those
+    ///   skip the `str::contains("![")` + stat work entirely. Without
+    ///   this cache a transcript of long text entries would redo the
+    ///   substring search on every redraw (observed ~2.5 ms for 5000
+    ///   long entries).
+    ///
+    /// A fingerprint change while the viewport is paused
+    /// (`sparse_window.is_some()`) also folds the height delta into
+    /// the sparse window's tail bookkeeping so the paused scroll
+    /// position tracks the new content height. The other mutation
+    /// sites route through `prepare_entry_mutation` /
+    /// `mark_entry_stale`; a disk-side image update has no mutation
+    /// call, so the fold lives here.
+    fn refresh_image_fingerprints(&mut self) {
+        let base = url::Url::from_directory_path(&self.chrome.cwd).ok();
+        let paused = self.sparse_window.is_some() && self.layout_width > 0;
+        let detail_idx = match self.detail {
+            crate::chat::Detail::Overview => 0,
+            crate::chat::Detail::Details => 1,
+            crate::chat::Detail::All => 2,
+        };
+        for index in 0..self.chat.len() {
+            if !self.entry_has_image_syntax[index] {
+                continue;
+            }
+            let Some(entry) = self.chat.get(index) else {
+                continue;
+            };
+            let fresh = entry_image_fingerprint(entry, base.as_ref());
+            if fresh == 0 {
+                // Entries without a resolvable local image stay at
+                // fingerprint 0: mark them known-clean so later
+                // redraws skip the substring + stat work entirely.
+                self.entry_has_image_syntax[index] = false;
+                continue;
+            }
+            if self.entry_image_fingerprints[index] == fresh {
+                continue;
+            }
+            // The cached height reflects the PREVIOUS layout — captured
+            // before the on-disk image changed — so it is the right
+            // base for the sparse-window fold. `count_entry_rows` would
+            // see the freshly-stat'd image in both branches and
+            // measure the same height, producing delta = 0.
+            //
+            // `entry_heights` is only populated by `layout_pass` (the
+            // non-sparse code path); the sparse-window path caches
+            // packed rows in `entry_layout` instead. The fallback
+            // reads the packed row count there.
+            let before = if paused {
+                self.entry_heights
+                    .get(index)
+                    .and_then(|slot| slot[detail_idx])
+                    .or_else(|| {
+                        self.entry_layout.get(index).and_then(|slot| {
+                            slot[detail_idx].as_ref().map(|l| (l.spacing, l.rows.len()))
+                        })
+                    })
+            } else {
+                None
+            };
+            self.entry_image_fingerprints[index] = fresh;
+            if let Some(slot) = self.entry_layout.get_mut(index) {
+                *slot = [None, None, None];
+            }
+            if let Some(slot) = self.entry_heights.get_mut(index) {
+                *slot = [None, None, None];
+            }
+            if let Some((spacing, before)) = before {
+                let after = self.count_entry_rows(index, self.layout_width);
+                if let Some(slot) = self.entry_heights.get_mut(index) {
+                    slot[detail_idx] = Some((spacing, after));
+                }
+                self.sparse_tail_delta(after as isize - before as isize, index);
+            }
+        }
     }
 
     pub(super) fn render_transcript_tail(&self, width: usize) -> Vec<Line> {
@@ -568,4 +670,64 @@ impl AgentView {
             self.handoff_seeds = self.handoff_seeds.saturating_add(1);
         }
     }
+}
+
+/// Compute a stable `u64` fingerprint of the on-disk images one
+/// chat entry's text references. Entries whose text has no `![` return
+/// `0` immediately so the layout pass pays nothing extra for the common
+/// case; entries with image lines hash `(canonical_path, len, mtime)`
+/// for each referenced local image.
+fn entry_image_fingerprint(entry: &ChatEntry, base: Option<&url::Url>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut touched = false;
+    let mut absorb = |text: &str| {
+        if !text.contains("![") {
+            return;
+        }
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let Some((_, target)) = crate::markdown::image_block::parse_image_line(trimmed) else {
+                continue;
+            };
+            let Some(path) = crate::markdown::image_block::resolve_local_image_path(&target, base)
+            else {
+                continue;
+            };
+            touched = true;
+            // Hash the raw target path (not the canonicalised one) so
+            // an entry referencing a missing file still reacts when the
+            // file appears later.
+            path.hash(&mut hasher);
+            match std::fs::metadata(&path) {
+                Ok(meta) => {
+                    1u8.hash(&mut hasher);
+                    if let Ok(canonical) = std::fs::canonicalize(&path) {
+                        canonical.hash(&mut hasher);
+                    }
+                    meta.len().hash(&mut hasher);
+                    if let Ok(mtime) = meta.modified() {
+                        if let Ok(d) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                            d.as_secs().hash(&mut hasher);
+                            d.subsec_nanos().hash(&mut hasher);
+                        }
+                    }
+                }
+                Err(_) => {
+                    0u8.hash(&mut hasher);
+                }
+            }
+        }
+    };
+    if let ChatEntry::Assistant(message) = entry {
+        for block in &message.blocks {
+            if let crate::chat::MessageBlock::Text(text) = block {
+                absorb(text);
+            }
+        }
+    }
+    if !touched {
+        return 0;
+    }
+    hasher.finish()
 }

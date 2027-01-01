@@ -112,7 +112,7 @@ mod stderr_isolation;
 pub mod subagents;
 mod surface;
 mod suspend;
-mod terminal_image;
+pub mod terminal_image;
 pub mod theme;
 pub mod toast;
 pub mod tool_card;

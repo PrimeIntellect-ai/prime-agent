@@ -300,37 +300,68 @@ pub(crate) fn draw(
     // Fullscreen paint brackets the row diff in synchronized output so terminals never display
     // an intermediate, partly scrolled frame; a terminal without mode 2026 support ignores the
     // two escape sequences.
+    let current_placements = view.frame_image_placements().to_vec();
     crossterm::execute!(stdout(), terminal::BeginSynchronizedUpdate)?;
+    // iTerm2 inline images live in cell storage and persist until those cells
+    // are overwritten; force a full redraw inside this sync bracket when
+    // footprints move or disappear so old pixels are wiped before repaint.
+    let clear_result = if view.image_protocol == crate::terminal_image::ImageProtocol::ITerm2
+        && view
+            .last_painted_placements
+            .iter()
+            .any(|prev| !current_placements.contains(prev))
+    {
+        terminal.clear()
+    } else {
+        Ok(())
+    };
     // The hardware cursor is positioned at the focused caret for IME on every frame, but only
     // shown when `showHardwareCursor` is on. ratatui's `set_cursor_position` shows the cursor
     // unconditionally, so it may carry the caret only in the show case — the hidden case would
     // leave the terminal's own cursor visible while later paints drag it across every changed row.
     let show_hardware_cursor = view.show_hardware_cursor;
-    let painted = terminal.draw(|f| {
-        let lines: Vec<ratatui::text::Line<'static>> =
-            frame.iter().map(crate::markdown::to_ratatui_line).collect();
-        f.render_widget(ratatui::text::Text::from(lines), frame_area);
-        if show_hardware_cursor {
-            if let Some((row, col)) = cursor {
-                if row < height && col < width {
-                    f.set_cursor_position(ratatui::layout::Position::new(col as u16, row as u16));
+    let painted = clear_result.and_then(|()| {
+        terminal.draw(|f| {
+            let lines: Vec<ratatui::text::Line<'static>> =
+                frame.iter().map(crate::markdown::to_ratatui_line).collect();
+            f.render_widget(ratatui::text::Text::from(lines), frame_area);
+            if show_hardware_cursor {
+                if let Some((row, col)) = cursor {
+                    if row < height && col < width {
+                        f.set_cursor_position(ratatui::layout::Position::new(
+                            col as u16, row as u16,
+                        ));
+                    }
                 }
             }
-        }
+        })
     });
-    // The hidden case still positions: IME candidates anchor at the caret whether or not it
-    // is visible. The bare MoveTo rides the same sync bracket, after the paint.
-    if !show_hardware_cursor {
-        if let Some((row, col)) = cursor {
-            if row < height && col < width {
-                use crossterm::cursor::MoveTo;
-                crossterm::queue!(stdout(), MoveTo(col as u16, row as u16))?;
-            }
+    // Pixel image placements ride the SAME synchronized-update bracket as the
+    // ratatui text draw: Kitty's `a=d,d=a` clear and the ~65-byte `a=p`
+    // placements land in one atomic frame on `libghostty`/Kitty/Ghostty/WezTerm,
+    // so a fast trackpad scroll never flickers through an intermediate
+    // "text updated, image stale" state.
+    let paint_placements_result = crate::terminal_image::paint_image_placements(
+        view.image_protocol,
+        &mut view.kitty_image_cache,
+        &view.last_painted_placements,
+        &current_placements,
+    );
+    // The hardware-cursor restore rides the SAME sync bracket, AFTER any image
+    // placement moves, so the editor caret and IME composition anchor land at
+    // the input position in the single committed frame regardless of
+    // showHardwareCursor.
+    if let Some((row, col)) = cursor {
+        if row < height && col < width {
+            use crossterm::cursor::MoveTo;
+            crossterm::queue!(stdout(), MoveTo(col as u16, row as u16))?;
         }
     }
     // Always release the terminal's pending update, including on paint errors.
     crossterm::execute!(stdout(), terminal::EndSynchronizedUpdate)?;
     painted?;
+    let painted_placements = paint_placements_result?;
+    view.last_painted_placements = painted_placements;
     if mounting {
         // Mode setup flushes stdout, so it must follow the completed first paint.
         crate::enhanced_keys::enable(&mut stdout())?;

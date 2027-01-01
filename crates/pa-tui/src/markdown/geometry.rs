@@ -151,6 +151,17 @@ pub(crate) fn markdown_row_count_tagged(
                 crate::markdown_table::count_table(header, rows, &block.lines, width, style)
                     + usize::from(blank_after(next, false))
             }
+            BlockKind::MarkdownImage { alt, target } => {
+                let body = super::image_block_pixel_row_count(alt, target, width, style)
+                    .unwrap_or_else(|| {
+                        let raw = block.lines.first().map(String::as_str);
+                        wrapped_span_count(
+                            &super::image_block_spans(alt, target, raw, style),
+                            width,
+                        )
+                    });
+                body + usize::from(blank_after(next, true))
+            }
         };
         total += count;
     }

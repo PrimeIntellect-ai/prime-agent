@@ -291,6 +291,14 @@ async fn run_interactive_surface(
         options.fullscreen_mouse,
         &surface_mounted,
     )?;
+    // The host terminal's image protocol is probed once at mount — a resize later refreshes
+    // the cell pixel size through the same setter. Headless runs never detect a protocol.
+    if renderer.is_terminal() {
+        view.set_image_surface(
+            crate::terminal_image::detect_image_protocol(),
+            crate::terminal_image::terminal_cell_px(),
+        );
+    }
     // The startup chrome paints before the session loads only for a NEW
     // chat (TS `ui.start()` renders the banner once before the session
     // loads): the startup chrome carries the zero dock a fresh session
@@ -585,6 +593,12 @@ async fn run_interactive_surface(
                             // geometry instead of the stale one.
                             if let Ok((_width, height)) = crossterm::terminal::size() {
                                 view.set_terminal_rows(height);
+                            }
+                            if renderer.is_terminal() {
+                                view.set_image_surface(
+                                    view.image_protocol,
+                                    crate::terminal_image::terminal_cell_px(),
+                                );
                             }
                             opening_dirty = true;
                         }
@@ -1146,6 +1160,7 @@ async fn run_interactive_surface(
                                     session.track_suspend_used("failed");
                                     session.error_row(&format!("{error:#}"), &mut view);
                                     renderer.resume_session()?;
+                                    view.last_painted_placements.clear();
                                 }
                             }
                         }
@@ -1262,6 +1277,29 @@ async fn run_interactive_surface(
                         session.stop_selection_auto_scroll();
                         if let Ok((_width, height)) = crossterm::terminal::size() {
                             view.set_terminal_rows(height);
+                        }
+                        if renderer.is_terminal() {
+                            // A resize may change the reported cell pixel size (fonts, Retina
+                            // toggles): refresh it so pixel image geometry stays correct.
+                            view.set_image_surface(
+                                view.image_protocol,
+                                crate::terminal_image::terminal_cell_px(),
+                            );
+                            // Delete any Kitty graphics the terminal is still showing BEFORE
+                            // dropping the painted-placements cache: `paint_image_placements`
+                            // only emits `kitty_delete_all` when the previous list is non-empty,
+                            // so a stat-equal placements vector (including an empty one after a
+                            // resize that leaves no images visible) would otherwise skip the
+                            // delete and leave stale graphics on the new geometry.
+                            let _ = crate::terminal_image::clear_image_placements(
+                                view.image_protocol,
+                                &mut view.kitty_image_cache,
+                            );
+                            // The resize redraw rewrites every cell in the new
+                            // geometry; drop the cached list so the next paint
+                            // re-emits every placement instead of diffing
+                            // against the old coordinate system.
+                            view.last_painted_placements.clear();
                         }
                     }
                     UiInput::WaitIdle { .. } | UiInput::SubmitAndSettle { .. } => {

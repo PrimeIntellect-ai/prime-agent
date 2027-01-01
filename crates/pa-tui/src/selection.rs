@@ -207,12 +207,15 @@ pub(crate) fn highlight_line(line: &Line, from: usize, to: usize) -> Line {
     out
 }
 
-/// Plain text of a rendered row: styling, OSC zone markers, and hyperlinks stripped, spans joined.
+/// Plain text of a rendered row: styling, OSC zone markers,
+/// hyperlinks, and any residual escape sequences (the pixel image
+/// placement APC marker among them) stripped, spans joined.
 fn row_text(line: &[Span]) -> String {
     let mut stripped = line.to_vec();
     crate::osc133::strip(&mut stripped);
     crate::hyperlinks::strip_osc8(&mut stripped);
-    stripped.iter().map(|s| s.content.as_str()).collect()
+    let joined: String = stripped.iter().map(|s| s.content.as_str()).collect();
+    crate::ansi::strip_ansi(&joined)
 }
 
 /// Slice plain text by visible column (the text counterpart of
@@ -782,8 +785,8 @@ impl AgentView {
                 .unwrap_or_default();
             return Some((line, text));
         }
-        let sparse = crate::image_component::with_fullscreen_image_fallback(|| {
-            self.sparse_selection_rows(line, 1)
+        let sparse = self.with_image_mode(|view| {
+            view.sparse_selection_rows(line, 1)
                 .and_then(|rows| rows.into_iter().next())
         });
         if let Some(row) = sparse {
@@ -791,9 +794,9 @@ impl AgentView {
         }
         self.resolve_sparse_geometry();
         let resolved_line = self.transcript_line_for_screen_row(screen_row, clamp_to_window)?;
-        let row = crate::image_component::with_fullscreen_image_fallback(|| {
-            let layout = self.layout_pass(self.layout_width);
-            self.transcript_window(&layout, resolved_line, 1)
+        let row = self.with_image_mode(|view| {
+            let layout = view.layout_pass(view.layout_width);
+            view.transcript_window(&layout, resolved_line, 1)
                 .into_iter()
                 .next()
         });
@@ -970,8 +973,8 @@ impl AgentView {
             Some(SelectionMode::Transcript) => {
                 let sel = ordered_selection(self.selection.anchor, self.selection.head);
                 sel.and_then(|(start, end)| {
-                    let sparse = crate::image_component::with_fullscreen_image_fallback(|| {
-                        self.sparse_selection_rows(start.line, end.line - start.line + 1)
+                    let sparse = self.with_image_mode(|view| {
+                        view.sparse_selection_rows(start.line, end.line - start.line + 1)
                     });
                     if let Some(rows) = sparse {
                         return SelectionState::extract_transcript_text(&rows, start, end);
@@ -979,9 +982,9 @@ impl AgentView {
                     self.resolve_sparse_geometry();
                     let (start, end) =
                         ordered_selection(self.selection.anchor, self.selection.head)?;
-                    let rows = crate::image_component::with_fullscreen_image_fallback(|| {
-                        let layout = self.layout_pass(self.layout_width);
-                        self.transcript_window(&layout, start.line, end.line - start.line + 1)
+                    let rows = self.with_image_mode(|view| {
+                        let layout = view.layout_pass(view.layout_width);
+                        view.transcript_window(&layout, start.line, end.line - start.line + 1)
                     });
                     SelectionState::extract_transcript_text(&rows, start, end)
                 })

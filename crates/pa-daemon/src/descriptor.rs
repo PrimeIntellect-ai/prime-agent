@@ -127,6 +127,26 @@ pub fn worker_launch_env(
             "1".to_string(),
         );
     }
+    // The interactive TUI client forwards `PA_CLIENT_IMAGE_PROTOCOL`
+    // on the create (see `pa_types::daemon::herdr_env`); install it in
+    // the worker's own process env so `pa_core::session_engine::engine`
+    // can gate the dynamic prompt's inline-images line on the client's
+    // terminal, not the daemon's stale `TERM_PROGRAM`. Non-interactive
+    // creates omit the key and the session resolves to "unsupported".
+    if let Some(value) = descriptor
+        .create_command
+        .rest
+        .get("env")
+        .and_then(Value::as_object)
+        .and_then(|env| env.get(pa_types::daemon::herdr_env::PA_CLIENT_IMAGE_PROTOCOL_KEY))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        env.insert(
+            pa_types::daemon::herdr_env::PA_CLIENT_IMAGE_PROTOCOL_KEY.to_string(),
+            value.to_string(),
+        );
+    }
     env
 }
 
