@@ -13,12 +13,12 @@ use crate::width::{
 const SUMMARY_PREFIX: &str = "    \u{2570}\u{2500} ";
 const DIFF_INDENT: &str = " ";
 
-/// Edits grouped by path in first-seen order, after a spacer row when code is shown.
+/// Edits grouped by path in first-seen order, after a spacer row when body rows precede them.
 /// Returns the row range of the summary and diff lines (excluding the blank spacer row).
 pub(super) fn render_diffs(
     lines: &mut RowOutput,
     diffs: &[Value],
-    has_code: bool,
+    has_body: bool,
     expanded: bool,
     theme: &Theme,
     width: usize,
@@ -39,7 +39,7 @@ pub(super) fn render_diffs(
     if by_path.is_empty() {
         return 0..0;
     }
-    if has_code {
+    if has_body {
         lines.push(|| vec![Span::raw(" ")]);
     }
     let start = lines.len();
