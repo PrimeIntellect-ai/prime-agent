@@ -1,0 +1,1 @@
+- Reset `model.input` to `[ModelInput::Text]` in `build_fallback_model` so unlisted fallback model IDs never inherit vision/video capabilities from multimodal templates.
