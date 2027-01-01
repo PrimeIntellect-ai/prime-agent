@@ -247,6 +247,69 @@ fn ctrl_g_hands_the_terminal_to_the_external_editor() {
     harness.finish();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_editor_remount_exits_without_repainting_the_fullscreen_surface() {
+    use std::os::unix::fs::PermissionsExt;
+
+    lead_fresh_session();
+    let _lock = match HARNESS_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let dir = tempfile::TempDir::new().expect("editor fixture dir");
+    let editor = dir.path().join("editor-low-fds.sh");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\nprintf 'limited edit\n' > \"$1\"\n/usr/bin/prlimit --pid \"$PPID\" --nofile=3\nprintf 'EDITOR_LIMITED_PARENT_FDS\n' >&2\n",
+    )
+    .expect("write fd-limit editor");
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fd-limit editor");
+    let mut harness = SuspendHarness::start(Some(&editor));
+    harness.wait_from_start(" >  ", "initial fullscreen prompt");
+
+    let mark = harness.mark();
+    harness.write(&[0x07]);
+    harness.wait_from(
+        mark,
+        "EDITOR_LIMITED_PARENT_FDS",
+        "editor lowers the TUI fd limit",
+    );
+    harness.wait_from(
+        mark,
+        "\x1b[?1049l",
+        "the editor handoff leaves fullscreen mode",
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let mut buffer = [0; 8192];
+        if let Ok(count) = harness.master.file.read(&mut buffer) {
+            harness.master.output.extend_from_slice(&buffer[..count]);
+        }
+        if let Some(status) = harness.child.try_wait().expect("observe TUI child") {
+            assert!(
+                status.success(),
+                "TUI child failed to leave cleanly: {status}"
+            );
+            break;
+        }
+        if Instant::now() >= deadline {
+            let output = String::from_utf8_lossy(&harness.master.output[mark..]).into_owned();
+            harness.finish();
+            panic!("interactive surface stayed alive after failed editor remount: {output}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    harness.master.drain_until_quiet(4);
+    let handoff = harness.region_since(mark);
+    let leave = find_subsequence(&handoff, b"\x1b[?1049l").expect("alternate screen leave");
+    assert!(
+        find_subsequence(&handoff[leave..], b"\x1b[?1049h").is_none(),
+        "failed remount does not enter or redraw the fullscreen surface"
+    );
+}
+
 /// One pty-backed product child plus the mock supervisor it attaches to.
 struct SuspendHarness {
     child: Child,

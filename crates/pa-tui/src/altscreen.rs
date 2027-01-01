@@ -19,7 +19,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Returns `Err` when writing the enter sequence to stdout fails.
 pub fn enter() -> Result<()> {
     let mut out = stdout();
-    if out.is_terminal() && std::io::stderr().is_terminal() {
+    if out.is_terminal() {
         if let Err(error) = crate::stderr_isolation::mount() {
             let _ = crossterm::terminal::disable_raw_mode();
             return Err(error.into());
@@ -50,7 +50,7 @@ pub(crate) fn arm_first_draw_mount() {
 ///
 /// Returns `Err` when writing the enter sequence to the caller's buffer fails.
 pub(crate) fn enter_queued(out: &mut std::io::Stdout) -> anyhow::Result<()> {
-    if out.is_terminal() && std::io::stderr().is_terminal() {
+    if out.is_terminal() {
         if let Err(error) = crate::stderr_isolation::mount() {
             let _ = crossterm::terminal::disable_raw_mode();
             return Err(error.into());
@@ -158,6 +158,21 @@ mod tests {
         }
 
         let pty = nix::pty::openpty(None, None).expect("open test pty");
+        let mut master = std::fs::File::from(pty.master);
+        let (output_tx, output_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let mut chunk = [0; 4096];
+            loop {
+                match master.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => output.extend_from_slice(&chunk[..count]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = output_tx.send(output);
+        });
         let mut child = Command::new(std::env::current_exe().expect("test executable"))
             .args(["--exact", TEST_PATH, "--nocapture"])
             .env(CHILD_ENV, "1")
@@ -167,19 +182,16 @@ mod tests {
             .spawn()
             .expect("spawn mounted TUI child");
         drop(pty.slave);
+        let Ok(output) = output_rx.recv_timeout(std::time::Duration::from_secs(3)) else {
+            let _ = child.kill();
+            let _ = output_rx.recv_timeout(std::time::Duration::from_secs(3));
+            let _ = child.wait();
+            let _ = reader.join();
+            panic!("mounted TUI child did not exit");
+        };
+        reader.join().expect("PTY reader finishes");
         let status = child.wait().expect("wait for mounted TUI child");
         assert!(status.success(), "mounted TUI child failed: {status}");
-        let mut master = std::fs::File::from(pty.master);
-        let mut output = Vec::new();
-        let mut chunk = [0; 4096];
-        loop {
-            match master.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(count) => output.extend_from_slice(&chunk[..count]),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
-            }
-        }
         let output = String::from_utf8_lossy(&output);
         for hidden in ["hidden-enter|", "hidden-queued|", "hidden-reenter|"] {
             assert!(

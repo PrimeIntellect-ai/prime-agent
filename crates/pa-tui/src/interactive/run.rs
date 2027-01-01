@@ -187,29 +187,6 @@ async fn settled_sequence(
         .ok_or_else(|| anyhow::anyhow!("get_rlm_children carried no eventSequence"))
 }
 
-/// The steps after folding a batch of daemon frames.
-async fn after_client_events(session: &mut SessionUi, view: &mut AgentView, was_active: bool) {
-    // A settled turn or compaction refreshes the tray's context usage.
-    let compaction_settled = std::mem::take(&mut session.compaction_settled);
-    if compaction_settled || (was_active && !session.run_busy()) {
-        session.refresh_stats().await;
-        session.rebuild_tray(view);
-    }
-    // A `session_binding` supersede notice: the session lives under a new active id, so re-attach
-    // to it — the transcript rebuilds from the snapshot (silent, no banner). A failed re-attach
-    // changes nothing (the old one detaches only after a new attach succeeds); the next supersede
-    // notice or submit-path retry re-attaches once a worker can serve the session.
-    if let Some(current) = session.pending_rebind.take() {
-        match session
-            .attach_session(&current, crate::session_ui::DockFold::FirstFrame)
-            .await
-        {
-            Ok(()) => session.rebuild_view(view, &crate::session_ui::RebuildKind::Rebind),
-            Err(error) => session.note(&format!("session rebind failed: {error:#}"), view),
-        }
-    }
-}
-
 async fn run_interactive_surface(
     options: InteractiveOptions,
     ui: UiMode,
@@ -901,7 +878,6 @@ async fn run_interactive_surface(
     // Whether the Ctrl+C exit hint painted a frame that the expiry must clear.
     let mut hint_painted = false;
     let mut running = true;
-    let mut terminal_resume_failed = false;
     let mut wait_idle_deadline: Option<Instant> = None;
     // The headless `SubmitAndSettle` barrier's target and deadline.
     let mut settle_target: Option<(u64, Instant)> = None;
@@ -1168,11 +1144,7 @@ async fn run_interactive_surface(
                                 Err(error) => {
                                     session.track_suspend_used("failed");
                                     session.error_row(&format!("{error:#}"), &mut view);
-                                    if let Err(resume_error) = renderer.resume() {
-                                        session.error_row(&format!("{resume_error:#}"), &mut view);
-                                        terminal_resume_failed = true;
-                                        session.exit_requested = true;
-                                    }
+                                    renderer.resume()?;
                                 }
                             }
                         }
@@ -1229,13 +1201,8 @@ async fn run_interactive_surface(
                                     view: &mut view,
                                 }
                                 .resume();
-                                if let Err(error) = resumed {
-                                    session.error_row(&format!("{error:#}"), &mut view);
-                                    terminal_resume_failed = true;
-                                    session.exit_requested = true;
-                                } else {
-                                    spawn_session_reader(ui_tx, exit_guard);
-                                }
+                                resumed?;
+                                spawn_session_reader(ui_tx, exit_guard);
                                 session.apply_external_editor_outcome(outcome, &mut view);
                             }
                         }
@@ -1305,7 +1272,7 @@ async fn run_interactive_surface(
                 // handoff paints nothing: the next surface owns the pane.
                 if let Some(renderer) = renderer
                     .is_terminal_mut()
-                    .filter(|_| !terminal_resume_failed && (!chunk_end || session.dirty))
+                    .filter(|_| !chunk_end || session.dirty)
                 {
                     if !session.open_agents_view && session.pending_selection.is_none() {
                         // The inline paint must reflect tray state the handled key just armed (the
@@ -1481,7 +1448,7 @@ async fn run_interactive_surface(
                     while let Some(Ok(event)) = events.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
                         session.apply_client_event(event, &mut view);
                     }
-                    after_client_events(&mut session, &mut view, was_active).await;
+                    session.after_client_events(&mut view, was_active).await;
                 } else {
                     // The closed stream parks its arm; a recovery already in flight owns the run,
                     // otherwise the loss is a daemon hiccup.
@@ -1589,7 +1556,9 @@ async fn run_interactive_surface(
             }
             maybe_update = update_rx.recv() => {
                 if let Some(outcome) = maybe_update {
-                    session.apply_update_note(outcome, &mut view)?;
+                    session
+                        .apply_queued_update_outcome(&mut events, &mut view, was_active, outcome)
+                        .await?;
                 }
             }
             maybe_reload = reload_rx.recv() => {
@@ -1650,7 +1619,7 @@ async fn run_interactive_surface(
                     while let Some(Ok(event)) = events.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
                         session.apply_client_event(event, &mut view);
                     }
-                    after_client_events(&mut session, &mut view, was_active).await;
+                    session.after_client_events(&mut view, was_active).await;
                     // Protocol corruption stays fatal exactly like the inline submit's ladder.
                     session.apply_prompt_outcome(note, &mut view).await?;
                 }
@@ -1926,9 +1895,7 @@ async fn run_interactive_surface(
         // the window coalesces into the next frame (a stream burst renders at most one frame per
         // tick), and a dirty state waits for the deadline arm above instead of burning a render
         // now.
-        if session.dirty && terminal_resume_failed {
-            session.dirty = false;
-        } else if session.dirty {
+        if session.dirty {
             if let Some(renderer) = renderer.is_terminal_mut() {
                 let interval_elapsed =
                     last_render_at.is_none_or(|at| at.elapsed() >= MIN_RENDER_INTERVAL);

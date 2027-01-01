@@ -391,8 +391,8 @@ impl SessionUi {
     }
 
     /// Spec §10.2-§10.5: reattach after a restart — the fresh client replaces the dead one, the
-    /// attach goes by DURABLE session id. `kind` names the driver: the update restart paints its
-    /// §10.5 banner, a lost or announced-shutdown window reports the restart version-honestly.
+    /// attach goes by DURABLE session id. An update reattach clears update progress, while a lost
+    /// or announced-shutdown window reports the restart version-honestly.
     pub(crate) async fn reattach_after_recovery(
         &mut self,
         client: DaemonClient,
@@ -1095,6 +1095,131 @@ mod backfill_tests {
         .await
         .unwrap();
         (session, server)
+    }
+
+    #[tokio::test]
+    async fn queued_update_close_claims_recovery_before_local_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("update-order.sock");
+        let (event_sender, event_receiver) = mpsc::unbounded_channel();
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler_armed = armed.clone();
+        let closing_sender = event_sender.clone();
+        let (mut session, server) = mock_session_with_handler(
+            &socket,
+            mpsc::unbounded_channel().0,
+            &[],
+            move |kind, command| {
+                if kind == "get_session_stats"
+                    && handler_armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    closing_sender
+                        .send(crate::daemon_client::DaemonClientEvent::DaemonClosing {
+                            reason: "update".to_string(),
+                            update: Some(crate::daemon_client::DaemonClosingUpdate {
+                                update_id: "stats-window".to_string(),
+                                sessions: Vec::new(),
+                            }),
+                        })
+                        .unwrap();
+                }
+                match kind {
+                    "attach" => {
+                        let active_session_id = command["activeSessionId"].as_str().unwrap();
+                        Some(json!({
+                            "activeSessionId": active_session_id,
+                            "snapshot": {
+                                "activeSessionId": active_session_id,
+                                "summary": {"id": active_session_id, "cwd": "/tmp"},
+                                "state": {"sessionId": "s1", "cwd": "/tmp", "isStreaming": false},
+                                "messages": [], "historyBefore": 1, "lastEventSequence": 0,
+                            }, "replay": {"status": "complete", "toSequence": 0},
+                            "lastEventSequence": 0,
+                        }))
+                    }
+                    "get_messages" => Some(json!({"messages": [{"role": "user", "content": "rebuilt transcript", "timestamp": 1}]})),
+                    _ => None,
+                }
+            },
+        )
+        .await;
+        let mut view = AgentView::new(crate::theme::Theme::builtin(
+            "prime",
+            crate::theme::ColorMode::TrueColor,
+        ));
+        session.apply_client_event(
+            crate::daemon_client::DaemonClientEvent::SessionEvent {
+                active_session_id: "s1".to_string(),
+                event: json!({"type": "agent_start"}),
+                meta_sequence: 1,
+            },
+            &mut view,
+        );
+        assert!(session.run_busy());
+        view.transition_update_progress(crate::update_progress::UpdateProgressEvent::Start)
+            .unwrap();
+        let mut events = Some(event_receiver);
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        event_sender
+            .send(crate::daemon_client::DaemonClientEvent::SessionEvent {
+                active_session_id: "s1".to_string(),
+                event: json!({"type": "agent_end"}),
+                meta_sequence: 2,
+            })
+            .unwrap();
+        event_sender
+            .send(crate::daemon_client::DaemonClientEvent::SessionBinding {
+                previous_active_session_id: "s1".to_string(),
+                active_session_id: "s2".to_string(),
+            })
+            .unwrap();
+
+        let was_active = session.run_busy();
+        session
+            .apply_queued_update_outcome(
+                &mut events,
+                &mut view,
+                was_active,
+                Ok("9.9.9".to_string()),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            view.update_progress.message(),
+            Some("Updating Prime Agent — reconnecting…")
+        );
+        assert!(matches!(
+            &view.update_progress,
+            crate::update_progress::UpdateProgress::SettledBeforeReconnect(_)
+        ));
+        assert!(!view.chat.iter().any(|entry| matches!(
+            entry,
+            crate::chat::ChatEntry::Status { text, .. } if text.contains("Updated to")
+        )));
+        assert!(!armed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(session.active_session_id, "s2");
+        assert!(session.pending_rebind.is_none());
+        assert!(events.as_mut().unwrap().try_recv().is_err());
+
+        let client = session.client.clone();
+        session
+            .reattach_after_recovery(client, &mut view, RecoveryKind::Update)
+            .await
+            .unwrap();
+        assert_eq!(
+            view.update_progress,
+            crate::update_progress::UpdateProgress::Idle
+        );
+        assert_eq!(
+            view.chat
+                .iter()
+                .filter(|entry| matches!(entry, crate::chat::ChatEntry::Status { text, .. } if text.contains("Updated to 9.9.9")))
+                .count(),
+            1
+        );
+        drop(session);
+        server.abort();
     }
 
     /// A drill-in reply that lands after a run page opened over the machines page drops: Esc

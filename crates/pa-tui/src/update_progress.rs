@@ -105,6 +105,7 @@ impl UpdateProgress {
             Self::Installing
                 | Self::RestartingLocal
                 | Self::ReconnectingLocal
+                | Self::SettledBeforeReconnect(_)
                 | Self::AwaitingLocalResult
         )
     }
@@ -139,7 +140,7 @@ mod tests {
             held.next.message(),
             Some("Updating Prime Agent — reconnecting…")
         );
-        assert!(!held.next.local_result_pending());
+        assert!(held.next.local_result_pending());
         assert_eq!(held.settled, None);
         assert_eq!(
             held.next

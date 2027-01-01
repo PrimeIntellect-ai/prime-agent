@@ -6,6 +6,7 @@ use super::{
     RetryState, RunEvent, RunState, SessionUi, StatusKind, ToolResultView, TurnUpdate, Value,
 };
 use crate::interactive::reconnect::{ConnectionEffect, ConnectionEvent};
+use tokio::sync::mpsc;
 
 /// One backgrounded compaction-abort outcome: a failed abort surfaces as
 /// the transcript note and clears the stuck compaction loader locally.
@@ -18,6 +19,47 @@ pub(crate) struct CompactionAbortNote {
 }
 
 impl SessionUi {
+    pub(crate) async fn after_client_events(&mut self, view: &mut AgentView, was_active: bool) {
+        let compaction_settled = std::mem::take(&mut self.compaction_settled);
+        if compaction_settled || (was_active && !self.run_busy()) {
+            self.refresh_stats().await;
+            self.rebuild_tray(view);
+        }
+        if let Some(current) = self.pending_rebind.take() {
+            match self
+                .attach_session(&current, crate::session_ui::DockFold::FirstFrame)
+                .await
+            {
+                Ok(()) => self.rebuild_view(view, &crate::session_ui::RebuildKind::Rebind),
+                Err(error) => self.note(&format!("session rebind failed: {error:#}"), view),
+            }
+        }
+    }
+
+    pub(crate) async fn apply_queued_update_outcome(
+        &mut self,
+        events: &mut Option<mpsc::UnboundedReceiver<DaemonClientEvent>>,
+        view: &mut AgentView,
+        was_active: bool,
+        outcome: super::UpdateNote,
+    ) -> Result<()> {
+        let mut was_active = was_active;
+        loop {
+            while let Some(Ok(event)) = events.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
+                self.apply_client_event(event, view);
+            }
+            if !(self.compaction_settled
+                || (was_active && !self.run_busy())
+                || self.pending_rebind.is_some())
+            {
+                break;
+            }
+            self.after_client_events(view, was_active).await;
+            was_active = self.run_busy();
+        }
+        self.apply_update_note(outcome, view)
+    }
+
     /// Apply one connection event and show its row; the effect tells the run loop what to do next.
     pub(crate) fn connection_event(
         &mut self,
