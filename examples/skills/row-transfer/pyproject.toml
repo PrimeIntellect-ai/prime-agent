@@ -1,0 +1,13 @@
+[project]
+name = "prime-agent-example-row-transfer"
+version = "0.1.0"
+description = "Run bounded batches of table prompts through a local greedy verifier."
+requires-python = ">=3.11"
+dependencies = []
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/row_transfer"]
