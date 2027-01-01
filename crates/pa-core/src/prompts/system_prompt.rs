@@ -147,12 +147,12 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
             segments.push(PromptSegment::static_segment(
                 "core",
                 layers::layer_source("core").unwrap_or_default(),
-                layers::CORE_LAYER.trim().to_string(),
+                filter_core_layer_for_context(layers::CORE_LAYER.trim(), options),
             ));
             segments.push(PromptSegment::static_segment(
                 "usage",
                 layers::layer_source("usage").unwrap_or_default(),
-                layers::USAGE_LAYER.trim().to_string(),
+                filter_usage_layer_for_context(layers::USAGE_LAYER.trim(), options),
             ));
             segments.push(PromptSegment::static_segment(
                 "opinionated",
@@ -263,6 +263,51 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         assembled,
         cached_prefix_len,
     }
+}
+
+fn subagents_omitted_for_context(options: &BuildSystemPromptOptions<'_>) -> bool {
+    options.daemonless && !options.can_spawn
+}
+
+fn filter_core_layer_for_context(core: &str, options: &BuildSystemPromptOptions<'_>) -> String {
+    if !subagents_omitted_for_context(options) {
+        return core.to_string();
+    }
+    let mut parts = core.split("\n## ");
+    let mut kept: Vec<String> = Vec::new();
+    if let Some(intro) = parts.next() {
+        kept.push(intro.trim_end().to_string());
+    }
+    for section in parts {
+        let heading = section.lines().next().unwrap_or_default().trim();
+        if heading == "Subagents" {
+            continue;
+        }
+        kept.push(format!("## {}", section.trim_end()));
+    }
+    kept.join("\n\n").trim().to_string()
+}
+
+fn filter_usage_layer_for_context(usage: &str, options: &BuildSystemPromptOptions<'_>) -> String {
+    if !subagents_omitted_for_context(options) {
+        return usage.to_string();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skipping_nested = false;
+    for line in usage.lines() {
+        if line.starts_with("- ") {
+            let drop_bullet = line.starts_with("- When delegation is available")
+                || line.starts_with("- Instructions to agents for multi-agent work:");
+            skipping_nested = drop_bullet;
+            if !drop_bullet {
+                kept.push(line);
+            }
+        } else if !(skipping_nested && line.starts_with("  ")) {
+            skipping_nested = false;
+            kept.push(line);
+        }
+    }
+    kept.join("\n").trim().to_string()
 }
 
 fn packages_section() -> String {

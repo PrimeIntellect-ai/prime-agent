@@ -215,32 +215,28 @@ pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
         return String::new();
     }
     let mut lines = vec![
-        "\n\nThe following skills provide specialized instructions for specific tasks.".to_string(),
-        "Use python_repl to inspect a skill's file when the task matches its description.".to_string(),
-        "Skills with a python_import are prepared in the persistent Python kernel when available and can be called directly by that import name.".to_string(),
-        "When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.".to_string(),
-        String::new(),
+        "\n\nSkills (inspect SKILL.md in python_repl when needed; python_import modules are pre-imported; resolve relative paths against SKILL.md's directory):".to_string(),
         "<available_skills>".to_string(),
     ];
     for skill in visible {
-        lines.push("  <skill>".to_string());
-        lines.push(format!("    <name>{}</name>", escape_xml(&skill.name)));
-        lines.push(format!("    <type>{}</type>", skill.kind_label()));
-        if let Some(python) = &skill.python {
-            lines.push(format!(
-                "    <python_import>{}</python_import>",
-                escape_xml(&python.import_name)
-            ));
-        }
+        let py = skill
+            .python
+            .as_ref()
+            .map(|python| {
+                format!(
+                    "<python_import>{}</python_import>",
+                    escape_xml(&python.import_name)
+                )
+            })
+            .unwrap_or_default();
         lines.push(format!(
-            "    <description>{}</description>",
-            escape_xml(&skill.description)
+            "<skill><name>{}</name><type>{}</type>{}<description>{}</description><location>{}</location></skill>",
+            escape_xml(&skill.name),
+            skill.kind_label(),
+            py,
+            escape_xml(&skill.description),
+            escape_xml(&skill.file_path.display().to_string()),
         ));
-        lines.push(format!(
-            "    <location>{}</location>",
-            escape_xml(&skill.file_path.display().to_string())
-        ));
-        lines.push("  </skill>".to_string());
     }
     lines.push("</available_skills>".to_string());
     lines.join("\n")

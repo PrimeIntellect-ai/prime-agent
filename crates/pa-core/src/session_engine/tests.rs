@@ -138,8 +138,33 @@ async fn an_unknown_skill_command_passes_through() {
 /// first-turn digest rides the first prompt.
 async fn digest_session(provider: Arc<ScriptedProvider>) -> (AgentSession, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
+    let harness_dir = tmp.path().join("harness");
+    let mut state = crate::refinement::empty_harness_state();
+    state
+        .entries
+        .get_mut(&crate::refinement::RefinementKind::Memory)
+        .unwrap()
+        .insert(
+            "seed_memory".to_string(),
+            crate::refinement::HarnessEntry {
+                id: "seed_memory".to_string(),
+                kind: crate::refinement::RefinementKind::Memory,
+                title: "Seed memory".to_string(),
+                content: "Saved memory for digest delivery test.".to_string(),
+                path: "general".to_string(),
+                scope: Some(crate::refinement::HarnessScope::Global),
+                reference: serde_json::Map::default(),
+                arguments: serde_json::Map::default(),
+                metadata: serde_json::Map::default(),
+                source: "agent".to_string(),
+                created_at: "2026-09-07T00:00:00.000Z".to_string(),
+                updated_at: "2026-09-07T00:00:00.000Z".to_string(),
+                version: 1,
+            },
+        );
+    crate::refinement::save_harness_state(&harness_dir, &state).unwrap();
     let harness = crate::session_engine::harness_digest::HarnessDigestContext {
-        global_dir: tmp.path().join("harness"),
+        global_dir: harness_dir,
         local_dir: None,
         include_ipython: false,
         include_shell_examples: false,
@@ -147,6 +172,31 @@ async fn digest_session(provider: Arc<ScriptedProvider>) -> (AgentSession, tempf
     };
     let session = digest_session_with_harness(provider, harness).await;
     (session, tmp)
+}
+
+#[tokio::test]
+async fn empty_harness_state_skips_digest_row() {
+    let provider = Arc::new(ScriptedProvider::new(test_model()));
+    provider.push_text_turn("hello without empty digest");
+    let tmp = tempfile::tempdir().unwrap();
+    let harness = crate::session_engine::harness_digest::HarnessDigestContext {
+        global_dir: tmp.path().join("empty-harness"),
+        local_dir: None,
+        include_ipython: false,
+        include_shell_examples: false,
+        include_refine: false,
+    };
+    let session = digest_session_with_harness(Arc::clone(&provider), harness).await;
+    session
+        .prompt("hi there", PromptOptions::default())
+        .await
+        .unwrap();
+    session.agent().wait_for_idle().await;
+
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].messages.len(), 1);
+    assert_eq!(user_text(&calls[0].messages[0]), "hi there");
 }
 
 async fn digest_session_with_harness(
