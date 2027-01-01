@@ -1,0 +1,1 @@
+- Refuse to overwrite unreadable or non-object `harness_state.json` files during harness updates (`try_load_harness_state_for_update`), and use char-safe UTF-8 truncation in `overview_for_prompt`.
