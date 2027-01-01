@@ -1,0 +1,1 @@
+- Preserve explicit `thinkingLevelMap.off` string mappings through `stream_simple_openai_codex_responses` on custom Codex endpoints while keeping unmapped `off` omitting `reasoning` and keeping the ChatGPT Astra/Sol guard intact.

@@ -1258,3 +1258,102 @@ async fn stream_simple_forwards_service_tier_and_drops_flex_on_chatgpt_codex() {
         None
     );
 }
+
+#[tokio::test]
+async fn simple_stream_honors_explicit_off_thinking_level_map_on_custom_endpoints() {
+    let capture = |model: &Model, reasoning: Option<ModelThinkingLevel>| {
+        let model = model.clone();
+        async move {
+            let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+            let captured_for_hook = std::sync::Arc::clone(&captured);
+            let signal = tokio_util::sync::CancellationToken::new();
+            let signal_for_hook = signal.clone();
+            let mut options = SimpleStreamOptions::default();
+            options.base.api_key = Some(mock_codex_token());
+            options.base.signal = Some(signal);
+            options.reasoning = reasoning;
+            options.base.on_payload = Some(std::sync::Arc::new(move |payload, _| {
+                *captured_for_hook.lock().unwrap() = Some(payload);
+                signal_for_hook.cancel();
+                None
+            }));
+            let result = stream_simple_openai_codex_responses(
+                &model,
+                &Context {
+                    system_prompt: Some("sys".into()),
+                    messages: vec![Message::User(UserMessage {
+                        content: UserMessageContent::Text("hi".into()),
+                        timestamp: 0,
+                        rest: Map::default(),
+                    })],
+                    tools: None,
+                },
+                Some(&options),
+            )
+            .result()
+            .await;
+            assert_eq!(result.stop_reason, StopReason::Aborted);
+            let payload = captured
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("on_payload captured outgoing JSON");
+            payload
+        }
+    };
+
+    let mut custom = codex_test_model(1);
+    custom.id = "example-reasoner".to_string();
+    custom.base_url = "http://127.0.0.1:9/v1".to_string();
+    custom.thinking_level_map = Some(std::collections::BTreeMap::from([
+        (ModelThinkingLevel::Off, Some("none".to_string())),
+        (ModelThinkingLevel::Minimal, Some("none".to_string())),
+        (ModelThinkingLevel::Low, Some("low".to_string())),
+    ]));
+
+    assert_eq!(
+        capture(&custom, Some(ModelThinkingLevel::Off)).await["reasoning"]["effort"],
+        json!("none")
+    );
+    assert_eq!(
+        capture(&custom, Some(ModelThinkingLevel::Minimal)).await["reasoning"]["effort"],
+        json!("none")
+    );
+    assert_eq!(
+        capture(&custom, Some(ModelThinkingLevel::Low)).await["reasoning"]["effort"],
+        json!("low")
+    );
+    assert!(capture(&custom, None).await.get("reasoning").is_none());
+
+    // Omitted `off` key continues omitting `reasoning`.
+    let mut unmapped_off = custom.clone();
+    unmapped_off.thinking_level_map = Some(std::collections::BTreeMap::from([(
+        ModelThinkingLevel::Low,
+        Some("low".to_string()),
+    )]));
+    assert!(capture(&unmapped_off, Some(ModelThinkingLevel::Off))
+        .await
+        .get("reasoning")
+        .is_none());
+
+    // Explicit `off: null` keeps `off` unavailable and clamps to the lowest supported level.
+    let mut null_off = custom.clone();
+    null_off.thinking_level_map = Some(std::collections::BTreeMap::from([
+        (ModelThinkingLevel::Off, None),
+        (ModelThinkingLevel::Minimal, None),
+        (ModelThinkingLevel::Low, Some("low".to_string())),
+    ]));
+    assert_eq!(
+        capture(&null_off, Some(ModelThinkingLevel::Off)).await["reasoning"]["effort"],
+        json!("low")
+    );
+
+    // Existing ChatGPT Astra/Sol guard still omits literal `"none"`.
+    let mut chatgpt_astra = custom.clone();
+    chatgpt_astra.id = "gpt-6.3-astra".to_string();
+    chatgpt_astra.base_url = "https://chatgpt.com/backend-api".to_string();
+    assert!(capture(&chatgpt_astra, Some(ModelThinkingLevel::Off))
+        .await
+        .get("reasoning")
+        .is_none());
+}

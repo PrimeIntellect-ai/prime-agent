@@ -846,6 +846,26 @@ fn transport_debug_name(transport: Transport) -> &'static str {
     }
 }
 
+fn resolve_simple_codex_reasoning_effort(
+    model: &Model,
+    reasoning: Option<ModelThinkingLevel>,
+) -> Option<ModelThinkingLevel> {
+    let clamped = reasoning.map(|level| clamp_thinking_level(model, level))?;
+    if clamped == ModelThinkingLevel::Off {
+        // Keep `Off` only when `thinkingLevelMap` explicitly maps `off` to a
+        // string so custom endpoints can send it while unmapped `Off` omits
+        // `reasoning`.
+        let has_explicit_off_mapping = model
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(&ModelThinkingLevel::Off))
+            .and_then(Option::as_ref)
+            .is_some();
+        return has_explicit_off_mapping.then_some(ModelThinkingLevel::Off);
+    }
+    Some(clamped)
+}
+
 pub fn stream_simple_openai_codex_responses(
     model: &Model,
     context: &Context,
@@ -882,9 +902,7 @@ pub fn stream_simple_openai_codex_responses(
 
     let base = build_base_options(model, options, Some(&api_key));
     let reasoning = options.and_then(|options| options.reasoning);
-    let reasoning_effort = reasoning
-        .map(|reasoning| clamp_thinking_level(model, reasoning))
-        .filter(|level| *level != ModelThinkingLevel::Off);
+    let reasoning_effort = resolve_simple_codex_reasoning_effort(model, reasoning);
 
     let stream_options = OpenAICodexResponsesOptions {
         base,
