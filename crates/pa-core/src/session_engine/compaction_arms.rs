@@ -200,6 +200,34 @@ impl AgentSession {
             .lock()
             .expect("compaction summary sink lock")
             .clone();
+        let summary_reset = self
+            .compaction_summary_reset_sink
+            .lock()
+            .expect("compaction summary reset sink lock")
+            .clone();
+        let block_images = self
+            .refinement_settings
+            .as_ref()
+            .is_some_and(|settings| settings.reopen().get_block_images());
+        let live_context = {
+            let state = self.agent.state().await;
+            let tools = state
+                .tools
+                .iter()
+                .map(|tool| pa_types::ai::Tool {
+                    name: tool.name().to_string(),
+                    description: tool.description().to_string(),
+                    parameters: tool.parameters().clone(),
+                })
+                .collect();
+            Some(
+                crate::session_engine::compaction_exec::LiveCompactionContext {
+                    system_prompt: state.system_prompt,
+                    tools,
+                    block_images,
+                },
+            )
+        };
         let options = crate::session_engine::compact_session::CompactOptions {
             model: model.clone(),
             api_key,
@@ -212,7 +240,9 @@ impl AgentSession {
             harness_digest: None,
             auxiliary: self.auxiliary_model.as_ref(),
             summary_delta,
+            summary_reset,
             semantic_edges: self.semantic_edges(),
+            live_context,
         };
         // The flight spans the attempts, the rebuilt-context replace, and
         // the kernel-state notice: every path here REPLACES the live loop
@@ -288,6 +318,8 @@ impl AgentSession {
             // runs off the prepare hold.
             if !self.harness_refinements_enabled() {
                 attempt.history = super::refinement_gate::without_refinements(attempt.history);
+                attempt.cached_prefix =
+                    super::refinement_gate::without_refinements(attempt.cached_prefix);
                 attempt.turn_prefix_messages =
                     super::refinement_gate::without_refinements(attempt.turn_prefix_messages);
             }
@@ -302,7 +334,9 @@ impl AgentSession {
                 harness_digest: digest_inputs,
                 auxiliary: options.auxiliary,
                 summary_delta: options.summary_delta.clone(),
+                summary_reset: options.summary_reset.clone(),
                 semantic_edges: options.semantic_edges.clone(),
+                live_context: options.live_context.clone(),
             };
             let summaries = UncommittedSummaries {
                 store: std::sync::Arc::clone(&self.usage_store),

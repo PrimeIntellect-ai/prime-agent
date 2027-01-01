@@ -188,6 +188,16 @@ impl AgentSession {
             .expect("compaction summary sink lock") = Some(sink);
     }
 
+    /// # Panics
+    ///
+    /// Panics when the reset sink slot's mutex is poisoned.
+    pub fn set_compaction_summary_reset_sink(&self, sink: compaction_exec::SummaryResetSink) {
+        *self
+            .compaction_summary_reset_sink
+            .lock()
+            .expect("compaction summary reset sink lock") = Some(sink);
+    }
+
     /// Whether the session may run auto-refinement.
     pub fn auto_refine_allowed(&self) -> bool {
         self.auto_refine_allowed && self.harness_refinements_enabled()

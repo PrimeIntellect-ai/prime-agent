@@ -219,6 +219,7 @@ impl AgentSessionEngine {
             overflow_recovery: std::sync::Mutex::new(OverflowRecovery::default()),
             auto_compaction_abort: std::sync::Mutex::new(None),
             compaction_summary_sink: std::sync::Mutex::new(None),
+            compaction_summary_reset_sink: std::sync::Mutex::new(None),
             progress_note_emit: std::sync::Mutex::new(None),
             roster_push_hook: std::sync::Mutex::new(None),
             model_refusal_telemetry,
@@ -272,6 +273,19 @@ impl AgentSessionEngine {
             .compaction_summary_sink
             .lock()
             .expect("compaction summary sink lock") = Some(sink);
+    }
+
+    /// # Panics
+    ///
+    /// Panics when the reset sink slot's mutex is poisoned.
+    pub fn set_compaction_summary_reset_sink(
+        &self,
+        sink: pa_core::session_engine::compaction_exec::SummaryResetSink,
+    ) {
+        *self
+            .compaction_summary_reset_sink
+            .lock()
+            .expect("compaction summary reset sink lock") = Some(sink);
     }
 
     /// Bind the worker's session transcript: the engine's billed rows land in it.
