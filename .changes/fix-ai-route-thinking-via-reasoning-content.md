@@ -1,0 +1,1 @@
+- Route signature-less and cross-model `Thinking` blocks via `reasoning_content` on reasoning `openai-completions` models instead of injecting chain-of-thought into `assistant.content`, while preserving existing behavior for non-reasoning models and `requires_thinking_as_text`.
