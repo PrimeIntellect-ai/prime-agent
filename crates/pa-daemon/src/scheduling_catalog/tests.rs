@@ -328,3 +328,125 @@ async fn the_boot_warmup_waits_out_the_adopt_pass_before_scanning() {
         .expect("the warmup waiter never completed")
         .expect("the warmup task");
 }
+
+#[tokio::test]
+async fn cron_list_catalog_reuses_cache_until_cron_snapshot_invalidated() {
+    use crate::registry::{ResidentWorker, WorkerReply};
+    use pa_types::daemon::DaemonWorkerDescriptor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(agent_dir.join("sessions")).expect("sessions dir");
+    let supervisor = Arc::new(
+        Supervisor::new(crate::supervisor::SupervisorOptions {
+            socket_path: dir.path().join("daemon.sock"),
+            agent_dir: agent_dir.clone(),
+        })
+        .expect("supervisor"),
+    );
+
+    let session_file = agent_dir.join("sessions/sess-cron-cache.jsonl");
+    let descriptor: DaemonWorkerDescriptor = serde_json::from_value(json!({
+        "version": 2,
+        "workerId": "w-cron-cache",
+        "pid": std::process::id(),
+        "socketPath": dir.path().join("w-cron-cache.sock").to_string_lossy(),
+        "recoveryJournalPath": dir.path().join("w-cron-cache.recovery.jsonl").to_string_lossy(),
+        "supervisorSocketPath": dir.path().join("daemon.sock").to_string_lossy(),
+        "authenticationToken": "test",
+        "rootActiveSessionId": "sess-cron-cache",
+        "sessionFile": session_file.to_string_lossy(),
+        "createdAt": "2026-12-25T00:00:00Z",
+        "updatedAt": "2026-12-25T00:00:00Z",
+        "lifecycle": "ready",
+        "createCommand": {},
+        "consecutiveFailures": 0,
+    }))
+    .expect("descriptor");
+    let resident = ResidentWorker::new(
+        "w-cron-cache".into(),
+        descriptor,
+        dir.path().join("w-cron-cache.descriptor.json"),
+    );
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
+    resident
+        .install_command_channel(resident.begin_connection(), cmd_tx)
+        .await;
+    resident.transition(crate::registry::WorkerTransition::SessionReady);
+    supervisor.registry.insert(Arc::clone(&resident)).await;
+
+    let forward_count = Arc::new(AtomicUsize::new(0));
+    let job_json = json!({
+        "id": "job-plain-1",
+        "status": "active",
+        "activeSessionId": "sess-cron-cache",
+        "sessionId": "sess-cron-cache",
+        "sessionFile": session_file.to_string_lossy(),
+        "cwd": dir.path().to_string_lossy(),
+        "prompt": "job-A",
+        "schedule": { "kind": "cron", "expression": "20 9 * * *" },
+        "source": "cron",
+        "createdAt": "2026-12-25T00:00:00.000Z",
+        "updatedAt": "2026-12-25T00:00:00.000Z",
+        "nextRunAt": "2026-12-25T09:20:00.000Z",
+    });
+
+    let responder = {
+        let resident = Arc::clone(&resident);
+        let forward_count = Arc::clone(&forward_count);
+        tokio::spawn(async move {
+            while let Some(request) = cmd_rx.recv().await {
+                let call = forward_count.fetch_add(1, Ordering::SeqCst) + 1;
+                let jobs = if call == 1 {
+                    vec![]
+                } else {
+                    vec![job_json.clone()]
+                };
+                let resp = response_success(
+                    Some(&request.request_id),
+                    &request.command_type,
+                    Some(json!({ "jobs": jobs })),
+                );
+                if let Some(tx) = resident.pending.lock().await.remove(&request.request_id) {
+                    let _ = tx.send(WorkerReply::Typed(resp));
+                }
+            }
+        })
+    };
+
+    let list_cmd = DaemonCommand::CronList {
+        id: None,
+        active_session_id: None,
+        include_inactive: Some(false),
+        rest: Map::default(),
+    };
+
+    let (lines1, _) = supervisor
+        .handle_cron_list_catalog(&list_cmd, "c1", "cmd-1", "cron_list")
+        .await;
+    assert_eq!(lines1[0]["data"]["jobs"].as_array().unwrap().len(), 0);
+    assert_eq!(forward_count.load(Ordering::SeqCst), 1);
+
+    let (lines2, _) = supervisor
+        .handle_cron_list_catalog(&list_cmd, "c1", "cmd-2", "cron_list")
+        .await;
+    assert_eq!(lines2[0]["data"]["jobs"].as_array().unwrap().len(), 0);
+    assert_eq!(forward_count.load(Ordering::SeqCst), 1);
+
+    resident.invalidate_cron_snapshot();
+    assert_eq!(
+        resident
+            .heartbeat_snapshot_generation
+            .load(Ordering::SeqCst),
+        0
+    );
+    let (lines3, _) = supervisor
+        .handle_cron_list_catalog(&list_cmd, "c1", "cmd-3", "cron_list")
+        .await;
+    assert_eq!(lines3[0]["data"]["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(lines3[0]["data"]["jobs"][0]["id"], "job-plain-1");
+    assert_eq!(forward_count.load(Ordering::SeqCst), 2);
+
+    responder.abort();
+}
