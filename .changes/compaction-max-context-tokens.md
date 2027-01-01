@@ -1,0 +1,1 @@
+- Added the `compaction.maxContextTokens` setting to configure a soft context token cap.
