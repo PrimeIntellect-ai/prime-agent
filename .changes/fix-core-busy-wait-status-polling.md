@@ -1,0 +1,1 @@
+- Detect inbox-display loops, import-prefixed sleeps, and repeated non-mutating status-check polling in `BusyWaitSpinDetector`, while resetting on real inbox notices and preserving deliberate short waits.
