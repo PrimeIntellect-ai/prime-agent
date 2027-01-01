@@ -1,0 +1,1 @@
+- Escape all five HTML/attribute metacharacters (`&`, `<`, `>`, `"`, `'`) in `export-html/template.js`, strip ASCII control characters before enforcing an explicit safe URL scheme allowlist (`http`, `https`, `mailto`, relative paths) in Markdown links/images, and validate `img.mimeType` (`^image/[a-z0-9.+-]+$`, rejecting `image/svg+xml`).
