@@ -486,20 +486,20 @@ pub(crate) fn parse_chunk_usage(
     // - cacheRead: hits from cache created by previous requests only
     // - cacheWrite: tokens written to cache in this request
     // OpenRouter documents cached_tokens (reads) and cache_write_tokens as independent counters,
-    // both included in prompt_tokens (#4454). Other gateways fold current writes into
-    // cached_tokens. The two shapes overlap arithmetically: a folded report also fits the
-    // independent one whenever the writes do not exceed the uncached prompt, so arithmetic
-    // alone cannot classify it. Read the counters as independent only with positive evidence:
-    // the folded shape is impossible (a folded count includes the writes, so cached_tokens <
-    // cache_write_tokens cannot be folded), or the response carries OpenRouter's
-    // usage-accounting fields (cost / is_byok / cost_details), whose documented counter shape
-    // is the independent one. Otherwise unfold writes from the read count, which never bills
+    // both included in prompt_tokens (#4454), and LiteLLM (Bedrock/Anthropic backends) likewise
+    // reports previous hits only. Other gateways fold current writes into cached_tokens. The two
+    // shapes overlap arithmetically: a folded report also fits the independent one whenever the
+    // writes do not exceed the uncached prompt, so arithmetic alone cannot classify it. Read the
+    // counters as independent only with positive evidence: the folded shape is impossible (a
+    // folded count includes the writes, so cached_tokens < cache_write_tokens cannot be folded),
+    // the response carries OpenRouter's usage-accounting fields (cost / is_byok / cost_details),
+    // or the provider is LiteLLM. Otherwise unfold writes from the read count, which never bills
     // the written tokens as reads.
     let independent_counters = reported_cached_tokens < cache_write_tokens
         || (reported_cached_tokens
             .checked_add(cache_write_tokens)
             .is_some_and(|reads_and_writes| reads_and_writes <= prompt_tokens)
-            && openrouter_usage_fields(raw_usage));
+            && (openrouter_usage_fields(raw_usage) || model.provider == "litellm"));
     let cache_read_tokens = if independent_counters {
         reported_cached_tokens
     } else {
@@ -726,6 +726,35 @@ mod tests {
 
     /// Discussion #3483: a gateway in front of `OpenRouter` (e.g. `LiteLLM`) reports the same
     /// `usage.cost`; it replaces the catalog estimate whatever the provider is called.
+    #[test]
+    fn cache_write_tokens_stay_out_of_cache_read_outside_openrouter() {
+        // LiteLLM -> Bedrock: cached_tokens counts previous hits only.
+        let raw = json!({
+            "prompt_tokens": 31_163,
+            "completion_tokens": 243,
+            "prompt_tokens_details": {"cached_tokens": 28_082, "cache_write_tokens": 3_079},
+        });
+        let usage = parse_chunk_usage(&raw, &model("litellm", 0.0, 0.0), None);
+        assert_eq!(
+            (usage.input, usage.cache_read, usage.cache_write),
+            (2, 28_082, 3_079)
+        );
+    }
+
+    #[test]
+    fn openrouter_cached_tokens_include_current_cache_writes() {
+        let raw = json!({
+            "prompt_tokens": 31_163,
+            "completion_tokens": 243,
+            "prompt_tokens_details": {"cached_tokens": 31_161, "cache_write_tokens": 3_079},
+        });
+        let usage = parse_chunk_usage(&raw, &model("openrouter", 0.0, 0.0), None);
+        assert_eq!(
+            (usage.input, usage.cache_read, usage.cache_write),
+            (2, 28_082, 3_079)
+        );
+    }
+
     #[test]
     fn any_provider_uses_its_reported_cost() {
         let priced = model("litellm", 0.5, 0.5);
