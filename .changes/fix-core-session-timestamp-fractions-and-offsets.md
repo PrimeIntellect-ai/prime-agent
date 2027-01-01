@@ -1,0 +1,1 @@
+- Scale short ISO fractional seconds to millisecond precision (`.1` -> `100ms`, `.12` -> `120ms`) and parse compact `+HHMM`/`-HHMM`/`+HH` timezone offsets with range validation in `pa_core::session::timestamp_to_millis`.
