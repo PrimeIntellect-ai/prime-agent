@@ -103,7 +103,7 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         "schedule add <agent> <schedule> -- <message>",
         "Schedule a prompt",
     )
-    .description("The schedule may be a cron expression or a supported one-time schedule.")
+    .description("The schedule may be a cron expression (evaluated in UTC) or a supported one-time schedule.")
     .examples(&["schedule add worker \"0 9 * * 1-5\" -- \"Check open work\""]),
     CommandSpec::new(
         &["schedule", "cancel"],

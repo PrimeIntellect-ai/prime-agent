@@ -75,7 +75,7 @@ pub fn human_schedule(expression: &str) -> String {
     if month != CronField::Any {
         return trimmed.to_string();
     }
-    let at = |h: u32, m: u32| format!("{h:02}:{m:02}");
+    let at = |h: u32, m: u32| format!("{h:02}:{m:02} UTC");
     if dom == CronField::Any && dow == CronField::Any {
         return match (hour, minute) {
             (CronField::Any, CronField::Any | CronField::Step(1)) => "every minute".to_string(),
