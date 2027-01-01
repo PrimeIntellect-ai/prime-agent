@@ -117,6 +117,7 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
+        has_registered_cron_job: false,
         input_tokens: None,
         output_tokens: None,
         cost_usd: None,
