@@ -938,7 +938,8 @@ mod mermaid_rendering {
 
     const FLOW: &str = "```mermaid\nflowchart TB\nA[\"alpha\"] --> B[\"beta\"]\n```";
     const STATE: &str = "```mermaid\nstateDiagram-v2\n[*] --> entry\nentry --> done\n```";
-    const SEQUENCE: &str = "```mermaid\nsequenceDiagram\nA->>B: ping\n```";
+    const UNSUPPORTED: &str =
+        "```mermaid\nquadrantChart\n    title Effort vs Impact\n    x-axis Low --> High\n```";
 
     fn text_block(src: &str) -> AssistantMessage {
         AssistantMessage {
@@ -1117,11 +1118,11 @@ mod mermaid_rendering {
     /// (the factory view's `[mermaid ... not rendered]` placeholder is
     /// a Factory-only affordance).
     #[test]
-    fn unsupported_sequence_diagram_falls_back_to_raw_code() {
-        let msg = text_block(SEQUENCE);
+    fn an_unsupported_diagram_falls_back_to_raw_code() {
+        let msg = text_block(UNSUPPORTED);
         let rows = render(&msg, MermaidMode::Streaming, 60);
         let text = row_text(&rows);
-        assert!(text.contains("sequenceDiagram"), "{text}");
+        assert!(text.contains("quadrantChart"), "{text}");
         assert!(!text.contains("not rendered"), "{text}");
     }
 

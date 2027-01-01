@@ -1908,13 +1908,15 @@ fn a_mermaid_fence_in_a_nodes_markdown_renders_as_a_diagram() {
 /// placeholder; its source never reaches the page either.
 #[test]
 fn an_unsupported_mermaid_type_renders_a_placeholder_not_source() {
-    let text = files_view("## Notes\n\n```mermaid\nsequenceDiagram\n    Alice->>Bob: hi\n```\n");
+    let text = files_view(
+        "## Notes\n\n```mermaid\nquadrantChart\n    title Effort vs Impact\n    x-axis Low --> High\n```\n",
+    );
     assert!(
-        text.contains("[mermaid sequenceDiagram not rendered]"),
+        text.contains("[mermaid quadrantChart not rendered]"),
         "{text}"
     );
     assert!(
-        !text.contains("Alice") && !text.contains("->>"),
+        !text.contains("Effort vs Impact") && !text.contains("x-axis"),
         "an unsupported diagram never dumps its source:\n{text}"
     );
 }
