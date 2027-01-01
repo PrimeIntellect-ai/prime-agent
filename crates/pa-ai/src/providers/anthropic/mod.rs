@@ -32,7 +32,7 @@ pub const API_ANTHROPIC_MESSAGES: &str = "anthropic-messages";
 /// Claude Code version mimicked in OAuth mode. The API gates newer models on the claimed client
 /// version (e.g. claude-opus-5.5 requires >= 2.280), so keep this at or above the latest released
 /// Claude Code.
-const CLAUDE_CODE_VERSION: &str = "2.1.281";
+const CLAUDE_CODE_VERSION: &str = "2.1.358";
 const FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 
@@ -648,7 +648,22 @@ mod subscription_identity_tests {
                 .map(|(_, value)| value.as_str())
         };
         let user_agent = header("user-agent").expect("the OAuth request sends a user-agent");
-        assert!(user_agent.starts_with("claude-cli/"), "got {user_agent}");
+        assert_eq!(
+            user_agent,
+            format!("claude-cli/{}", super::CLAUDE_CODE_VERSION)
+        );
+        let parsed: Vec<u32> = super::CLAUDE_CODE_VERSION
+            .split('.')
+            .map(|part| {
+                part.parse::<u32>()
+                    .expect("CLAUDE_CODE_VERSION segments are numeric")
+            })
+            .collect();
+        assert!(
+            parsed.as_slice() >= [2, 1, 290].as_slice(),
+            "Anthropic OAuth user-agent version must stay >= 2.1.290, got {}",
+            super::CLAUDE_CODE_VERSION
+        );
         assert_eq!(header("x-app"), Some("cli"));
         let beta = header("anthropic-beta").expect("the OAuth request sends the claude-code beta");
         assert!(beta.contains("claude-code-20250219"));
