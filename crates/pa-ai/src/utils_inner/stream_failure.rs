@@ -35,6 +35,35 @@ pub enum StreamFailureKind {
     Unknown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StopDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
+}
+
+impl StopDetails {
+    #[must_use]
+    pub fn from_raw(category: Option<&str>, explanation: Option<&str>) -> Option<Self> {
+        let category = category
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(truncate_raw_payload);
+        let explanation = explanation
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(truncate_raw_payload);
+        if category.is_none() && explanation.is_none() {
+            return None;
+        }
+        Some(Self {
+            category,
+            explanation,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StreamFailureInfo {
     pub kind: StreamFailureKind,
@@ -56,6 +85,12 @@ pub struct StreamFailureInfo {
         skip_serializing_if = "Option::is_none"
     )]
     pub retry_after_ms: Option<u64>,
+    #[serde(
+        rename = "stopDetails",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stop_details: Option<StopDetails>,
     /// Truncated raw provider payload for post-mortems.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<String>,
@@ -70,6 +105,7 @@ impl StreamFailureInfo {
             status: None,
             request_id: None,
             retry_after_ms: None,
+            stop_details: None,
             raw: None,
         }
     }
@@ -502,6 +538,15 @@ pub fn stream_failure_message(info: &StreamFailureInfo, detail: Option<&str>) ->
     if let Some(provider_error_type) = &info.provider_error_type {
         qualifiers.push(provider_error_type.clone());
     }
+    if let Some(category) = info
+        .stop_details
+        .as_ref()
+        .and_then(|details| details.category.as_deref())
+    {
+        if info.provider_error_type.as_deref() != Some(category) {
+            qualifiers.push(category.to_string());
+        }
+    }
     if let Some(status) = info.status {
         qualifiers.push(status.to_string());
     }
@@ -509,7 +554,12 @@ pub fn stream_failure_message(info: &StreamFailureInfo, detail: Option<&str>) ->
     if !qualifiers.is_empty() {
         let _ = write!(message, " ({})", qualifiers.join(", "));
     }
-    if let Some(detail) = detail {
+    let effective_detail = detail.or_else(|| {
+        info.stop_details
+            .as_ref()
+            .and_then(|details| details.explanation.as_deref())
+    });
+    if let Some(detail) = effective_detail {
         let _ = write!(message, ": {detail}");
     }
     if let Some(request_id) = &info.request_id {
@@ -588,9 +638,19 @@ pub fn classify_stream_failure(
 
 /// Failure for a stream that terminated with a provider stop/finish reason that maps to "error"
 /// (e.g. Anthropic "refusal", Gemini "SAFETY").
+#[must_use]
 pub fn stream_failure_from_stop_reason(
     raw_stop_reason: Option<&str>,
     request_id: Option<&str>,
+) -> StreamFailureError {
+    stream_failure_from_stop_reason_with_details(raw_stop_reason, request_id, None)
+}
+
+#[must_use]
+pub fn stream_failure_from_stop_reason_with_details(
+    raw_stop_reason: Option<&str>,
+    request_id: Option<&str>,
+    stop_details: Option<StopDetails>,
 ) -> StreamFailureError {
     let mut info = StreamFailureInfo {
         kind: match raw_stop_reason {
@@ -601,6 +661,7 @@ pub fn stream_failure_from_stop_reason(
         request_id: request_id.map(std::string::ToString::to_string),
         status: None,
         retry_after_ms: None,
+        stop_details,
         raw: None,
     };
     if info.kind == StreamFailureKind::Unknown
@@ -649,10 +710,7 @@ pub(crate) fn stream_drop_failure(open_block: OpenStreamBlock) -> StreamFailureE
     let info = StreamFailureInfo {
         kind: StreamFailureKind::StreamDrop,
         provider_error_type: Some("stream_drop".to_string()),
-        status: None,
-        request_id: None,
-        retry_after_ms: None,
-        raw: None,
+        ..StreamFailureInfo::unknown()
     };
     StreamFailureError {
         message: stream_failure_message(&info, Some(detail)),
@@ -748,6 +806,7 @@ fn extract_parts_from_http(error: &ProviderHttpError) -> ExtractedParts {
             status: error.status,
             request_id,
             retry_after_ms,
+            stop_details: None,
             raw: None,
         },
         detail: body_message,
@@ -884,6 +943,7 @@ pub fn record_stream_failure(
             "providerErrorType": info.provider_error_type,
             "status": info.status,
             "requestId": info.request_id,
+            "stopDetails": info.stop_details,
             "message": output.error_message,
             "cause": if raw_message == error_message {
                 serde_json::Value::Null

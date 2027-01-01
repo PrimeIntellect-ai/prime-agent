@@ -31,8 +31,8 @@ use crate::utils_inner::json_parse::{
 use crate::utils_inner::sse::{ServerSentEvent, SseDecoder};
 use crate::utils_inner::stream_failure::{
     classify_stream_failure, format_stream_failure_message, record_stream_failure,
-    stream_failure_from_stop_reason, stream_failure_message, truncate_raw_payload, ProviderError,
-    StreamFailureError, StreamFailureInfo, StreamFailureKind,
+    stream_failure_from_stop_reason_with_details, stream_failure_message, truncate_raw_payload,
+    ProviderError, StopDetails, StreamFailureError, StreamFailureInfo, StreamFailureKind,
 };
 
 const ANTHROPIC_MESSAGE_EVENTS: [&str; 6] = [
@@ -75,6 +75,7 @@ fn anthropic_sse_error(data: &str, request_id: Option<&str>) -> StreamFailureErr
         status: None,
         request_id,
         retry_after_ms: None,
+        stop_details: None,
         raw: Some(truncate_raw_payload(data)),
     };
     let message = stream_failure_message(&info, detail.as_deref());
@@ -278,6 +279,7 @@ async fn run_stream(
     let mut decoder = SseDecoder::new();
     let mut saw_message_start = false;
     let mut saw_message_end = false;
+    let mut stop_details: Option<StopDetails> = None;
 
     macro_rules! handle_event {
         ($event:expr) => {{
@@ -590,6 +592,16 @@ async fn run_stream(
                                     Err(message) => return Err(StopReasonError(message)),
                                 }
                             }
+                            if let Some(details) = delta.get("stop_details") {
+                                if let Some(details) = details.as_object() {
+                                    stop_details = StopDetails::from_raw(
+                                        details.get("category").and_then(Value::as_str),
+                                        details.get("explanation").and_then(Value::as_str),
+                                    );
+                                } else {
+                                    stop_details = None;
+                                }
+                            }
                         }
                         if let Some(usage) = event.get("usage") {
                             let get =
@@ -681,9 +693,10 @@ async fn run_stream(
         }
         if matches!(output.stop_reason, StopReason::Aborted | StopReason::Error) {
             return Err(ProviderError::StreamFailure(
-                stream_failure_from_stop_reason(
+                stream_failure_from_stop_reason_with_details(
                     output.stop_reason_raw.as_deref(),
                     request_id.as_deref(),
+                    stop_details.clone(),
                 ),
             ));
         }
@@ -749,4 +762,207 @@ where
     };
     on_event(event).map_err(ProviderError::Message)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Context, Message, Model, StopReason, UserMessage, UserMessageContent};
+    use serde_json::{json, Map};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn run_sse_delta_fixture(
+        delta: serde_json::Value,
+        request_id: Option<&str>,
+    ) -> crate::types::AssistantMessage {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let message_delta = json!({
+            "type": "message_delta",
+            "delta": delta,
+            "usage": {"output_tokens": 12}
+        });
+        let sse = format!(
+            concat!(
+                "event: message_start\n",
+                "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_ref\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{{\"input_tokens\":100,\"output_tokens\":1}}}}}}\n\n",
+                "event: message_delta\n",
+                "data: {}\n\n",
+                "event: message_stop\n",
+                "data: {{\"type\":\"message_stop\"}}\n\n"
+            ),
+            message_delta
+        );
+        let req_id_header = request_id
+            .map(|id| format!("request-id: {id}\r\n"))
+            .unwrap_or_default();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n{req_id_header}content-length: {}\r\nconnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let model: Model = serde_json::from_value(json!({
+            "id": "claude-haiku-5-5",
+            "name": "Claude Haiku 5.5",
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "baseUrl": format!("http://{addr}"),
+            "reasoning": false,
+            "input": ["text"],
+            "cost": {"input": 1, "output": 5, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 200_000,
+            "maxTokens": 8192
+        }))
+        .unwrap();
+        let context = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserMessageContent::Text("hello".into()),
+                timestamp: 0,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+        let mut options = AnthropicOptions::default();
+        options.base.api_key = Some("sk-ant-test".into());
+        let result = stream_anthropic(&model, &context, Some(&options))
+            .result()
+            .await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn refusal_stop_details_surfaces_category_explanation_and_diagnostics() {
+        let both = run_sse_delta_fixture(
+            json!({
+                "stop_reason": "refusal",
+                "stop_sequence": null,
+                "stop_details": {
+                    "type": "refusal",
+                    "category": "reasoning_extraction",
+                    "explanation": "Synthetic chain-of-thought extraction detected."
+                }
+            }),
+            Some("req_ref_1"),
+        )
+        .await;
+        assert_eq!(both.stop_reason, StopReason::Error);
+        assert_eq!(
+            both.error_message.as_deref(),
+            Some("Model refused to respond (refusal, reasoning_extraction): Synthetic chain-of-thought extraction detected. [request_id: req_ref_1]")
+        );
+        let diag = both
+            .diagnostics
+            .as_ref()
+            .and_then(|d| {
+                d.iter()
+                    .find(|entry| entry.type_ == "provider_stream_failure")
+            })
+            .expect("provider_stream_failure diagnostic");
+        let details = diag.details.as_ref().expect("diagnostic details");
+        assert_eq!(
+            details["stopDetails"],
+            json!({
+                "category": "reasoning_extraction",
+                "explanation": "Synthetic chain-of-thought extraction detected."
+            })
+        );
+
+        let cat_only = run_sse_delta_fixture(
+            json!({
+                "stop_reason": "refusal",
+                "stop_details": {
+                    "type": "refusal",
+                    "category": "cyber",
+                    "explanation": null
+                }
+            }),
+            Some("req_ref_2"),
+        )
+        .await;
+        assert_eq!(
+            cat_only.error_message.as_deref(),
+            Some("Model refused to respond (refusal, cyber) [request_id: req_ref_2]")
+        );
+
+        let exp_only = run_sse_delta_fixture(
+            json!({
+                "stop_reason": "refusal",
+                "stop_details": {
+                    "type": "refusal",
+                    "category": null,
+                    "explanation": "Blocked by policy."
+                }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(
+            exp_only.error_message.as_deref(),
+            Some("Model refused to respond (refusal): Blocked by policy.")
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_stop_details_absent_null_or_empty_preserves_existing_format() {
+        for delta in [
+            json!({"stop_reason": "refusal", "stop_details": null}),
+            json!({"stop_reason": "refusal", "stop_details": "unexpected"}),
+            json!({"stop_reason": "refusal", "stop_details": {"category": "   ", "explanation": ""}}),
+            json!({"stop_reason": "refusal"}),
+        ] {
+            let msg = run_sse_delta_fixture(delta, Some("req_ref_3")).await;
+            assert_eq!(
+                msg.error_message.as_deref(),
+                Some("Model refused to respond (refusal) [request_id: req_ref_3]")
+            );
+            let diag = msg
+                .diagnostics
+                .as_ref()
+                .and_then(|d| {
+                    d.iter()
+                        .find(|entry| entry.type_ == "provider_stream_failure")
+                })
+                .expect("provider_stream_failure diagnostic");
+            assert!(
+                diag.details
+                    .as_ref()
+                    .and_then(|d| d.get("stopDetails"))
+                    .is_none(),
+                "absent/empty stop_details must omit stopDetails from diagnostics"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refusal_stop_details_truncates_oversized_explanation() {
+        let long_exp = "E".repeat(5_000);
+        let bounded = run_sse_delta_fixture(
+            json!({
+                "stop_reason": "refusal",
+                "stop_details": {
+                    "category": "bio",
+                    "explanation": long_exp
+                }
+            }),
+            None,
+        )
+        .await;
+        let err_msg = bounded.error_message.as_deref().unwrap_or_default();
+        assert!(err_msg.starts_with("Model refused to respond (refusal, bio): "));
+        assert!(
+            err_msg.len() < 2_200,
+            "explanation must be truncated: len={}",
+            err_msg.len()
+        );
+    }
 }
