@@ -301,7 +301,10 @@ async fn run_stream(
     }
 
     if response.status >= 400 {
-        let body = response.read_all_text().await.unwrap_or_default();
+        let body = response
+            .read_text_bounded(crate::utils_inner::http::MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(mistral_http_error(
             response.status,
             &body,
@@ -322,7 +325,7 @@ async fn run_stream(
             let Some(chunk) = response.next_text().await? else {
                 break;
             };
-            for sse in decoder.push_text(&chunk) {
+            for sse in decoder.push_text(&chunk)? {
                 if sse.data.trim().is_empty() || sse.data.trim() == "[DONE]" {
                     continue;
                 }
@@ -332,7 +335,7 @@ async fn run_stream(
                 state.handle_chunk(&parsed, model, output, writer);
             }
         }
-        for sse in decoder.finish() {
+        for sse in decoder.finish()? {
             if sse.data.trim().is_empty() || sse.data.trim() == "[DONE]" {
                 continue;
             }

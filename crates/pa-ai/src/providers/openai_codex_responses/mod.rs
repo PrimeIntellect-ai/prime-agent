@@ -579,7 +579,7 @@ async fn run_sse_stream(
             };
             process_sse_chunk(&chunk, &mut decoder, model, &mut processor)?;
         }
-        for sse in decoder.finish() {
+        for sse in decoder.finish()? {
             if sse.data.trim().is_empty() || sse.data.trim() == "[DONE]" {
                 continue;
             }
@@ -621,7 +621,7 @@ fn process_sse_chunk(
     _model: &Model,
     processor: &mut ResponsesStreamProcessor<'_>,
 ) -> Result<(), ProviderError> {
-    for sse in decoder.push_text(chunk) {
+    for sse in decoder.push_text(chunk)? {
         if sse.data.trim().is_empty() || sse.data.trim() == "[DONE]" {
             continue;
         }

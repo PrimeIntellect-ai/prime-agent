@@ -95,12 +95,22 @@ impl H2Response {
     }
 
     /// Read the entire body as text (for error responses).
-    pub(crate) async fn read_all_text(&mut self) -> Result<String, ProviderError> {
-        let mut out = String::new();
-        while let Some(chunk) = self.next_bytes().await? {
-            out.push_str(&String::from_utf8_lossy(&chunk));
+    pub(crate) async fn read_text_bounded(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<String, ProviderError> {
+        let mut buf = Vec::new();
+        while buf.len() < max_bytes {
+            let Some(chunk) = self.next_bytes().await? else {
+                break;
+            };
+            let take = chunk.len().min(max_bytes - buf.len());
+            buf.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                break;
+            }
         }
-        Ok(out)
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
     /// Classify a mid-body h2 failure into the TS transport's failure texts.
@@ -497,5 +507,51 @@ mod h2_wire_tests {
             Err(error) => error.to_string(),
         };
         assert_eq!(error, "Protocol error");
+    }
+
+    #[tokio::test]
+    async fn read_text_bounded_caps_h2_error_body_and_rejoins_split_utf8() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut conn = ::h2::server::handshake(socket).await.unwrap();
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let response = http::Response::builder().status(500).body(()).unwrap();
+                let mut send = respond.send_response(response, false).unwrap();
+                send.send_data(bytes::Bytes::from_static(b"err \xE4"), false)
+                    .unwrap();
+                send.send_data(bytes::Bytes::from_static(b"\xBD\xA0! extra-tail"), true)
+                    .unwrap();
+            }
+            while conn.accept().await.is_some() {}
+        });
+
+        let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (client, conn) = ::h2::client::handshake(socket).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut ready = client.ready().await.unwrap();
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("http://localhost/")
+            .body(())
+            .unwrap();
+        let (resp_fut, _send) = ready.send_request(request, true).unwrap();
+        let resp = resp_fut.await.unwrap();
+        let mut h2_resp = H2Response {
+            status: resp.status().as_u16(),
+            headers: std::collections::HashMap::new(),
+            body: resp.into_body(),
+            signal: None,
+            connection: ConnectionErrorProfile::AwsHttp2 {
+                host: "localhost".to_string(),
+                port: 443,
+            },
+            observer: crate::providers::bedrock::goaway::GoAwayObserver::default(),
+        };
+        let text = h2_resp.read_text_bounded(8).await.unwrap();
+        assert_eq!(text, "err 你!");
     }
 }

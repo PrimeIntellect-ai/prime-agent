@@ -262,7 +262,10 @@ async fn run_stream(
         .cloned();
 
     if response.status >= 400 {
-        let body = response.read_all_text().await.unwrap_or_default();
+        let body = response
+            .read_text_bounded(crate::utils_inner::http::MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(ProviderError::from_http_status_body(
             response.status,
             &body,
@@ -650,13 +653,13 @@ async fn run_stream(
             let Some(chunk) = response.next_text().await? else {
                 break;
             };
-            for sse in decoder.push_text(&chunk) {
+            for sse in decoder.push_text(&chunk)? {
                 handle_sse(&sse, request_id.as_deref(), |event| {
                     handle_event!(event).map_err(|error| error.0)
                 })?;
             }
         }
-        for sse in decoder.finish() {
+        for sse in decoder.finish()? {
             handle_sse(&sse, request_id.as_deref(), |event| {
                 handle_event!(event).map_err(|error| error.0)
             })?;

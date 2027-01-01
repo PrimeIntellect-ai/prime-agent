@@ -12,6 +12,9 @@ use crate::utils::stream_failure::{
     ProviderHttpError,
 };
 
+/// Default upper bound (1 MiB) for reading non-2xx provider error bodies.
+pub const MAX_ERROR_BODY_BYTES: usize = 1024 * 1024;
+
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static H2_ALPN_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
@@ -188,6 +191,29 @@ impl HttpResponse {
             out.push_str(&chunk);
         }
         Ok(out)
+    }
+
+    /// Read at most `max_bytes` raw bytes from the response body and decode
+    /// once as lossy UTF-8 so split multi-byte characters are not corrupted and
+    /// oversized error bodies cannot exhaust memory.
+    pub async fn read_text_bounded(&mut self, max_bytes: usize) -> Result<String, ProviderError> {
+        let mut buf = Vec::new();
+        if !self.utf8_tail.is_empty() {
+            let take = self.utf8_tail.len().min(max_bytes);
+            buf.extend_from_slice(&self.utf8_tail[..take]);
+            self.utf8_tail.clear();
+        }
+        while buf.len() < max_bytes {
+            let Some(chunk) = self.next_bytes().await? else {
+                break;
+            };
+            let take = chunk.len().min(max_bytes - buf.len());
+            buf.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                break;
+            }
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 }
 
@@ -471,5 +497,21 @@ mod tests {
                 Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn read_text_bounded_caps_bytes_and_preserves_split_utf8() {
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let addr =
+            serve_split_body(b"hi \xE4".to_vec(), b"\xBD\xA0! trailing".to_vec(), hold_rx).await;
+        let _ = hold_tx.send(());
+        let mut response = send(RequestOptions::new(
+            reqwest::Method::GET,
+            format!("http://{addr}/"),
+        ))
+        .await
+        .unwrap();
+        let text = response.read_text_bounded(7).await.unwrap();
+        assert_eq!(text, "hi 你!");
     }
 }

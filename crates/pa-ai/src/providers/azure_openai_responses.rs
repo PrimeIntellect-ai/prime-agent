@@ -374,7 +374,10 @@ async fn run_stream(
     let request_id = response.headers.get("x-request-id").cloned();
 
     if response.status >= 400 {
-        let body = response.read_all_text().await.unwrap_or_default();
+        let body = response
+            .read_text_bounded(crate::utils_inner::http::MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(ProviderError::from_http_status_body(
             response.status,
             &body,
@@ -401,7 +404,7 @@ async fn run_stream(
                 let Some(chunk) = response.next_text().await? else {
                     break;
                 };
-                for sse in decoder.push_text(&chunk) {
+                for sse in decoder.push_text(&chunk)? {
                     if sse.data.trim().is_empty() {
                         continue;
                     }
@@ -412,7 +415,7 @@ async fn run_stream(
                     processor.handle_event(&event)?;
                 }
             }
-            for sse in decoder.finish() {
+            for sse in decoder.finish()? {
                 if sse.data.trim().is_empty() {
                     continue;
                 }

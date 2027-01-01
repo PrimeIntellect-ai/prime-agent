@@ -663,7 +663,10 @@ async fn run_stream(
     // and whose `APIError` message the provider surfaces verbatim as the assistant message's error
     // message.
     if !(200..300).contains(&response.status) {
-        let body = response.read_all_text().await.unwrap_or_default();
+        let body = response
+            .read_text_bounded(crate::utils_inner::http::MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(openai_http_error(
             Some(response.status),
             &body,
@@ -748,7 +751,7 @@ async fn read_stream(
 ) -> Result<(), ProviderError> {
     let mut decoder = SseDecoder::new();
     while let Some(text) = response.next_text().await? {
-        for event in decoder.push_text(&text) {
+        for event in decoder.push_text(&text)? {
             if mark_done_marker(&event, state) {
                 // A held-open body past [DONE] never EOFs; the marker
                 // ends the stream.
@@ -757,7 +760,7 @@ async fn read_stream(
             handle_event(&event, response, model, cache_write_cost, state, writer)?;
         }
     }
-    for event in decoder.finish() {
+    for event in decoder.finish()? {
         if mark_done_marker(&event, state) {
             continue;
         }
