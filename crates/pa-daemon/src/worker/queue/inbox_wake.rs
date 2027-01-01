@@ -3,6 +3,7 @@ use super::super::inbox_router::{
 };
 use super::super::{json, Arc, Mutex, SessionCore, Value, WorkerRecoveryJournal};
 use super::mechanics::{checkpoint_queue_recovery, clear_withdrawn_progress_note};
+use super::row_classifiers::row_wakes_a_cell;
 use super::row_classifiers::{
     arrival_delivers_agent_message, batch_covers_bash_done, batch_covers_cell_done,
     batch_delivers_agent_message, batch_wakes_a_cell, is_bash_completion_notice_for,
@@ -60,7 +61,13 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
         // The trimmed batch's wake eligibility and cell-delivery bit
         // re-render with the row (a consumed message can be the batch's
         // only wakeable input; the cell completions it leaves stay covered).
-        let wakes_cell = batch_wakes_a_cell(&batch);
+        let existing_disarmed = core_guard
+            .steering
+            .iter()
+            .chain(core_guard.follow_up.iter())
+            .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
+            .any(|item| !row_wakes_a_cell(item));
+        let wakes_cell = batch_wakes_a_cell(&batch) && !existing_disarmed;
         let covers_cell_done = batch_covers_cell_done(&batch);
         let covers_bash_done = batch_covers_bash_done(&batch);
         let shown = core_guard.inbox_shown_unaccepted.clone();
@@ -111,9 +118,10 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
             .chain(follow_up.iter_mut())
             .filter(|item| item.queue_key.as_deref() == Some(INBOX_REMINDER_QUEUE_KEY))
         {
-            // A reminder stays wakeable input and is nobody's pending
-            // cell delivery.
-            if rerender_inbox_notice(item, &reminder, count, true, false, false, false) {
+            // Preserve an already-disarmed reminder so partial inbox reads
+            // do not re-arm it to interrupt subsequent cells.
+            let reminder_wakes = row_wakes_a_cell(item);
+            if rerender_inbox_notice(item, &reminder, count, reminder_wakes, false, false, false) {
                 changed = true;
             }
         }

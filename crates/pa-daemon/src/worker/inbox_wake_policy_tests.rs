@@ -537,3 +537,161 @@ async fn unaccepted_inlined_agent_message_restores_steering_cut_on_queued_arriva
         );
     }
 }
+
+#[tokio::test]
+async fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_background_notices_only() {
+    let mut core = SessionCore::test_core(None, "/tmp".to_string());
+    let arrival = pa_core::session_engine::inbox::create_inbox_notice_row(
+        "heartbeat fired",
+        pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
+        1,
+        true,
+        false,
+        false,
+        false,
+        1_000,
+    );
+    let direct_heartbeat = json!({
+        "customType": "heartbeat_prompt",
+        "content": "ping",
+        "display": true,
+    });
+    for (msg, row, key) in [
+        ("heartbeat", arrival, Some("heartbeat:hb-1".to_string())),
+        (
+            "direct",
+            direct_heartbeat,
+            Some("heartbeat:hb-2".to_string()),
+        ),
+    ] {
+        core.steering.push_back(QueuedItem {
+            message: msg.to_string(),
+            priority: QueuePriority::Background,
+            preview: None,
+            images: Vec::new(),
+            policy: TurnPolicy::Queued,
+            agent_message: None,
+            custom_message: Some(row),
+            admission_id: None,
+            queue_key: key,
+            done: None,
+            queue_visible: true,
+            forced_batch: false,
+        });
+    }
+    assert!(core.steering.iter().any(row_wakes_a_cell));
+
+    queue::disarm_background_wake_rows(&mut core);
+    assert!(
+        !core.steering.iter().any(row_wakes_a_cell),
+        "disarmed background wakes must not re-interrupt subsequent cells"
+    );
+
+    core.steering.push_back(QueuedItem {
+        message: "stop now".to_string(),
+        priority: QueuePriority::Human,
+        preview: None,
+        images: Vec::new(),
+        policy: TurnPolicy::Queued,
+        agent_message: None,
+        custom_message: None,
+        admission_id: Some("user-1".to_string()),
+        queue_key: None,
+        done: None,
+        queue_visible: true,
+        forced_batch: false,
+    });
+    queue::disarm_background_wake_rows(&mut core);
+    assert!(
+        core.steering.iter().any(row_wakes_a_cell),
+        "real user steering must stay armed for cell wakes"
+    );
+
+    // Caller-supplied custom user steer (no admission_id, no background queue_key)
+    // must never be disarmed as a background wake.
+    core.steering.clear();
+    core.steering.push_back(QueuedItem {
+        message: "custom user steer".to_string(),
+        priority: QueuePriority::Background,
+        preview: None,
+        images: Vec::new(),
+        policy: TurnPolicy::Queued,
+        agent_message: None,
+        custom_message: Some(json!({
+            "customType": "user_extension_steer",
+            "content": "switch approach",
+            "display": true,
+        })),
+        admission_id: None,
+        queue_key: None,
+        done: None,
+        queue_visible: true,
+        forced_batch: false,
+    });
+    queue::disarm_background_wake_rows(&mut core);
+    assert!(
+        core.steering.iter().any(row_wakes_a_cell),
+        "custom user steer rows must stay armed for cell wakes"
+    );
+
+    // A disarmed inbox reminder must stay disarmed across partial-read refreshes.
+    let (worker, inbox, arrivals, notify) = routing_state();
+    inbox.push(
+        InboxNotice {
+            class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+            sender: None,
+            text: "first done".to_string(),
+            meta: Map::new(),
+        },
+        1_000,
+    );
+    inbox.push(
+        InboxNotice {
+            class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+            sender: None,
+            text: "second done".to_string(),
+            meta: Map::new(),
+        },
+        2_000,
+    );
+    worker.core.lock().unwrap().busy = true;
+    assert!(queue::admit_inbox_reminder(
+        &worker.recovery,
+        &worker.core,
+        &notify,
+        &inbox,
+        || false,
+        None,
+    ));
+    assert!(worker
+        .core
+        .lock()
+        .unwrap()
+        .steering
+        .iter()
+        .any(row_wakes_a_cell));
+    queue::disarm_background_wake_rows(&mut worker.core.lock().unwrap());
+    assert!(!worker
+        .core
+        .lock()
+        .unwrap()
+        .steering
+        .iter()
+        .any(row_wakes_a_cell));
+    let drained = inbox.read(&pa_core::session_engine::inbox::InboxReadFilter {
+        before_ms: Some(1_500),
+        ..Default::default()
+    });
+    assert_eq!(drained.len(), 1);
+    queue::refresh_inbox_wake_rows_locked(&mut worker.core.lock().unwrap(), &arrivals, &inbox);
+    assert!(
+        !worker
+            .core
+            .lock()
+            .unwrap()
+            .steering
+            .iter()
+            .any(row_wakes_a_cell),
+        "refreshing a disarmed reminder after a partial read must not re-arm it"
+    );
+}
