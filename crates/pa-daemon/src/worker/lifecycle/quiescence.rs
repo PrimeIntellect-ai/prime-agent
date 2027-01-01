@@ -36,7 +36,7 @@ impl Worker {
     /// terminal notice (a queued turn) drains inside the barrier exactly
     /// like TS's "work may start at the child-settlement boundary"
     /// re-check.
-    async fn wait_until_quiescent(&self, payload: &Value) {
+    pub(super) async fn wait_until_quiescent(&self, payload: &Value) {
         let children = if payload.get("waitForRlmQuiescence").and_then(Value::as_bool) == Some(true)
         {
             self.agent_engine
@@ -54,6 +54,8 @@ impl Worker {
             // that settles between the read and the await still wakes
             // this waiter.
             let settled = children.settle_notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
             if !children.any_running().await {
                 // A settle funnel queues its terminal-notice follow-up BEFORE it
                 // marks the run settled, so one more idle wait drains the owed
@@ -196,6 +198,8 @@ impl Worker {
                 return;
             };
             let settled = children.settle_notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
             let idle = self.idle_notify.notified();
             tokio::pin!(idle);
             idle.as_mut().enable();
