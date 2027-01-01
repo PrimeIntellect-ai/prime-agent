@@ -205,10 +205,6 @@ impl AgentSession {
             .lock()
             .expect("compaction summary reset sink lock")
             .clone();
-        let block_images = self
-            .refinement_settings
-            .as_ref()
-            .is_some_and(|settings| settings.reopen().get_block_images());
         let live_context = {
             let state = self.agent.state().await;
             let tools = state
@@ -224,7 +220,7 @@ impl AgentSession {
                 crate::session_engine::compaction_exec::LiveCompactionContext {
                     system_prompt: state.system_prompt,
                     tools,
-                    block_images,
+                    block_images: false,
                 },
             )
         };
@@ -325,6 +321,14 @@ impl AgentSession {
             }
             let digest_inputs = self.harness_digest_inputs().await;
             compaction_trace::trace("compact.digest_captured", &serde_json::Value::Null);
+            let block_images = self
+                .refinement_settings
+                .as_ref()
+                .is_some_and(|settings| settings.reopen().get_block_images());
+            let live_context = options.live_context.clone().map(|mut ctx| {
+                ctx.block_images = block_images;
+                ctx
+            });
             let attempt_options = crate::session_engine::compact_session::CompactOptions {
                 model: options.model.clone(),
                 api_key: options.api_key.clone(),
@@ -336,7 +340,7 @@ impl AgentSession {
                 summary_delta: options.summary_delta.clone(),
                 summary_reset: options.summary_reset.clone(),
                 semantic_edges: options.semantic_edges.clone(),
-                live_context: options.live_context.clone(),
+                live_context,
             };
             let summaries = UncommittedSummaries {
                 store: std::sync::Arc::clone(&self.usage_store),
