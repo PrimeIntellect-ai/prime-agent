@@ -216,6 +216,8 @@ impl RestoreProgress {
             // Register interest before re-checking: a settle that runs
             // between the check and the registration must still wake us.
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let (settled, generation) = {
                 let state = self.state.lock().unwrap();
                 (

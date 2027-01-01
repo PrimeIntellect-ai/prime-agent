@@ -832,3 +832,69 @@ async fn a_replaced_refinement_session_stays_without_the_effort_layer() {
         "the replacement rebind dropped the refinement-child lane"
     );
 }
+
+#[tokio::test]
+async fn wait_until_quiescent_preserves_settle_wakeup_fired_during_any_running() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let supervisor_socket = dir.path().join("supervisor.sock");
+    let config = WorkerConfig {
+        socket_path: dir.path().join("w.sock"),
+        supervisor_socket_path: supervisor_socket,
+        token: "t".to_string(),
+        worker_instance_id: String::new(),
+        active_session_id: "settled-wakeup".to_string(),
+        agent_dir: dir.path().join("agent"),
+        recovery_journal_path: dir.path().join("recovery.jsonl"),
+        telemetry_disabled: Some(true),
+        script: None,
+    };
+    let worker = Worker::new(config, None);
+    let children = worker
+        .agent_engine
+        .as_ref()
+        .and_then(|engine| engine.children.clone())
+        .expect("worker owns child registry");
+
+    // Hold the children mutex with one running child so the first poll
+    // executes `settled.as_mut().enable()` and then suspends inside
+    // `children.any_running().await` BEFORE `settled.await` is ever polled.
+    let guard = children.test_lock_and_seed_running_child();
+    let payload = json!({ "waitForRlmQuiescence": true });
+    let mut wait = Box::pin(worker.wait_until_quiescent(&payload));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        Pin::new(&mut wait).poll(&mut cx),
+        Poll::Pending,
+        "first poll suspends at children.any_running().await before settled.await is polled"
+    );
+
+    // Fire settle_notify while suspended at any_running().await and mark
+    // the session busy so the next loop iteration parks on idle_notify
+    // instead of returning early. Without `settled.as_mut().enable()`,
+    // this notify_waiters() is lost and `wait` remains stuck on settled.await.
+    children.test_notify_settled();
+    worker.core.lock().unwrap().busy = true;
+    drop(guard);
+
+    assert_eq!(
+        Pin::new(&mut wait).poll(&mut cx),
+        Poll::Pending,
+        "second poll consumes the enabled settle wakeup and parks on idle_notify"
+    );
+
+    // Clear the child and wake ONLY idle_notify (never settle_notify again):
+    // succeeds only if the prior settle wakeup was preserved by enable().
+    children.test_clear_children();
+    worker.core.lock().unwrap().busy = false;
+    worker.idle_notify.notify_waiters();
+
+    assert_eq!(
+        Pin::new(&mut wait).poll(&mut cx),
+        Poll::Ready(()),
+        "enabled settle waiter must preserve notify_waiters() fired before settled.await"
+    );
+}

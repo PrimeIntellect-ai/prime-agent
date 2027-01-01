@@ -200,6 +200,8 @@ impl Worker {
             // the two still wakes this waiter (`notify_waiters` reaches
             // registered futures).
             let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let core = self.core.lock().unwrap();
                 if !core.busy && !core.compacting {
