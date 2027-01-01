@@ -1519,7 +1519,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "pa-agent"
-version = "0.10.10"
+version = "0.10.11-beta.12"
 dependencies = [
  "anyhow",
  "pa-types",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "pa-ai"
-version = "0.10.10"
+version = "0.10.11-beta.12"
 dependencies = [
  "anyhow",
  "base64",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "pa-cli"
-version = "0.10.10"
+version = "0.10.11-beta.12"
 dependencies = [
  "anyhow",
  "base64",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "pa-core"
-version = "0.10.10"
+version = "0.10.11-beta.12"
 dependencies = [
  "anyhow",
  "base64",
@@ -1639,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "pa-daemon"
-version = "0.10.10"
+version = "0.10.11-beta.12"
 dependencies = [
  "anyhow",
  "filetime",
@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "pa-factory"
-version = "0.10.10"
+version = "0.10.11-beta.12"
 dependencies = [
  "serde",
  "serde_json",
@@ -1680,7 +1680,7 @@ dependencies = [
 
 [[package]]
 name = "pa-models"
-version = "0.10.10"
+version = "0.10.11-beta.12"
 dependencies = [
  "hex",
  "hmac",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "pa-perf"
-version = "0.10.10"
+version = "0.10.11-beta.12"
 dependencies = [
  "anyhow",
  "clap",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "pa-telemetry"
-version = "0.10.10"
+version = "0.10.11-beta.12"
 dependencies = [
  "anyhow",
  "pa-types",
@@ -1733,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "pa-tui"
-version = "0.10.10"
+version = "0.10.11-beta.12"
 dependencies = [
  "anyhow",
  "base64",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "pa-types"
-version = "0.10.10"
+version = "0.10.11-beta.12"
 dependencies = [
  "anyhow",
  "libc",
