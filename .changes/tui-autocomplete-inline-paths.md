@@ -1,0 +1,1 @@
+- Displayed file paths inline in the TUI `@` autocomplete menu.
