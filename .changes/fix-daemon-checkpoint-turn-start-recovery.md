@@ -1,0 +1,1 @@
+- Checkpoint turn start (`turn_started`) in the worker recovery journal once a turn commits its input row so crash recovery delivers the update-restart continuation prompt instead of replaying an already-started prompt verbatim while preserving unstarted queued prompts.

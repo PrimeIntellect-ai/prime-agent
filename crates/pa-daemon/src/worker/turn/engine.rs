@@ -2,8 +2,8 @@ use crate::engine::{AssistantSnapshot, EngineEvent, PromptRequest, SessionEngine
 use crate::protocol::{create_daemon_event_meta, DaemonOutbound};
 use crate::types::SessionActionSnapshot;
 use crate::worker::{
-    consume_shown_inbox_items_locked, session_snapshot, EventPump, SessionCore, TurnSettle,
-    ABORTED_TURN_SETTLE_ERROR,
+    checkpoint_queue_recovery, consume_shown_inbox_items_locked, session_snapshot, EventPump,
+    QueueCheckpoint, SessionCore, TurnSettle, WorkerRecoveryJournal, ABORTED_TURN_SETTLE_ERROR,
 };
 use pa_core::session_engine::inbox::{InboxArrivals, SessionInbox};
 use serde_json::{json, Map, Value};
@@ -26,6 +26,9 @@ pub(super) struct EngineTurnInputs<'a> {
     pub(super) herdr_run_end_seen: &'a Arc<AtomicBool>,
     pub(super) batch_len: usize,
     pub(super) custom_accepted_row: bool,
+    pub(super) is_session_command: bool,
+    pub(super) turn_recovery: &'a Arc<Mutex<Option<WorkerRecoveryJournal>>>,
+    pub(super) turn_core: &'a Arc<Mutex<SessionCore>>,
     pub(super) arrival_row: Option<usize>,
     pub(super) inbox_arrivals: &'a InboxArrivals,
     pub(super) inbox: &'a Option<Arc<SessionInbox>>,
@@ -51,6 +54,9 @@ pub(super) fn drive_engine_events(
         herdr_run_end_seen,
         batch_len,
         custom_accepted_row,
+        is_session_command,
+        turn_recovery,
+        turn_core,
         arrival_row,
         inbox_arrivals,
         inbox,
@@ -238,6 +244,7 @@ pub(super) fn drive_engine_events(
                 );
             }
         }
+        let mut row_persisted = true;
         match &event {
             EngineEvent::ModelChange(change) => {
                 if let Some(Err(error)) = core.store.as_mut().map(|store| {
@@ -257,7 +264,15 @@ pub(super) fn drive_engine_events(
             | EngineEvent::AssistantMessage(message)
             | EngineEvent::ToolResultMessage(message) => {
                 if let Some(store) = core.store.as_mut() {
-                    let _ = store.persist_entry("message", json!({ "message": message }));
+                    if store
+                        .persist_entry("message", json!({ "message": message }))
+                        .is_err()
+                        && !emitting_prefix_rows.get()
+                        && accepted_rows < batch_len
+                        && matches!(event, EngineEvent::UserMessage(_))
+                    {
+                        row_persisted = false;
+                    }
                 }
             }
             // The in-flight tool-call set, updated under the same core lock
@@ -274,15 +289,23 @@ pub(super) fn drive_engine_events(
             }
             EngineEvent::CustomMessage(message) => {
                 if let Some(store) = core.store.as_mut() {
-                    let _ = store.persist_entry(
-                        "custom_message",
-                        json!({
-                            "customType": message.get("customType").cloned().unwrap_or(Value::Null),
-                            "content": message.get("content").cloned().unwrap_or(Value::Null),
-                            "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
-                            "details": message.get("details").cloned().unwrap_or(Value::Null),
-                        }),
-                    );
+                    if store
+                        .persist_entry(
+                            "custom_message",
+                            json!({
+                                "customType": message.get("customType").cloned().unwrap_or(Value::Null),
+                                "content": message.get("content").cloned().unwrap_or(Value::Null),
+                                "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
+                                "details": message.get("details").cloned().unwrap_or(Value::Null),
+                            }),
+                        )
+                        .is_err()
+                        && !emitting_prefix_rows.get()
+                        && accepted_rows < batch_len
+                        && custom_accepted_row
+                    {
+                        row_persisted = false;
+                    }
                 }
             }
             EngineEvent::Compaction { entry, .. } => {
@@ -315,6 +338,7 @@ pub(super) fn drive_engine_events(
         }
         // The `committing`/`running` transitions ride the events that mark the moments.
         let mut action_frame: Option<SessionActionSnapshot> = None;
+        let mut checkpoint_turn_started = false;
         if !emitting_prefix_rows.get()
             && accepted_rows < batch_len
             && (matches!(event, EngineEvent::UserMessage(_))
@@ -334,6 +358,22 @@ pub(super) fn drive_engine_events(
                 }
                 action_frame = Some(session_snapshot(&core));
             }
+            let has_durable_store = core
+                .store
+                .as_ref()
+                .is_some_and(|store| !store.path.as_os_str().is_empty());
+            if row_persisted && has_durable_store && !is_session_command {
+                if let Some((_, tail)) = core.unaccepted_turn_tail.as_mut() {
+                    if let Some(slot) = tail.get_mut(accepted_rows - 1) {
+                        *slot = None;
+                    }
+                    if tail.iter().all(Option::is_none) {
+                        core.unaccepted_turn_tail = None;
+                    }
+                }
+                core.turn_started = true;
+                checkpoint_turn_started = true;
+            }
         } else if !active_running
             && matches!(
                 event,
@@ -346,8 +386,16 @@ pub(super) fn drive_engine_events(
             }
             action_frame = Some(session_snapshot(&core));
         }
+        let mut checkpoint_turn_settled = false;
         let done_result = match &event {
             EngineEvent::Done(result) => {
+                if core.turn_cancelled {
+                    core.unaccepted_turn_tail = None;
+                }
+                if core.turn_started {
+                    core.turn_started = false;
+                    checkpoint_turn_settled = true;
+                }
                 match result {
                     Ok(()) => {
                         core.turn_completed = true;
@@ -371,6 +419,13 @@ pub(super) fn drive_engine_events(
             // The aborted settle carries its classification
             // structurally, not through the error text.
             EngineEvent::DoneAborted => {
+                if core.turn_cancelled {
+                    core.unaccepted_turn_tail = None;
+                }
+                if core.turn_started {
+                    core.turn_started = false;
+                    checkpoint_turn_settled = true;
+                }
                 core.last_turn_error = None;
                 Some(TurnSettle::Aborted)
             }
@@ -717,6 +772,23 @@ pub(super) fn drive_engine_events(
             turn_coalescer.send_direct(&direct_payloads, events);
         }
         drop(core);
+        if checkpoint_turn_started {
+            checkpoint_queue_recovery(
+                turn_recovery,
+                turn_core,
+                QueueCheckpoint::Admitted {
+                    operation: "turn_started",
+                },
+            );
+        } else if checkpoint_turn_settled {
+            checkpoint_queue_recovery(
+                turn_recovery,
+                turn_core,
+                QueueCheckpoint::Settle {
+                    operation: "turn_end",
+                },
+            );
+        }
         // The waiting response must observe the frames'
         // sequences and resolves only after the idle flip.
         if let Some(result) = done_result {
