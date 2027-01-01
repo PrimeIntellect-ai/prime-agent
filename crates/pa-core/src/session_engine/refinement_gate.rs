@@ -147,6 +147,34 @@ mod tests {
     async fn cold_and_resumed_disabled_sessions_omit_saved_harness_context() {
         let tmp = tempfile::tempdir().unwrap();
         let agent_dir = tmp.path().join("agent");
+        let mut harness_state = crate::refinement::empty_harness_state();
+        harness_state
+            .entries
+            .get_mut(&crate::refinement::RefinementKind::Memory)
+            .unwrap()
+            .insert(
+                "gate_seed".to_string(),
+                crate::refinement::HarnessEntry {
+                    id: "gate_seed".to_string(),
+                    kind: crate::refinement::RefinementKind::Memory,
+                    title: "Gate seed".to_string(),
+                    content: "Saved memory for refinement gate test.".to_string(),
+                    path: "general".to_string(),
+                    scope: Some(crate::refinement::HarnessScope::Global),
+                    reference: serde_json::Map::default(),
+                    arguments: serde_json::Map::default(),
+                    metadata: serde_json::Map::default(),
+                    source: "agent".to_string(),
+                    created_at: "2026-09-07T00:00:00.000Z".to_string(),
+                    updated_at: "2026-09-07T00:00:00.000Z".to_string(),
+                    version: 1,
+                },
+            );
+        crate::refinement::save_harness_state(
+            &crate::refinement::get_global_harness_state_dir(&agent_dir),
+            &harness_state,
+        )
+        .unwrap();
         let mut settings = SettingsManager::create(tmp.path(), &agent_dir);
         settings.set_harness_refinements(false).unwrap();
         let model: pa_agent::types::Model = serde_json::from_value(serde_json::json!({

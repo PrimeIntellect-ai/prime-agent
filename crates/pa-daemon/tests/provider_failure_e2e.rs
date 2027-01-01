@@ -1210,16 +1210,11 @@ fn provider_failure_recovered_by_retry_settles_the_turn() {
     };
     assert_eq!(
         roles_of(agent_ends[0]),
-        ["custom", "user", "assistant"],
-        "the initial run's message set (the deferred harness digest rides first): {agent_ends:?}"
+        ["user", "assistant"],
+        "the initial run's message set (empty harness omits digest row): {agent_ends:?}"
     );
     assert_eq!(
-        agent_ends[0]["messages"][0]["customType"],
-        json!("harness_digest"),
-        "the deferred digest row is the run's first message"
-    );
-    assert_eq!(
-        agent_ends[0]["messages"][2]["stopReason"],
+        agent_ends[0]["messages"][1]["stopReason"],
         json!("error"),
         "the initial run ends on the error row"
     );

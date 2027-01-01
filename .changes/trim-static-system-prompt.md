@@ -1,0 +1,1 @@
+- Tighten static system prompt layers, omit unused subagent sections when spawning is disabled, compact skills XML, and suppress empty harness digests to reduce per-turn token overhead.
