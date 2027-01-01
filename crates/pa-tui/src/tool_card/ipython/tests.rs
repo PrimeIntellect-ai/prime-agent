@@ -927,7 +927,10 @@ fn expanded_edit_previews_follow_output_and_tracebacks() {
             60,
             true,
         );
-        assert_eq!(diff_rows.start, summary_row, "summary starts the click range");
+        assert_eq!(
+            diff_rows.start, summary_row,
+            "summary starts the click range"
+        );
         assert_eq!(
             diff_rows.end,
             summary_row + if edit_diffs { 5 } else { 1 },
