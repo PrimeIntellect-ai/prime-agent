@@ -215,6 +215,15 @@ macro_rules! models {
             Some(self.effective_thinking().wire_name().to_string())
         }
 
+        fn switch_subagent_effort(&self, effort: pa_types::ai::SubagentEffort) -> bool {
+            self.runtime
+                .block_on(self.switch_subagent_effort_async(effort))
+        }
+
+        fn effective_subagent_effort(&self) -> Option<pa_types::ai::SubagentEffort> {
+            *self.subagent_effort.read().expect("subagent effort lock")
+        }
+
         fn configure_startup(&self, is_continuing: bool) {
             self.startup_is_continuing
                 .store(is_continuing, std::sync::atomic::Ordering::Relaxed);

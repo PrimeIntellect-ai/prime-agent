@@ -227,6 +227,79 @@ impl Worker {
         }
         response_success(None, "set_thinking_level", None)
     }
+
+    pub(crate) async fn handle_set_subagent_effort(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("set_subagent_effort") {
+            return response;
+        }
+        let _replacement_gate = self.replacement_gate.lock().await;
+        let Some(level) = payload.get("level").and_then(Value::as_str) else {
+            return response_failure(
+                None,
+                "set_subagent_effort",
+                "Invalid subagent effort: expected a string",
+                None,
+            );
+        };
+        let Some(parsed) = pa_types::ai::subagent_effort_from_str(level) else {
+            return response_failure(
+                None,
+                "set_subagent_effort",
+                &format!(
+                    "Invalid subagent effort \"{level}\". Valid values: {}",
+                    pa_types::ai::SUBAGENT_EFFORT_LEVELS.join(", ")
+                ),
+                None,
+            );
+        };
+        let previous = self
+            .engine
+            .effective_subagent_effort()
+            .or_else(|| self.core.lock().unwrap().subagent_effort);
+        let engine = std::sync::Arc::clone(&self.engine);
+        let core = std::sync::Arc::clone(&self.core);
+        let agent_dir = self.config.agent_dir.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            if !engine.switch_subagent_effort(parsed) {
+                return None;
+            }
+            let cwd = {
+                let mut core = core.lock().unwrap();
+                core.subagent_effort = Some(parsed);
+                core.cwd.clone()
+            };
+            let mut settings = pa_core::settings::SettingsManager::create(&cwd, &agent_dir);
+            let save_result = settings
+                .set_default_subagent_effort(parsed)
+                .map_err(|error| error.to_string());
+            Some((parsed, save_result))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((applied, save_result)) = outcome else {
+            return response_failure(
+                None,
+                "set_subagent_effort",
+                "This session does not support subagent effort",
+                None,
+            );
+        };
+        if Some(applied) != previous {
+            self.push_roster_delta();
+        }
+        if let Err(error) = save_result {
+            return response_failure(
+                None,
+                "set_subagent_effort",
+                &format!(
+                    "Applied subagent effort \"{level}\" to this session, but failed to persist defaultSubagentEffort: {error}"
+                ),
+                None,
+            );
+        }
+        response_success(None, "set_subagent_effort", None)
+    }
 }
 
 /// Resolve one `(provider, modelId)` pair against the registry's

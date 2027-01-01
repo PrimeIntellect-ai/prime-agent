@@ -102,6 +102,7 @@ impl Worker {
             "replace_acp_mcp_servers" => self.handle_replace_acp_mcp_servers(payload),
             "set_model" => self.handle_set_model(payload).await,
             "set_thinking_level" => self.handle_set_thinking_level(payload).await,
+            "set_subagent_effort" => self.handle_set_subagent_effort(payload).await,
             "cycle_model" => self.handle_cycle_model(payload).await,
             "cycle_thinking_level" => self.handle_cycle_thinking_level().await,
             "set_service_tier" => self.handle_set_service_tier(payload).await,
