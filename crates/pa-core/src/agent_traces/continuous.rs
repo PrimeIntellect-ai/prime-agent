@@ -8,61 +8,99 @@ use tokio::time::Instant;
 
 const DEBOUNCE: Duration = Duration::from_secs(1);
 const MIN_INTERVAL: Duration = Duration::from_secs(60);
+const CATCHUP_CONTENTION_BACKOFF: Duration = Duration::from_secs(300);
 const MAX_CONTROLLERS: usize = 256;
 
 #[derive(Default, Debug)]
 struct Schedule {
     due: Option<Instant>,
-    last_start: Option<Instant>,
+    last_finish: Option<Instant>,
     not_before: Option<Instant>,
+    retry_after_until: Option<Instant>,
     generation: u64,
 }
 
 impl Schedule {
     fn persist(&mut self, now: Instant) {
         self.generation = self.generation.wrapping_add(1);
+        self.not_before = self.retry_after_until;
         self.due = Some(self.deadline(now));
     }
 
     fn deadline(&self, now: Instant) -> Instant {
         let mut due = now + DEBOUNCE;
-        if let Some(start) = self.last_start {
-            due = due.max(start + MIN_INTERVAL);
+        if let Some(finish) = self.last_finish {
+            due = due.max(finish + MIN_INTERVAL);
         }
         if let Some(not_before) = self.not_before {
             due = due.max(not_before);
         }
+        if let Some(retry_after) = self.retry_after_until {
+            due = due.max(retry_after);
+        }
         due
     }
 
-    fn start(&mut self, now: Instant) -> u64 {
+    fn start(&mut self, _now: Instant) -> u64 {
         self.due = None;
-        self.last_start = Some(now);
         self.generation
     }
 
+    #[cfg(test)]
     fn settle(&mut self, now: Instant, started_generation: u64, result: &TraceUploadResult) {
-        let retry = matches!(
-            result,
-            TraceUploadResult::Disabled | TraceUploadResult::MissingCredentials
-        ) || matches!(result, TraceUploadResult::Failed { status_code, .. }
-            if status_code.is_none_or(|status| status == 429 || RETRIABLE_HTTP_STATUSES.contains(&status)));
-        if let TraceUploadResult::Failed {
-            retry_after_ms: Some(ms),
-            ..
-        } = result
-        {
-            self.not_before = Some(now + Duration::from_millis(*ms));
+        self.settle_with_outcome(now, started_generation, result, None);
+    }
+
+    fn settle_with_outcome(
+        &mut self,
+        now: Instant,
+        started_generation: u64,
+        result: &TraceUploadResult,
+        persisted: Option<&PersistedFailureOutcome>,
+    ) {
+        self.last_finish = Some(now);
+        self.not_before = None;
+        if matches!(result, TraceUploadResult::Uploaded { .. }) {
+            self.retry_after_until = None;
         }
-        if retry || self.generation != started_generation {
+        let retry = match result {
+            TraceUploadResult::MissingCredentials => {
+                self.not_before = Some(now + MIN_INTERVAL);
+                true
+            }
+            TraceUploadResult::Failed {
+                status_code,
+                retry_after_ms,
+                ..
+            } => {
+                if let Some(ms) = retry_after_ms {
+                    self.retry_after_until = Some(now + Duration::from_millis(*ms));
+                }
+                match persisted {
+                    Some(PersistedFailureOutcome::DeadLettered(_)) => false,
+                    Some(PersistedFailureOutcome::RetryAt(next_retry_at_ms)) => {
+                        let wait_ms = next_retry_at_ms.saturating_sub(now_ms());
+                        self.not_before = Some(now + Duration::from_millis(wait_ms));
+                        true
+                    }
+                    _ => {
+                        if let Some(ms) = retry_after_ms {
+                            self.not_before = Some(now + Duration::from_millis(*ms));
+                        }
+                        status_code.is_none_or(is_retriable_http_status)
+                    }
+                }
+            }
+            _ => false,
+        };
+        if self.generation != started_generation && !matches!(result, TraceUploadResult::Disabled) {
+            self.not_before = self.retry_after_until;
+            self.due = Some(self.deadline(now));
+        } else if retry {
             self.due = Some(self.deadline(now));
         }
     }
 }
-
-// The generation captures a snapshot so a poisoned metadata read fails closed
-// at persist time; a changed settings generation only re-arms delivery, and
-// parsing/reloading (the consent verdict) stays in the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConsentGeneration(Vec<Result<Option<(u64, SystemTime)>, std::io::ErrorKind>>);
 
@@ -258,10 +296,11 @@ impl ContinuousTraceUpload {
 }
 
 fn mark_pending(agent_dir: &Path, session_file: &Path) -> std::io::Result<()> {
+    if std::fs::metadata(session_file).is_ok_and(|meta| meta.len() > MAX_TRACE_BYTES) {
+        return Ok(());
+    }
     let primary = agent_trace_outbox_entry_path(agent_dir, session_file);
     let mutation = outbox_mutation_lock(&primary)?;
-    // Never wait behind a pruner or cursor writer on the host thread. A stable
-    // fallback marker retains intent even if the primary is about to be pruned.
     let acquired = crate::platform::try_lock_exclusive(&mutation).is_ok();
     let entry = if acquired {
         primary
@@ -272,7 +311,6 @@ fn mark_pending(agent_dir: &Path, session_file: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(agent_trace_outbox_dir(agent_dir))?;
-    // Publish a complete record without replacing a racing successful cursor.
     let temp = entry.with_extension(format!(
         "{}.{}.tmp",
         std::process::id(),
@@ -287,7 +325,10 @@ fn mark_pending(agent_dir: &Path, session_file: &Path) -> std::io::Result<()> {
         writeln!(
             file,
             "{}",
-            json!({"sessionFile": session_file.to_string_lossy()})
+            json!({
+                "sessionFile": session_file.to_string_lossy(),
+                "firstSeenAtMs": now_ms(),
+            })
         )?;
         match std::fs::hard_link(&temp, &entry) {
             Ok(()) => Ok(()),
@@ -299,16 +340,24 @@ fn mark_pending(agent_dir: &Path, session_file: &Path) -> std::io::Result<()> {
     result
 }
 
-fn prune_entry(entry: &Path, observed: &str, missing_session: Option<&Path>) {
-    // Fallback markers are deliberately retained: another process can publish
-    // intent there without waiting while the primary's short lease is held.
-    if entry
+fn is_pending_marker_path(entry: &Path) -> bool {
+    entry
         .file_name()
         .is_some_and(|name| name.to_string_lossy().ends_with(".pending.json"))
-    {
-        return;
+}
+
+fn primary_outbox_path(entry: &Path) -> PathBuf {
+    if let Some(name) = entry.file_name().and_then(|n| n.to_str()) {
+        if let Some(stem) = name.strip_suffix(".pending.json") {
+            return entry.with_file_name(format!("{stem}.json"));
+        }
     }
-    let Ok(mutation) = outbox_mutation_lock(entry) else {
+    entry.to_path_buf()
+}
+
+fn prune_entry(entry: &Path, observed: &str, missing_session: Option<&Path>) {
+    let primary = primary_outbox_path(entry);
+    let Ok(mutation) = outbox_mutation_lock(&primary) else {
         return;
     };
     if crate::platform::try_lock_exclusive(&mutation).is_err() {
@@ -350,6 +399,16 @@ fn delivery_lease(agent_dir: &Path, path: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
+fn try_uploader_lock(agent_dir: &Path) -> Option<std::fs::File> {
+    let lock = agent_trace_outbox_dir(agent_dir).join("uploader.lock");
+    std::fs::create_dir_all(agent_trace_outbox_dir(agent_dir)).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    crate::platform::perms::set_private_mode(&mut options);
+    let file = options.open(lock).ok()?;
+    crate::platform::try_lock_exclusive(&file).ok()?;
+    Some(file)
+}
 #[derive(Clone)]
 struct Registration {
     controller: Weak<ContinuousTraceUpload>,
@@ -669,16 +728,28 @@ async fn run_controller(
         };
         let generation = ConsentGeneration::read(&controller.cwd, &controller.agent_dir);
         if controller.consent.lock().unwrap().1 != generation || !initialized {
+            let was_enabled = controller.consent.lock().unwrap().0;
             let settings = crate::settings::SettingsManager::create(
                 &controller.cwd,
                 controller.agent_dir.as_ref(),
             );
             let unchanged =
                 generation == ConsentGeneration::read(&controller.cwd, &controller.agent_dir);
-            *controller.consent.lock().unwrap() = (
-                unchanged && settings.errors().is_empty() && settings.get_agent_traces_enabled(),
-                generation,
-            );
+            let now_enabled =
+                unchanged && settings.errors().is_empty() && settings.get_agent_traces_enabled();
+            *controller.consent.lock().unwrap() = (now_enabled, generation);
+            if initialized && !was_enabled && now_enabled {
+                let mut pending = controller.pending.lock().unwrap();
+                if let Some((path, schedule)) = pending.as_mut() {
+                    if schedule.due.is_none()
+                        && TraceUploadSignature::of(path).is_some_and(|sig| {
+                            read_agent_trace_outbox_entry(&controller.agent_dir, path) != Some(sig)
+                        })
+                    {
+                        schedule.persist(Instant::now());
+                    }
+                }
+            }
             initialized = true;
         }
         let enabled = controller.consent.lock().unwrap().0;
@@ -690,10 +761,8 @@ async fn run_controller(
             .and_then(|(_, s)| s.due);
         let wake = controller.wake.clone();
         let cancel = controller.cancel.clone();
-        // Weak ownership during waits is essential: timers cannot keep a session alive.
         drop(controller);
         if !enabled || due.is_none_or(|due| due > Instant::now()) {
-            // Overdue work must not spin or acquire capacity while consent is off.
             let wait = if enabled {
                 due.map_or(DEBOUNCE, |due| {
                     due.saturating_duration_since(Instant::now()).min(DEBOUNCE)
@@ -717,11 +786,47 @@ async fn run_controller(
         let Some(path) = path else {
             continue;
         };
-        let Some(_delivery_lease) = delivery_lease(&controller.agent_dir, &path) else {
-            // A busy lease must not hold delivery capacity while waiting.
+        let current_sig = TraceUploadSignature::of(&path);
+        if let Some(sig) = current_sig {
+            match precheck_controller_upload(&controller.agent_dir, &path, sig) {
+                PrecheckDecision::Proceed => {}
+                PrecheckDecision::DeadLetter => {
+                    let mut pending = controller.pending.lock().unwrap();
+                    if let Some((current, schedule)) = pending.as_mut() {
+                        if current == &path && TraceUploadSignature::of(current) == current_sig {
+                            schedule.not_before = None;
+                            schedule.due = None;
+                        }
+                    }
+                    drop(pending);
+                    drop(permit);
+                    continue;
+                }
+                PrecheckDecision::DeferUntil(next_due) => {
+                    let mut pending = controller.pending.lock().unwrap();
+                    if let Some((current, schedule)) = pending.as_mut() {
+                        if current == &path && TraceUploadSignature::of(current) == current_sig {
+                            schedule.not_before = Some(next_due);
+                            schedule.due = Some(next_due);
+                        }
+                    }
+                    drop(pending);
+                    drop(permit);
+                    continue;
+                }
+            }
+        }
+        let Some(lease) = delivery_lease(&controller.agent_dir, &path) else {
             drop(permit);
             drop(controller);
-            tokio::select! { () = tokio::time::sleep(DEBOUNCE) => {}, () = cancel.wait() => return }
+            tokio::select! { () = tokio::time::sleep(DEBOUNCE) => (), () = cancel.wait() => return }
+            continue;
+        };
+        let Some(uploader_lock) = try_uploader_lock(&controller.agent_dir) else {
+            drop(lease);
+            drop(permit);
+            drop(controller);
+            tokio::select! { () = tokio::time::sleep(DEBOUNCE) => (), () = cancel.wait() => return }
             continue;
         };
         let leased_path = path;
@@ -755,16 +860,68 @@ async fn run_controller(
         )
         .await;
         log_agent_trace_outcome(&agent_dir, Some(&path), &result);
+        let persisted = if cancel.is_cancelled() {
+            None
+        } else {
+            current_sig.map(|sig| {
+                record_agent_trace_outbox_failure(&agent_dir, &path, sig, &result, now_ms())
+            })
+        };
+        drop(uploader_lock);
+        drop(lease);
         drop(permit);
         if let Some(controller) = weak.upgrade() {
             let mut pending = controller.pending.lock().unwrap();
             if let Some((current, schedule)) = pending.as_mut() {
                 if current == &path {
-                    schedule.settle(Instant::now(), generation, &result);
+                    schedule.settle_with_outcome(
+                        Instant::now(),
+                        generation,
+                        &result,
+                        persisted.as_ref(),
+                    );
                 }
             }
         }
     }
+}
+
+enum PrecheckDecision {
+    Proceed,
+    DeadLetter,
+    DeferUntil(Instant),
+}
+
+fn precheck_controller_upload(
+    agent_dir: &Path,
+    path: &Path,
+    sig: TraceUploadSignature,
+) -> PrecheckDecision {
+    if sig.size > MAX_TRACE_BYTES {
+        let result = TraceUploadResult::TooLarge {
+            size: sig.size,
+            max_bytes: MAX_TRACE_BYTES,
+        };
+        let _ = record_agent_trace_outbox_failure(agent_dir, path, sig, &result, now_ms());
+        log_agent_trace_outcome(agent_dir, Some(path), &result);
+        return PrecheckDecision::DeadLetter;
+    }
+    let Some(record) = read_agent_trace_outbox_record(agent_dir, path) else {
+        return PrecheckDecision::Proceed;
+    };
+    let Some(failure) = record.failure_for(sig) else {
+        return PrecheckDecision::Proceed;
+    };
+    if failure.dead_reason.is_some() {
+        return PrecheckDecision::DeadLetter;
+    }
+    let now = now_ms();
+    if failure.next_retry_at_ms > now {
+        return PrecheckDecision::DeferUntil(
+            Instant::now() + Duration::from_millis(failure.next_retry_at_ms - now),
+        );
+    }
+    PrecheckDecision::Proceed
 }
 
 async fn deliver_with_consent(
@@ -778,7 +935,7 @@ async fn deliver_with_consent(
         on_upload_delay: options.on_upload_delay.clone(),
         ..*options
     };
-    let request = perform_agent_trace_upload(&guarded, gate);
+    let request = super::upload::perform_agent_trace_upload_with_retries(&guarded, gate, 0);
     tokio::pin!(request);
     loop {
         tokio::select! {
@@ -804,7 +961,6 @@ async fn deliver_with_consent(
         }
     }
 }
-
 async fn recover_with_backoff(
     cwd: PathBuf,
     agent_dir: PathBuf,
@@ -854,10 +1010,8 @@ async fn recover_with_io(
     if !settings.errors().is_empty() || !settings.get_agent_traces_enabled() {
         return (false, None);
     }
-    // Workers share an agent directory: only one startup sweep may deliver it
-    // at a time. OS locks release on crashes without stale-directory retries.
     let Some(_recovery_lease) = delivery_lease(&agent_dir, &agent_dir.join("catch-up")) else {
-        return (false, None);
+        return (false, Some(Instant::now() + CATCHUP_CONTENTION_BACKOFF));
     };
     let outbox = agent_trace_outbox_dir(&agent_dir);
     let read_directory = async {
@@ -870,6 +1024,7 @@ async fn recover_with_io(
     };
     let gate = TraceRequestGate::new();
     let mut complete = true;
+    let mut earliest_retry_at_ms: Option<u64> = None;
     let mut not_before: Option<Instant> = None;
     loop {
         let next = async {
@@ -880,9 +1035,6 @@ async fn recover_with_io(
             Ok(Some(entry)) => entry,
             Ok(None) => break,
             Err(error) => {
-                // A transient directory-iteration failure must not let the
-                // sweep complete: unexamined markers stay eligible and the
-                // bounded cooldown re-arms another sweep.
                 tracing::warn!(%error, "trace outbox iteration failed");
                 complete = false;
                 break;
@@ -891,26 +1043,30 @@ async fn recover_with_io(
         if cancel.is_cancelled() {
             return (false, None);
         }
-        if entry.path().extension().is_none_or(|ext| ext != "json") {
+        let entry_path = entry.path();
+        if entry_path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        // Outbox records contain only a path/cursor; bound corrupt record reads.
         let record_metadata = async {
-            before_read(RecoveryRead::RecordMetadata, &entry.path())?;
+            before_read(RecoveryRead::RecordMetadata, &entry_path)?;
             entry.metadata().await
         };
-        match record_metadata.await {
+        let entry_mtime_ms = match record_metadata.await {
             Ok(metadata) if metadata.len() > 64 * 1024 => continue,
-            Ok(_) => {}
+            Ok(metadata) => metadata
+                .modified()
+                .ok()
+                .and_then(|mtime| mtime.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|since| since.as_millis() as u64),
             Err(_) => {
                 complete = false;
                 continue;
             }
-        }
+        };
         let read_entry = async {
             use tokio::io::AsyncReadExt;
-            before_read(RecoveryRead::Record, &entry.path())?;
-            let file = tokio::fs::File::open(entry.path()).await?;
+            before_read(RecoveryRead::Record, &entry_path)?;
+            let file = tokio::fs::File::open(&entry_path).await?;
             let mut raw = String::new();
             file.take(64 * 1024 + 1).read_to_string(&mut raw).await?;
             Ok::<_, std::io::Error>(raw)
@@ -918,7 +1074,6 @@ async fn recover_with_io(
         let raw = match read_entry.await {
             Ok(raw) => raw,
             Err(error) => {
-                // Invalid UTF-8 is terminal data, not a transient filesystem fault.
                 complete &= error.kind() == std::io::ErrorKind::InvalidData;
                 continue;
             }
@@ -927,25 +1082,35 @@ async fn recover_with_io(
             continue;
         }
         let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-            prune_entry(&entry.path(), &raw, None);
+            prune_entry(&entry_path, &raw, None);
             continue;
         };
         if value.get("kind").is_some() {
             continue;
         }
-        let Some(path) = value
-            .get("sessionFile")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-        else {
-            prune_entry(&entry.path(), &raw, None);
+        let Some(record) = parse_outbox_record(&raw) else {
+            prune_entry(&entry_path, &raw, None);
             continue;
         };
-        // Fulfilled cursor entries owe no bytes even when their owner opted out.
-        if TraceUploadSignature::of(&path).is_some_and(|signature| {
-            read_agent_trace_outbox_entry(&agent_dir, &path) == Some(signature)
-        }) {
+        let is_pending = is_pending_marker_path(&entry_path);
+        let now = now_ms();
+        if record.is_expired_pending(entry_mtime_ms, now) {
+            prune_entry(&entry_path, &raw, None);
             continue;
+        }
+        let path = PathBuf::from(&record.session_file);
+        let primary_record = read_agent_trace_outbox_record(&agent_dir, &path);
+        if let Some(sig) = TraceUploadSignature::of(&path) {
+            if primary_record
+                .as_ref()
+                .and_then(|r| r.uploaded)
+                .is_some_and(|uploaded| uploaded == sig)
+            {
+                if is_pending {
+                    prune_entry(&entry_path, &raw, None);
+                }
+                continue;
+            }
         }
         let registered = live_controllers.clone().unwrap_or_else(|| {
             service()
@@ -971,25 +1136,61 @@ async fn recover_with_io(
             before_read(RecoveryRead::SessionMetadata, &path)?;
             tokio::fs::metadata(&path).await
         };
-        match session_metadata.await {
-            Ok(meta) if meta.is_file() => {}
+        let session_meta = match session_metadata.await {
+            Ok(meta) if meta.is_file() => meta,
             Ok(_) => {
-                prune_entry(&entry.path(), &raw, Some(&path));
+                prune_entry(&entry_path, &raw, Some(&path));
                 continue;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                prune_entry(&entry.path(), &raw, Some(&path));
+                prune_entry(&entry_path, &raw, Some(&path));
                 continue;
             }
-            // A transient metadata error must not let the sweep complete.
             Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
+        let sig = TraceUploadSignature {
+            size: session_meta.len(),
+            mtime_ms: session_meta
+                .modified()
+                .ok()
+                .and_then(|mtime| mtime.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|since| since.as_millis() as u64)
+                .unwrap_or_default(),
+        };
+        // Pre-lock TooLarge check: never acquire <hash>.lock or read .jsonl header.
+        if sig.size > MAX_TRACE_BYTES {
+            let result = TraceUploadResult::TooLarge {
+                size: sig.size,
+                max_bytes: MAX_TRACE_BYTES,
+            };
+            let _ = record_agent_trace_outbox_failure(&agent_dir, &path, sig, &result, now);
+            if is_pending {
+                prune_entry(&entry_path, &raw, None);
+            }
+            continue;
+        }
+        // Check persisted failure / dead-letter / backoff before acquiring any upload lock.
+        if let Some(failure) = primary_record.as_ref().and_then(|r| r.failure_for(sig)) {
+            if failure.dead_reason.is_some() {
+                if is_pending {
+                    prune_entry(&entry_path, &raw, None);
+                }
+                continue;
+            }
+            if failure.next_retry_at_ms > now {
+                earliest_retry_at_ms = Some(
+                    earliest_retry_at_ms.map_or(failure.next_retry_at_ms, |old| {
+                        old.min(failure.next_retry_at_ms)
+                    }),
+                );
                 complete = false;
                 continue;
             }
         }
         let Some(_delivery_lease) = delivery_lease(&agent_dir, &path) else {
-            // Another process owns this delivery; a skipped marker must not
-            // complete the sweep or it strands when that process fails.
             complete = false;
             continue;
         };
@@ -997,7 +1198,16 @@ async fn recover_with_io(
             .and_then(|()| read_trace_session_header_checked(&path));
         let header = match header {
             Ok(Some(header)) => header,
-            Ok(None) => continue,
+            Ok(None) => {
+                let result = TraceUploadResult::InvalidSession {
+                    message: "Session file is missing a valid session header".to_string(),
+                };
+                let _ = record_agent_trace_outbox_failure(&agent_dir, &path, sig, &result, now);
+                if is_pending {
+                    prune_entry(&entry_path, &raw, None);
+                }
+                continue;
+            }
             Err(_) => {
                 complete = false;
                 continue;
@@ -1016,42 +1226,70 @@ async fn recover_with_io(
             cancel: Some(&cancel),
             on_upload_delay: None,
         };
-        // Bound catch-up retries per entry; exhaustion leaves its durable marker.
-        let mut schedule = Schedule::default();
-        for attempt in 0..3 {
-            let permit = tokio::select! { p = permits.clone().acquire_owned() => p.unwrap(), () = cancel.wait() => return (false, None) };
-            let generation = schedule.start(Instant::now());
-            let result = deliver_with_consent(&options, Some(&gate)).await;
-            log_agent_trace_outcome(&agent_dir, Some(&path), &result);
+        let permit = tokio::select! { p = permits.clone().acquire_owned() => p.unwrap(), () = cancel.wait() => return (false, None) };
+        let Some(uploader_lock) = try_uploader_lock(&agent_dir) else {
             drop(permit);
-            if matches!(
-                result,
-                TraceUploadResult::Disabled | TraceUploadResult::MissingCredentials
-            ) {
-                // A revoked project must not block other opted-in projects, and
-                // missing credentials may arrive later. Retain the marker and
-                // rearm the shared sweep at a bounded rate.
+            complete = false;
+            break;
+        };
+        let result = deliver_with_consent(&options, Some(&gate)).await;
+        log_agent_trace_outcome(&agent_dir, Some(&path), &result);
+        drop(uploader_lock);
+        drop(permit);
+        match &result {
+            TraceUploadResult::Uploaded { .. } | TraceUploadResult::Unchanged => {}
+            TraceUploadResult::Disabled | TraceUploadResult::MissingCredentials => {
                 complete = false;
-                break;
             }
-            schedule.settle(Instant::now(), generation, &result);
-            if let Some(deadline) = schedule.not_before {
-                not_before = Some(not_before.map_or(deadline, |old| old.max(deadline)));
+            TraceUploadResult::NoSessionFile => {
+                prune_entry(&entry_path, &raw, Some(&path));
             }
-            let Some(due) = schedule.due else {
-                break;
-            };
-            if attempt == 2 {
-                // Exhausted per-entry retries with work still due: the durable
-                // marker is retained, so the sweep must rearm, not complete.
-                complete = false;
-                break;
+            TraceUploadResult::TooLarge { .. }
+            | TraceUploadResult::InvalidSession { .. }
+            | TraceUploadResult::EmptySession
+            | TraceUploadResult::Failed { .. } => {
+                if cancel.is_cancelled() {
+                    return (false, None);
+                }
+                let attempt_done_ms = now_ms();
+                match record_agent_trace_outbox_failure(
+                    &agent_dir,
+                    &path,
+                    sig,
+                    &result,
+                    attempt_done_ms,
+                ) {
+                    PersistedFailureOutcome::DeadLettered(_) => {
+                        if is_pending {
+                            prune_entry(&entry_path, &raw, None);
+                        }
+                    }
+                    PersistedFailureOutcome::RetryAt(next_ms) => {
+                        earliest_retry_at_ms =
+                            Some(earliest_retry_at_ms.map_or(next_ms, |old| old.min(next_ms)));
+                        if let TraceUploadResult::Failed {
+                            retry_after_ms: Some(ra_ms),
+                            ..
+                        } = result
+                        {
+                            let deadline = Instant::now() + Duration::from_millis(ra_ms);
+                            not_before = Some(not_before.map_or(deadline, |old| old.max(deadline)));
+                        }
+                        complete = false;
+                    }
+                    PersistedFailureOutcome::NotRecorded => {
+                        complete = false;
+                    }
+                }
             }
-            tokio::select! { () = tokio::time::sleep_until(due) => {}, () = cancel.wait() => return (false, None) }
         }
+    }
+    if let Some(earliest_ms) = earliest_retry_at_ms {
+        let wait_ms = earliest_ms.saturating_sub(now_ms());
+        let target = Instant::now() + Duration::from_millis(wait_ms);
+        not_before = Some(not_before.map_or(target, |old| old.max(target)));
     }
     (complete && !cancel.is_cancelled(), not_before)
 }
-
 #[cfg(test)]
 mod tests;
